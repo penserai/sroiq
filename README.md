@@ -1,15 +1,17 @@
 # SROIQ
 
-A byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
+**SROIQ** *(pronounced "shroyk")* is a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
+
+**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 44 Lean 4 Proofs](./paper/README.md)**
 
 ## Highlights
 
 - **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$)**: Hybrid architecture combining Horn-$\mathcal{SHIF}$ consequence saturation with multi-residue projection, $\mathcal{EL}$/RL/QL fast paths, full hypertableau expansion with anywhere blocking and NI-rule, and source-certified finite-model & population-cancellation refutation.
 - **Byte-deterministic**: Insertion-ordered `FxMap` / `BTreeSet` containers throughout (`std::collections::HashMap` denied via Clippy), verified by a 100× byte-identical determinism harness.
-- **Sub-millisecond localized incremental ABox reasoning**: Two-tier localized updates combining disjoint-union connected-component isolation and intra-component directed influence-cone isolation.
+- **Three-tier incremental ABox reasoning**: Backward-pruned FBF/DRed for microsecond updates (`3.3 µs` p50) on dense and hub-centric OWL 2 RL graphs, paired with sub-millisecond disjoint-union connected-component isolation and intra-component directed influence-cone isolation for full OWL 2 DL.
 - **Worst-case optimal SPARQL-OWL joins**: `RoleQueryIndex` two-sided sandwich indexing with Leapfrog Triejoin (WCOJ).
 - **Explainable & concurrent**: Proof DAG, minimal-justification extraction, locality-based $\bot$-modules, rayon-parallel classify/realize, cooperative cancellation, and `ReasonerSession` over `Arc<CompiledOntology>`.
-- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
+- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all **44** propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
 
 ## Quick Start
 
@@ -57,7 +59,7 @@ The `sroiq-fuzz` crate lives outside the workspace in [`fuzz/`](./fuzz) for nigh
 The preprint manuscript, compiled PDF, raw empirical benchmark datasets, SHA-256 manifest, and Lean 4 formalization live in [`paper/`](./paper/README.md):
 
 ```bash
-# Machine-verify all 36 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
+# Machine-verify all 44 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
 cd paper/lean && ./verify.sh
 
 # Or inside the pinned Docker container
@@ -88,7 +90,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 - [`docs/DEVELOPING.md`](./docs/DEVELOPING.md) — architecture, determinism conventions, tracing, and troubleshooting.
 - [`docs/TESTING.md`](./docs/TESTING.md) — test pyramid, conformance corpus, differential testing, and benchmarks.
 - [`docs/SCALE_AND_INCREMENTAL_ROADMAP.md`](./docs/SCALE_AND_INCREMENTAL_ROADMAP.md) — 4-phase engineering and formal-verification roadmap for high-scale materialization (FBF incremental RL, columnar CSR storage, stratified Datalog/SHACL/SPARQL 1.1, and Lean 4 proofs).
-- [`paper/README.md`](./paper/README.md) — arXiv preprint, Lean 4 proof verification, and empirical reproduction commands.
+- [`paper/README.md`](./paper/README.md) — research paper (PDF), Lean 4 proof verification, and empirical reproduction commands.
 
 ## License
 

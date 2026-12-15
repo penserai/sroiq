@@ -6,9 +6,9 @@ and raw empirical benchmark datasets accompanying:
 
 > **SROIQ: A Byte-Deterministic, Source-Certified Hybrid OWL 2 DL Reasoner
 > with Three-Tier Incremental Updates, Worst-Case Optimal
-> SPARQL-OWL Joins, and Lean 4 Proof Verification**
+> SPARQL-OWL Joins, and Lean 4 Formal Verification**
 >
-> **Authors:** Renzo Sanchez-Silva (`renzo@tesserai.io`) and Gemini Neon
+> **Author:** Renzo Sanchez-Silva (`renzo@tesserai.io`) *(with AI engineering and research assistance from Gemini Neon, disclosed in the manuscript's Acknowledgments and Tool Disclosure section per arXiv policy)*
 
 ## Directory Layout
 

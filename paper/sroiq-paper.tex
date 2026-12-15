@@ -1,3 +1,4 @@
+\pdfoutput=1
 \documentclass[11pt,a4paper]{article}
 
 \usepackage[T1]{fontenc}
@@ -41,8 +42,8 @@
 \title{\textbf{\system: A Byte-Deterministic, Source-Certified Hybrid OWL~2~DL Reasoner with Three-Tier Incremental Updates, Worst-Case Optimal SPARQL-OWL Joins, and Lean~4 Formal Verification}}
 
 \author{
-  Renzo Sanchez-Silva (\texttt{renzo@tesserai.io}) \quad and \quad Gemini Neon\\[4pt]
-  \texttt{https://github.com/penserai/sroiq}
+  Renzo Sanchez-Silva\\
+  \texttt{renzo@tesserai.io} \quad $\cdot$ \quad \texttt{https://github.com/penserai/sroiq}
 }
 
 \date{December 2026}
@@ -51,18 +52,11 @@
 \maketitle
 
 \begin{abstract}
-Deploying full OWL~2~DL (\SROIQ) reasoning in production knowledge-graph and enterprise-AI systems faces a persistent four-way trade-off among \emph{logical completeness}, \emph{query and update latency}, \emph{determinism}, and \emph{verifiable auditability}. Commercial triple stores (e.g., Ontotext GraphDB, OpenLink Virtuoso, Oxford RDFox, Stardog) achieve high throughput by restricting inference to polynomial profiles (RDFS, OWL~2~RL/EL/QL, or Datalog), silently dropping entailments that depend on disjunctions, nominals, existential equivalences, or qualified cardinality restrictions. Conversely, complete OWL~2~DL tableau reasoners (e.g., Konclude, HermiT, Openllet) incur JVM overhead, exhibit multi-threaded non-determinism, lack sub-millisecond incremental ABox maintenance, or require out-of-process RPC round-trips.
+Production OWL~2~DL (\SROIQ) reasoning forces a trade-off among completeness, latency, determinism, and auditability. Commercial triple stores gain speed via polynomial profiles (RDFS, OWL~2~RL/EL/QL, Datalog), silently dropping disjunctions, nominals, and cardinality restrictions, while complete tableau reasoners rely on JVM runtimes, batch re-realization, or non-deterministic parallelism.
 
-We present \system, an embeddable, byte-deterministic, full \SROIQ\ reasoner implemented as a pure-Rust eight-crate standalone workspace (with downstream in-process connectors for Oxigraph, W3C SPARQL-HTTP, Neo4j, JVM/JNI, and CPython/PyO3). \system\ unifies six algorithmic mechanisms inside a single architecture:
-(1)~\emph{source-certified finite-model witnessing} (Proposition~\ref{prop:countermodel}), which refutes non-entailments via SAT-proposed interpretations independently checked against the unnormalized OWL~2~DL AST;
-(2)~\emph{source-certified finite-population cancellation and functional fibre divisibility} (Proposition~\ref{prop:population}) for algebraic cardinality refutation;
-(3)~\emph{hybrid Horn-\SHIF\ consequence saturation with certified multi-residue projection};
-(4)~\emph{three-tier incremental ABox realization} unifying backward-pruned FBF/DRed for dense and hub-centric OWL~2~RL graphs (Theorem~\ref{thm:fbf}), disjoint-union connected-component isolation for full \SROIQ\ (Theorem~\ref{thm:disjoint-union}), and intra-component directed influence-cone isolation for positive single-hub graphs (Theorem~\ref{thm:directed-cone});
-(5)~\emph{two-sided RBox-DFA role query sandwich indexing paired with Worst-Case Optimal Leapfrog Triejoin} (Theorem~\ref{thm:wcoj}) for cyclic SPARQL-OWL queries; and
-(6)~\emph{fail-closed, zero-\texttt{sorry}, zero-custom-\texttt{axiom} Lean~4 (core \texttt{Init}-only) countermodel and constructive subsumption export}, alongside structured hypertableau proof-trace export in Lean~4 and LFSC.
-Every proposition and theorem in this paper (44 formal lemmas and verbatim exported certificates) is machine-verified by the \textbf{Lean~4~v4.36.0} kernel with zero \texttt{sorry} and zero custom axioms, and published with all raw datasets and SHA-256 manifests alongside this preprint.
+We present \system, a pure-Rust, byte-deterministic, embeddable \SROIQ\ reasoner unifying: (1)~source-certified finite-model witnessing and algebraic population/fibre cancellation checked against the unnormalized AST; (2)~hybrid Horn-\SHIF\ saturation with multi-residue projection; (3)~three-tier incremental ABox realization combining backward-pruned FBF/DRed for dense RL hub graphs, disjoint-union isolation for full \SROIQ, and directed influence-cone isolation for single-hub graphs; (4)~RBox-DFA sandwich indexing with Worst-Case Optimal Leapfrog Triejoin; and (5)~fail-closed Lean~4 certificate export. All 44 propositions, theorems, and exported certificates are verified in core-\texttt{Init} Lean~4~v4.36.0 (0~\texttt{sorry}, 0~custom axioms).
 
-Across all six official ORE~2015 competition tracks (90 ontologies streamed from Zenodo \texttt{DOI~10.5281/zenodo.18578}, 73 non-skipped under a 20\,MiB XML guard, 20\,s timeout), \system\ achieves \textbf{0 mismatches} against Konclude~v0.7.0, HermiT~1.4.5, and ELK~0.6.0, completing 71/73 ontologies (2 \system\ timeouts vs.\ 3 HermiT timeouts) and winning \textbf{58 of 70 (82.9\%)} timed head-to-head matchups against Konclude---including a \textbf{25--0 sweep} on EL classification and consistency (4.98$\times$--5.62$\times$ aggregate, 8.59$\times$--8.90$\times$ geometric mean) and \textbf{11--1} on DL classification (3.09$\times$ aggregate, 5.15$\times$ geometric mean)---while classifying real \textsc{Galen} (\ALEHIF, 2,748 classes) in 328.4\,ms internal classification (675.1\,ms cold CLI) with \textbf{0 taxonomy disputes} (5.09$\times$ faster than HermiT). On compact LUBM-schema stress tests up to \textsc{LUBM-200} (90,200 individuals, 282,232 axioms), \system\ scales linearly (\texttt{realize}~=~554.1\,ms, Peak RSS~=~1,365.4\,MiB), and Leapfrog Triejoin evaluates cyclic \textsc{Q9} in \textbf{14.3\,ms} on \textsc{LUBM-100} (158.0$\times$ faster than naive backtracking; 2.01$\times$ faster than optimized backtracking) and \textbf{30.4\,ms} on \textsc{LUBM-200}. On 100\%-connected 100,000-individual OWL~2~RL hub graphs (200,012 axioms), Tier~0 backward-pruned FBF executes updates in \textbf{3.9\,$\mu$s ADD / 3.3\,$\mu$s DEL / 5.6\,$\mu$s MIXED} p50 (\textbf{45,192$\times$--53,642$\times$} faster than cold session realization, and \textbf{27,644$\times$} faster than unpruned naive DRed on hub-adjacent deletions) and \textbf{1.02\,ms DEL / 0.40\,ms ADD} on 498-individual central hub cuts; beyond RL, Tier~1 full-DL localized updates execute in \textbf{0.82\,ms ADD / 0.71\,ms DEL} p50 on 100k-individual graphs (\textbf{639$\times$--737$\times$} speedup), while Tier~2 directed-cone updates accelerate single-hub \textsc{LUBM-1} churn by \textbf{168$\times$--344$\times$} (1.31\,ms ADD / 0.64\,ms DEL p50). In live Dockerized evaluations on \textsc{UOBM-DL-1} (\SHOIN), \system\ returns \textbf{100\% complete} answers (\texttt{Student}=160, \texttt{BusyStudent}=14, \texttt{DepartmentChair}=5) while loading 1.93$\times$ faster and querying 237$\times$ faster than GraphDB Free~10.8.1 (\texttt{owl2-rl-optimized}), whereas both GraphDB and Virtuoso Open-Source~7 (\texttt{rdfs\_rule\_set} enabled) derive 160 \texttt{Student} rows yet return zero rows on \texttt{BusyStudent} and \texttt{DepartmentChair}.
+Across all six ORE~2015 tracks (73 ontologies, 20\,s timeout), \system\ records 0 mismatches vs.\ Konclude, HermiT, and ELK, winning 58/70 (82.9\%) matchups vs.\ Konclude and classifying \textsc{Galen} in 328.4\,ms (5.09$\times$ faster than HermiT). On 100k-individual 100\%-connected RL hub graphs, Tier~0 FBF runs in 3.9\,$\mu$s ADD / 3.3\,$\mu$s DEL p50 (27,644$\times$ faster than naive DRed), Tier~1 full-DL updates take 0.82\,ms / 0.71\,ms, and Leapfrog Triejoin solves cyclic \textsc{LUBM-100 Q9} in 14.3\,ms (158$\times$ over naive backtracking). On Dockerized \textsc{UOBM-DL-1}, \system\ is 100\% complete where GraphDB and Virtuoso return zero rows on non-RL classes.
 \end{abstract}
 
 % ============================================================================
@@ -567,6 +561,10 @@ Exported Certs (\S\ref{sec:cert}) & \texttt{ExportedCertificates.lean} & \texttt
 \label{sec:conc}
 
 \system\ demonstrates that complete, byte-deterministic \SROIQ\ reasoning can be embedded natively in pure Rust with microsecond dense-graph OWL~2~RL FBF updates, sub-millisecond localized full-DL incremental updates, AGM-optimal cyclic SPARQL-OWL joins, linear scaling to hundreds of thousands of axioms, fail-closed Lean~4 countermodel/subsumption export, and a fully machine-verified Lean~4 meta-theory (44 theorems, 0~\texttt{sorry}, 0~custom axioms)---narrowing the long-standing gap between complete Description Logic reasoners and production knowledge-graph engines.
+
+\section*{Acknowledgments and Tool Disclosure}
+
+The author acknowledges the use of \textbf{Gemini Neon}, a generative AI coding and research assistant, during software engineering, benchmark harness development, Lean~4 formalization, adversarial code auditing, and manuscript preparation. In accordance with arXiv authorship policy, the human author assumes sole and complete responsibility for the technical claims, empirical measurements, machine-verified proofs, and all contents of this manuscript and its accompanying open-source software.
 
 \bibliographystyle{plain}
 \bibliography{references}

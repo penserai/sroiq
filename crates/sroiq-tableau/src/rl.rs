@@ -178,11 +178,12 @@ pub fn bump_realize_count() {
 
 /// `true` iff this fast path can handle `ontology` for classification.
 ///
-/// Stricter than [`crate::profile::is_in_rl`] — constructs requiring
-/// `owl:sameAs` equivalence rewriting (`FunctionalObjectProperty`,
-/// `InverseFunctionalObjectProperty`, `≤1 R.C`, `SameIndividual`,
-/// `DifferentIndividuals`, `HasKey`) or negative/data assertions fall
-/// through to the QL or full SROIQ tableau engines.
+/// Covers the full non-datatype W3C OWL 2 RL rule set, including `owl:sameAs`
+/// equivalence classes (`SameIndividual`, `DifferentIndividuals`,
+/// `FunctionalObjectProperty` `prp-fp`, `InverseFunctionalObjectProperty`
+/// `prp-ifp`, `≤1 R.C` `cls-maxc1`/`cls-maxqc1`, and object-property `HasKey`
+/// `cls-key`). Negative property assertions, reflexive properties, and
+/// datatype/literal assertions fall through to QL or full SROIQ tableau.
 #[must_use]
 pub fn classify_supported(ontology: &Ontology) -> bool {
     crate::input_validation::validate_ontology_references(ontology).is_ok()
@@ -235,6 +236,8 @@ pub fn is_rl_delta_axiom(axiom: &Axiom) -> bool {
         axiom,
         Axiom::ClassAssertion(Concept::Named(_), _)
             | Axiom::ObjectPropertyAssertion(Role::Atomic(_), _, _)
+            | Axiom::SameIndividual(_)
+            | Axiom::DifferentIndividuals(_)
     )
 }
 
@@ -276,14 +279,21 @@ fn is_axiom_supported(axiom: &Axiom) -> bool {
         Axiom::DisjointObjectProperties(rs) => {
             rs.len() >= 2 && rs.iter().all(|r| matches!(r, Role::Atomic(_)))
         }
-        // Characteristics + assertions requiring sameAs union-find or data
-        // reasoning fall through to QL / SROIQ.
-        Axiom::FunctionalObjectProperty(_)
-        | Axiom::InverseFunctionalObjectProperty(_)
-        | Axiom::ReflexiveObjectProperty(_)
+        Axiom::FunctionalObjectProperty(Role::Atomic(_) | Role::Inverse(_))
+        | Axiom::InverseFunctionalObjectProperty(Role::Atomic(_) | Role::Inverse(_)) => true,
+        Axiom::FunctionalObjectProperty(_) | Axiom::InverseFunctionalObjectProperty(_) => false,
+        Axiom::SameIndividual(_) | Axiom::DifferentIndividuals(_) => true,
+        Axiom::HasKey(class_expr, obj_props, data_props) => {
+            data_props.is_empty()
+                && is_concept_supported_sub(class_expr)
+                && obj_props
+                    .iter()
+                    .all(|r| matches!(r, Role::Atomic(_) | Role::Inverse(_)))
+        }
+        // Negative assertions, reflexive roles, datatype axioms, and DL-safe
+        // rules fall through to QL / SROIQ.
+        Axiom::ReflexiveObjectProperty(_)
         | Axiom::NegativeObjectPropertyAssertion(_, _, _)
-        | Axiom::SameIndividual(_)
-        | Axiom::DifferentIndividuals(_)
         | Axiom::DataPropertyAssertion(..)
         | Axiom::NegativeDataPropertyAssertion(..)
         | Axiom::DataPropertyDomain(..)
@@ -293,7 +303,6 @@ fn is_axiom_supported(axiom: &Axiom) -> bool {
         | Axiom::EquivalentDataProperties(..)
         | Axiom::DisjointDataProperties(..)
         | Axiom::DatatypeDefinition(..)
-        | Axiom::HasKey(..)
         | Axiom::DlSafeRule(..) => false,
     }
 }
@@ -338,8 +347,8 @@ fn is_concept_supported_forall_inner(c: &Concept) -> bool {
 }
 
 /// SubClassOf RHS — named class, `⊤`, `⊥`, `And`, `∀R.D` (`cls-avf`),
-/// `¬sub` (complement), `∃R.{a}` (`cls-hv1`), or `≤0 R.D` / `≤0 R.⊤`
-/// (`cls-maxc0`).
+/// `¬sub` (complement), `∃R.{a}` (`cls-hv1`), `≤0 R.D` / `≤0 R.⊤`
+/// (`cls-maxc0`), or `≤1 R.D` / `≤1 R.⊤` (`cls-maxc1` / `cls-maxqc1`).
 fn is_concept_supported_sup(c: &Concept) -> bool {
     match c {
         Concept::Top | Concept::Bottom | Concept::Named(_) => true,
@@ -347,8 +356,8 @@ fn is_concept_supported_sup(c: &Concept) -> bool {
         Concept::Forall(Role::Atomic(_), inner) => is_concept_supported_forall_inner(inner),
         Concept::Not(inner) => is_concept_supported_sub(inner),
         Concept::Exists(Role::Atomic(_), inner) => matches!(inner.as_ref(), Concept::Nominal(_)),
-        Concept::AtMost(0, Role::Atomic(_), inner) => {
-            matches!(inner.as_ref(), Concept::Top | Concept::Named(_))
+        Concept::AtMost(0 | 1, Role::Atomic(_), inner) => {
+            matches!(inner.as_ref(), Concept::Top) || is_concept_supported_sub(inner)
         }
         _ => false,
     }
@@ -398,6 +407,136 @@ struct ExistsRule {
     role: RoleName,
     filler: Option<ConceptName>,
     head: ConceptName,
+}
+
+/// Qualified/unqualified max-cardinality-1 rule (`cls-maxc1` / `cls-maxqc1`):
+/// `class(x) ∧ role(x, y₁) ∧ role(x, y₂) [∧ filler(y₁) ∧ filler(y₂)] → y₁ = y₂`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct MaxCardOneRule {
+    class: ConceptName,
+    role: RoleName,
+    filler: Option<ConceptName>,
+}
+
+/// Object-property key rule (`cls-key`):
+/// `HasKey(class, roles, [])` over named individuals and named witnesses.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct HasKeyRule {
+    class: ConceptName,
+    roles: Vec<Role>,
+}
+
+/// Chronological live-store undo entry for exact `O(|touched|)` cancellation
+/// rollback when `owl:sameAs` merges rewrite facts during an addition delta.
+#[derive(Copy, Clone, Debug)]
+enum DeltaUndoOp {
+    AddedClass(ConceptName, IndividualName),
+    RemovedClass(ConceptName, IndividualName),
+    AddedRole(RoleName, IndividualName, IndividualName),
+    RemovedRole(RoleName, IndividualName, IndividualName),
+}
+
+/// Sparse deterministic canonical-representative union-find for `owl:sameAs`.
+///
+/// - Allocates zero heap memory when no individuals are merged (`is_empty()`).
+/// - Uses union-by-size with smaller-ID tie-breaking (`O(N log N)` amortized)
+///   and maintains a flat 1-hop `parent` map so `find(&self, x)` is an `O(1)`
+///   immutable lookup safe for lock-free parallel Rayon BSP evaluation.
+#[derive(Clone, Debug, Default)]
+struct EquivTable {
+    parent: FxMap<IndividualName, IndividualName>,
+    members: FxMap<IndividualName, Vec<IndividualName>>,
+    has_named: FxMap<IndividualName, bool>,
+}
+
+impl EquivTable {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.parent.clear();
+        self.members.clear();
+        self.has_named.clear();
+    }
+
+    #[inline]
+    fn find(&self, x: IndividualName) -> IndividualName {
+        if self.parent.is_empty() {
+            return x;
+        }
+        self.parent.get(&x).copied().unwrap_or(x)
+    }
+
+    #[inline]
+    fn is_merged(&self, x: IndividualName) -> bool {
+        !self.members.is_empty()
+            && (self.parent.contains_key(&x) || self.members.contains_key(&x))
+    }
+
+    #[inline]
+    fn members_slice(&self, rep: IndividualName) -> Option<&[IndividualName]> {
+        if self.members.is_empty() {
+            return None;
+        }
+        self.members.get(&rep).map(Vec::as_slice)
+    }
+
+    #[inline]
+    fn has_named(&self, rep: IndividualName, named_slots: &[bool]) -> bool {
+        if !self.has_named.is_empty()
+            && let Some(&flag) = self.has_named.get(&rep)
+        {
+            return flag;
+        }
+        named_slots
+            .get(rep.as_u32() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Merge the equivalence classes of `a` and `b`.
+    /// Returns `Some((keep, drop, keep_was_named, drop_was_named))` if they
+    /// were distinct, or `None` if already equal.
+    fn union(
+        &mut self,
+        a: IndividualName,
+        b: IndividualName,
+        named_slots: &[bool],
+    ) -> Option<(IndividualName, IndividualName, bool, bool)> {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return None;
+        }
+        let size_a = self.members.get(&ra).map_or(1, Vec::len);
+        let size_b = self.members.get(&rb).map_or(1, Vec::len);
+        let (keep, drop) = if size_a > size_b || (size_a == size_b && ra < rb) {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        let keep_was_named = self.has_named(keep, named_slots);
+        let drop_was_named = self.has_named(drop, named_slots);
+
+        let drop_members = self
+            .members
+            .swap_remove(&drop)
+            .unwrap_or_else(|| vec![drop]);
+        self.has_named.swap_remove(&drop);
+        for &m in &drop_members {
+            self.parent.insert(m, keep);
+        }
+
+        let keep_members = self.members.entry(keep).or_insert_with(|| vec![keep]);
+        keep_members.extend_from_slice(&drop_members);
+        keep_members.sort_unstable();
+        self.has_named
+            .insert(keep, keep_was_named || drop_was_named);
+
+        Some((keep, drop, keep_was_named, drop_was_named))
+    }
 }
 
 /// Diagnostics and exact public class diffs returned by
@@ -500,6 +639,10 @@ pub struct RlProgram {
     /// (adaptive `u32` `PSO`/`POS` CSR + 1-bit explicit flags + microsecond
     /// FBF dynamic delta overlay).
     role_store: CompactRoleStore,
+    /// Sparse canonical-representative union-find for `owl:sameAs` (`eq-*`,
+    /// `prp-fp`, `prp-ifp`, `cls-maxc1`/`cls-maxqc1`, `cls-key`). Empty (0 B)
+    /// when no individuals are merged.
+    equiv: EquivTable,
 
     // ---- compiled static TBox/RBox rule tables & trigger/reverse indexes ----
     /// Closed sub → supers adjacency for the subClassOf hierarchy (including
@@ -552,6 +695,16 @@ pub struct RlProgram {
     maxc0_by_class: FxMap<ConceptName, Vec<usize>>,
     maxc0_by_role: FxMap<RoleName, Vec<usize>>,
     maxc0_by_filler: FxMap<ConceptName, Vec<usize>>,
+    /// Compiled `cls-maxc1` / `cls-maxqc1` trigger indexes.
+    maxc1_rules: Vec<MaxCardOneRule>,
+    maxc1_by_class: FxMap<ConceptName, Vec<usize>>,
+    maxc1_by_role: FxMap<RoleName, Vec<usize>>,
+    maxc1_by_filler: FxMap<ConceptName, Vec<usize>>,
+    /// Compiled `cls-key` (`HasKey`) trigger indexes.
+    has_key_rules: Vec<HasKeyRule>,
+    has_key_by_class: FxMap<ConceptName, Vec<usize>>,
+    has_key_by_atomic_role: FxMap<RoleName, Vec<usize>>,
+    has_key_by_inverse_role: FxMap<RoleName, Vec<usize>>,
 
     // ---- input rule data (populated by `from_ontology_validated`) ----
     /// `(C, [D₁, …, Dₙ])`: `C ≡ D₁ ⊓ … ⊓ Dₙ`.
@@ -592,6 +745,22 @@ pub struct RlProgram {
     has_value_unsat: BTreeSet<ConceptName>,
     /// `(C, R, D)`: `C ⊑ ≤0 R.D` (with `D = None` for `≤0 R.⊤` / `∀R.⊥`).
     max_cardinality_zero: Vec<(ConceptName, RoleName, Option<ConceptName>)>,
+    /// Functional object properties (`prp-fp`).
+    functional_roles: BTreeSet<RoleName>,
+    /// Inverse-functional object properties (`prp-ifp`).
+    inverse_functional_roles: BTreeSet<RoleName>,
+    /// Raw `cls-maxc1` / `cls-maxqc1` rules accumulated during absorption.
+    raw_maxc1_rules: Vec<MaxCardOneRule>,
+    /// Raw object-property `HasKey` rules accumulated during absorption.
+    raw_has_key_rules: Vec<HasKeyRule>,
+    /// Exact multiplicities of explicit `Axiom::SameIndividual(inds)`.
+    explicit_same_axioms: FxMap<Vec<IndividualName>, usize>,
+    /// Exact multiplicities of explicit `Axiom::DifferentIndividuals(inds)`.
+    explicit_diff_axioms: FxMap<Vec<IndividualName>, usize>,
+    /// Compiled pairwise distinctness constraints from active `explicit_diff_axioms`.
+    diff_pairs: FxSet<(IndividualName, IndividualName)>,
+    /// True iff any active `DifferentIndividuals` lists the same individual twice.
+    self_diff_clash: bool,
 
     /// Set after `saturate()` / `apply_delta*()`. `inconsistent` ⇔ a clash holds.
     inconsistent: bool,
@@ -774,6 +943,38 @@ impl RlProgram {
                                 (names[j], names[i])
                             };
                             prog.disjoint_role_pairs.insert(pair);
+                        }
+                    }
+                }
+                Axiom::FunctionalObjectProperty(Role::Atomic(r)) => {
+                    prog.functional_roles.insert(*r);
+                }
+                Axiom::FunctionalObjectProperty(Role::Inverse(r)) => {
+                    prog.inverse_functional_roles.insert(*r);
+                }
+                Axiom::InverseFunctionalObjectProperty(Role::Atomic(r)) => {
+                    prog.inverse_functional_roles.insert(*r);
+                }
+                Axiom::InverseFunctionalObjectProperty(Role::Inverse(r)) => {
+                    prog.functional_roles.insert(*r);
+                }
+                Axiom::SameIndividual(inds) => {
+                    *prog.explicit_same_axioms.entry(inds.clone()).or_default() += 1;
+                }
+                Axiom::DifferentIndividuals(inds) => {
+                    *prog.explicit_diff_axioms.entry(inds.clone()).or_default() += 1;
+                }
+                Axiom::HasKey(class_expr, obj_props, data_props) if data_props.is_empty() => {
+                    if let Some(cls) = prog.materialize_sub_concept(class_expr) {
+                        let mut roles: Vec<Role> = obj_props
+                            .iter()
+                            .copied()
+                            .filter(|r| matches!(r, Role::Atomic(_) | Role::Inverse(_)))
+                            .collect();
+                        if roles.len() == obj_props.len() {
+                            roles.sort_unstable();
+                            roles.dedup();
+                            prog.raw_has_key_rules.push(HasKeyRule { class: cls, roles });
                         }
                     }
                 }
@@ -1068,8 +1269,27 @@ impl RlProgram {
             }
             Concept::AtMost(0, Role::Atomic(r), inner) => match inner.as_ref() {
                 Concept::Top => self.max_cardinality_zero.push((lhs_name, *r, None)),
-                Concept::Named(d) => self.max_cardinality_zero.push((lhs_name, *r, Some(*d))),
-                _ => {}
+                _ => {
+                    if let Some(d) = self.materialize_sub_concept(inner) {
+                        self.max_cardinality_zero.push((lhs_name, *r, Some(d)));
+                    }
+                }
+            },
+            Concept::AtMost(1, Role::Atomic(r), inner) => match inner.as_ref() {
+                Concept::Top => self.raw_maxc1_rules.push(MaxCardOneRule {
+                    class: lhs_name,
+                    role: *r,
+                    filler: None,
+                }),
+                _ => {
+                    if let Some(d) = self.materialize_sub_concept(inner) {
+                        self.raw_maxc1_rules.push(MaxCardOneRule {
+                            class: lhs_name,
+                            role: *r,
+                            filler: Some(d),
+                        });
+                    }
+                }
             },
             _ => {}
         }
@@ -1136,6 +1356,87 @@ impl RlProgram {
         self.role_store.explicit_count(r, a, b)
     }
 
+    /// Exact multiplicity of explicit `SameIndividual(inds)` currently live.
+    #[must_use]
+    pub fn explicit_same_count(&self, inds: &[IndividualName]) -> usize {
+        self.explicit_same_axioms.get(inds).copied().unwrap_or(0)
+    }
+
+    /// Exact multiplicity of explicit `DifferentIndividuals(inds)` currently live.
+    #[must_use]
+    pub fn explicit_different_count(&self, inds: &[IndividualName]) -> usize {
+        self.explicit_diff_axioms.get(inds).copied().unwrap_or(0)
+    }
+
+    /// Canonical `owl:sameAs` representative of `ind` in the saturated program.
+    #[inline]
+    #[must_use]
+    pub fn canonical_individual(&self, ind: IndividualName) -> IndividualName {
+        self.equiv.find(ind)
+    }
+
+    /// `true` iff `a` and `b` are proven `owl:sameAs` in the saturated program.
+    #[inline]
+    #[must_use]
+    pub fn are_same_individual(&self, a: IndividualName, b: IndividualName) -> bool {
+        self.equiv.find(a) == self.equiv.find(b)
+    }
+
+    /// `true` iff this program contains any equality / distinctness axioms or
+    /// equality-generating rules (`SameIndividual`, `DifferentIndividuals`,
+    /// `Functional`, `InverseFunctional`, `≤1 R.C`, `HasKey`), or currently has
+    /// active merged equivalence classes. When `false`, the FBF hot path runs
+    /// with zero union-find overhead.
+    #[inline]
+    fn has_equality_rules(&self) -> bool {
+        !self.equiv.is_empty()
+            || !self.functional_roles.is_empty()
+            || !self.inverse_functional_roles.is_empty()
+            || !self.maxc1_rules.is_empty()
+            || !self.raw_maxc1_rules.is_empty()
+            || !self.has_key_rules.is_empty()
+            || !self.raw_has_key_rules.is_empty()
+            || !self.explicit_same_axioms.is_empty()
+            || !self.explicit_diff_axioms.is_empty()
+    }
+
+    /// `true` iff any equality-generating rule (other than explicit `SameIndividual`)
+    /// is compiled on this program.
+    #[inline]
+    fn has_equality_generating_rules(&self) -> bool {
+        !self.functional_roles.is_empty()
+            || !self.inverse_functional_roles.is_empty()
+            || !self.maxc1_rules.is_empty()
+            || !self.has_key_rules.is_empty()
+    }
+
+    #[inline]
+    fn rep(&self, ind: IndividualName) -> IndividualName {
+        self.equiv.find(ind)
+    }
+
+    fn rebuild_diff_pairs(&mut self) {
+        self.diff_pairs.clear();
+        self.self_diff_clash = false;
+        for (inds, &cnt) in &self.explicit_diff_axioms {
+            if cnt == 0 || inds.len() < 2 {
+                continue;
+            }
+            for i in 0..inds.len() {
+                for j in (i + 1)..inds.len() {
+                    let a = inds[i];
+                    let b = inds[j];
+                    if a == b {
+                        self.self_diff_clash = true;
+                    } else {
+                        let pair = if a < b { (a, b) } else { (b, a) };
+                        self.diff_pairs.insert(pair);
+                    }
+                }
+            }
+        }
+    }
+
     /// `true` iff `ind` is a named source individual (not an anonymous blank node).
     #[inline]
     #[must_use]
@@ -1146,10 +1447,11 @@ impl RlProgram {
             .unwrap_or(false)
     }
 
-    /// Collect all saturated classes of individual `ind` in deterministic order.
+    /// Collect all saturated classes of individual `ind` in deterministic order
+    /// (resolving `owl:sameAs` canonical representatives).
     #[must_use]
     pub fn saturated_classes_vec(&self, ind: IndividualName) -> Vec<ConceptName> {
-        self.class_store.classes_of_vec(ind)
+        self.class_store.classes_of_vec(self.rep(ind))
     }
 
     /// Approximate heap memory in bytes occupied by the packed columnar class
@@ -1403,6 +1705,52 @@ impl RlProgram {
                 self.maxc0_by_filler.entry(d_name).or_default().push(idx);
             }
         }
+
+        // 8. `cls-maxc1` / `cls-maxqc1` trigger indexes.
+        self.maxc1_rules.clear();
+        self.maxc1_by_class.clear();
+        self.maxc1_by_role.clear();
+        self.maxc1_by_filler.clear();
+        let mut seen_maxc1: FxSet<MaxCardOneRule> = FxSet::default();
+        for &rule in &self.raw_maxc1_rules {
+            if seen_maxc1.insert(rule) {
+                let idx = self.maxc1_rules.len();
+                self.maxc1_by_class.entry(rule.class).or_default().push(idx);
+                self.maxc1_by_role.entry(rule.role).or_default().push(idx);
+                if let Some(d_name) = rule.filler {
+                    self.maxc1_by_filler.entry(d_name).or_default().push(idx);
+                }
+                self.maxc1_rules.push(rule);
+            }
+        }
+
+        // 9. `cls-key` (`HasKey`) trigger indexes.
+        self.has_key_rules.clear();
+        self.has_key_by_class.clear();
+        self.has_key_by_atomic_role.clear();
+        self.has_key_by_inverse_role.clear();
+        let mut seen_keys: FxSet<HasKeyRule> = FxSet::default();
+        for rule in &self.raw_has_key_rules {
+            if seen_keys.insert(rule.clone()) {
+                let idx = self.has_key_rules.len();
+                self.has_key_by_class.entry(rule.class).or_default().push(idx);
+                for &role in &rule.roles {
+                    match role {
+                        Role::Atomic(r) => {
+                            self.has_key_by_atomic_role.entry(r).or_default().push(idx);
+                        }
+                        Role::Inverse(r) => {
+                            self.has_key_by_inverse_role.entry(r).or_default().push(idx);
+                        }
+                        Role::Top => {}
+                    }
+                }
+                self.has_key_rules.push(rule.clone());
+            }
+        }
+
+        // 10. Distinctness pairs from active `DifferentIndividuals`.
+        self.rebuild_diff_pairs();
     }
 
     /// Insert `C(a)` into the live materialized store. Returns `true` iff novel.
@@ -1429,6 +1777,171 @@ impl RlProgram {
         self.role_store.remove_live(r, a, b)
     }
 
+    /// Merge two individuals under `owl:sameAs` canonical-representative
+    /// singularization, migrating all live class & role facts from `drop` to
+    /// `keep`, re-triggering `cls-hv2` and anon→named `cls-key` checks, and
+    /// recording chronological undo ops and pre-merge class snapshots when
+    /// requested by an incremental addition delta.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_individuals(
+        &mut self,
+        a: IndividualName,
+        b: IndividualName,
+        pending_class: &mut VecDeque<(ConceptName, IndividualName)>,
+        pending_role: &mut VecDeque<(RoleName, IndividualName, IndividualName)>,
+        mut record_class: Option<&mut FxSet<(ConceptName, IndividualName)>>,
+        mut record_role: Option<&mut FxSet<(RoleName, IndividualName, IndividualName)>>,
+        mut undo_log: Option<&mut Vec<DeltaUndoOp>>,
+        pre_merge_classes: Option<&mut FxMap<IndividualName, Vec<ConceptName>>>,
+    ) -> bool {
+        let ra = self.equiv.find(a);
+        let rb = self.equiv.find(b);
+        if ra == rb {
+            return false;
+        }
+
+        // Snapshot pre-merge classes for every member of both classes BEFORE
+        // the first merge touching them during this delta, subtracting any
+        // class newly inserted onto that root earlier in the same delta so the
+        // saved snapshot reflects the exact pre-delta state.
+        if let Some(pre) = pre_merge_classes {
+            for root in [ra, rb] {
+                let members: Vec<IndividualName> = match self.equiv.members_slice(root) {
+                    Some(slice) => slice.to_vec(),
+                    None => vec![root],
+                };
+                let any_unrecorded = members.iter().any(|m| !pre.contains_key(m));
+                if any_unrecorded {
+                    let mut old_cls = self.class_store.classes_of_vec(root);
+                    if let Some(rec) = record_class.as_deref() {
+                        old_cls.retain(|&c| !rec.contains(&(c, root)));
+                    }
+                    for m in members {
+                        pre.entry(m).or_insert_with(|| old_cls.clone());
+                    }
+                }
+            }
+        }
+
+        let Some((keep, drop, keep_was_named, drop_was_named)) =
+            self.equiv.union(ra, rb, &self.named_individual_slots)
+        else {
+            return false;
+        };
+
+        // 1. Migrate live class memberships `drop -> keep`.
+        let drop_classes = self.class_store.classes_of_vec(drop);
+        for c in drop_classes {
+            if self.remove_class_live(c, drop)
+                && let Some(log) = undo_log.as_deref_mut()
+            {
+                log.push(DeltaUndoOp::RemovedClass(c, drop));
+            }
+            if self.insert_class_live(c, keep) {
+                if let Some(log) = undo_log.as_deref_mut() {
+                    log.push(DeltaUndoOp::AddedClass(c, keep));
+                }
+                pending_class.push_back((c, keep));
+                if let Some(rec) = record_class.as_deref_mut() {
+                    rec.insert((c, keep));
+                }
+            }
+        }
+
+        // 2. Migrate live role edges incident to `drop -> keep`.
+        let mut removed_roles: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut added_roles: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        self.role_store.remap_live_individual(
+            drop,
+            keep,
+            |r, x, y| removed_roles.push((r, x, y)),
+            |r, x, y| added_roles.push((r, x, y)),
+        );
+        if let Some(log) = undo_log.as_deref_mut() {
+            for &(r, x, y) in &removed_roles {
+                log.push(DeltaUndoOp::RemovedRole(r, x, y));
+            }
+            for &(r, x, y) in &added_roles {
+                log.push(DeltaUndoOp::AddedRole(r, x, y));
+            }
+        }
+        for (r, x, y) in added_roles {
+            pending_role.push_back((r, x, y));
+            if let Some(rec) = record_role.as_deref_mut() {
+                rec.insert((r, x, y));
+            }
+        }
+
+        // 3. `cls-hv2` nominal merge trigger: if any `∃R.{val} ⊑ C` nominal now
+        //    resolves to `keep`, existing `R(u, keep)` edges now entail `C(u)`.
+        if !self.has_value_lhs.is_empty() {
+            let mut hv_derived: Vec<(ConceptName, IndividualName)> = Vec::new();
+            for &(c, r, val) in &self.has_value_lhs {
+                if self.equiv.find(val) == keep
+                    && let Some(store) = self.role_store.role(r)
+                {
+                    store.for_each_source(keep.as_u32(), |u| {
+                        hv_derived.push((c, IndividualName::from_raw(u)));
+                    });
+                }
+            }
+            for (c, u) in hv_derived {
+                if self.insert_class_live(c, u) {
+                    if let Some(log) = undo_log.as_deref_mut() {
+                        log.push(DeltaUndoOp::AddedClass(c, u));
+                    }
+                    pending_class.push_back((c, u));
+                    if let Some(rec) = record_class.as_deref_mut() {
+                        rec.insert((c, u));
+                    }
+                }
+            }
+        }
+
+        // 4. `cls-key` anon -> named transition: if `keep` was previously an
+        //    exclusively anonymous equivalence class and just absorbed a named
+        //    individual, re-enqueue its key classes and incoming/outgoing key
+        //    edges so `HasKey` fires for `keep` as both subject and witness.
+        if !keep_was_named && drop_was_named && !self.has_key_rules.is_empty() {
+            let keep_classes = self.class_store.classes_of_vec(keep);
+            for c in keep_classes {
+                if self.has_key_by_class.contains_key(&c) {
+                    pending_class.push_back((c, keep));
+                }
+            }
+            let mut atomic_roles: Vec<RoleName> =
+                self.has_key_by_atomic_role.keys().copied().collect();
+            atomic_roles.sort_unstable();
+            for r in atomic_roles {
+                if let Some(store) = self.role_store.role(r) {
+                    let mut srcs = Vec::new();
+                    store.for_each_source(keep.as_u32(), |u| {
+                        srcs.push(IndividualName::from_raw(u));
+                    });
+                    for u in srcs {
+                        pending_role.push_back((r, u, keep));
+                    }
+                }
+            }
+            let mut inv_roles: Vec<RoleName> =
+                self.has_key_by_inverse_role.keys().copied().collect();
+            inv_roles.sort_unstable();
+            for r in inv_roles {
+                if let Some(store) = self.role_store.role(r) {
+                    let mut tgts = Vec::new();
+                    store.for_each_target(keep.as_u32(), |u| {
+                        tgts.push(IndividualName::from_raw(u));
+                    });
+                    for u in tgts {
+                        pending_role.push_back((r, keep, u));
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
     /// True semi-naive forward saturation loop over pending delta queues.
     /// Every tuple in `pending_class` / `pending_role` must already be present
     /// in the live store before popping.
@@ -1440,29 +1953,53 @@ impl RlProgram {
     ///   snapshots via Rayon, pre-filtering redundant derivations lock-free on
     ///   worker threads and merging chunks in strict index order so outputs are
     ///   byte-identical across `threads ∈ {1, 2, 4, 8, …}`.
+    #[allow(clippy::too_many_arguments)]
     fn saturate_queues(
         &mut self,
         pending_class: &mut VecDeque<(ConceptName, IndividualName)>,
         pending_role: &mut VecDeque<(RoleName, IndividualName, IndividualName)>,
         mut record_class: Option<&mut FxSet<(ConceptName, IndividualName)>>,
         mut record_role: Option<&mut FxSet<(RoleName, IndividualName, IndividualName)>>,
+        mut undo_log: Option<&mut Vec<DeltaUndoOp>>,
+        mut pre_merge_classes: Option<&mut FxMap<IndividualName, Vec<ConceptName>>>,
         cancel: Option<&crate::cancel::CancellationToken>,
     ) -> Result<(), crate::cancel::Cancelled> {
         const PARALLEL_WAVE_THRESHOLD: usize = 4096;
         const PARALLEL_CHUNK_SIZE: usize = 2048;
         type ClassFact = (ConceptName, IndividualName);
         type RoleFact = (RoleName, IndividualName, IndividualName);
-        type BspWaveResult = Result<Vec<(Vec<ClassFact>, Vec<RoleFact>)>, crate::cancel::Cancelled>;
+        type EqFact = (IndividualName, IndividualName);
+        type BspWaveResult =
+            Result<Vec<(Vec<ClassFact>, Vec<RoleFact>, Vec<EqFact>)>, crate::cancel::Cancelled>;
 
         let mut emit_class: Vec<ClassFact> = Vec::new();
         let mut emit_role: Vec<RoleFact> = Vec::new();
+        let mut emit_eq: Vec<EqFact> = Vec::new();
         let mut steps: u64 = 0;
+        let check_eq = self.has_equality_generating_rules();
 
         while !pending_class.is_empty() || !pending_role.is_empty() {
             if pending_class.len() + pending_role.len() >= PARALLEL_WAVE_THRESHOLD {
                 check_cancel(cancel)?;
-                let wave_class: Vec<ClassFact> = pending_class.drain(..).collect();
-                let wave_role: Vec<RoleFact> = pending_role.drain(..).collect();
+                let has_equiv = !self.equiv.is_empty();
+                let wave_class: Vec<ClassFact> = if has_equiv {
+                    pending_class
+                        .drain(..)
+                        .map(|(c, a)| (c, self.rep(a)))
+                        .filter(|&(c, a)| self.class_store.contains_live(c, a))
+                        .collect()
+                } else {
+                    pending_class.drain(..).collect()
+                };
+                let wave_role: Vec<RoleFact> = if has_equiv {
+                    pending_role
+                        .drain(..)
+                        .map(|(r, a, b)| (r, self.rep(a), self.rep(b)))
+                        .filter(|&(r, a, b)| self.role_store.contains_live(r, a, b))
+                        .collect()
+                } else {
+                    pending_role.drain(..).collect()
+                };
 
                 // Read-only parallel BSP evaluation over immutable `&*self`.
                 let class_chunks: BspWaveResult = wave_class
@@ -1470,15 +2007,39 @@ impl RlProgram {
                     .map(|chunk| {
                         let mut lc = Vec::new();
                         let mut lr = Vec::new();
+                        let mut le = Vec::new();
                         let mut raw_c = Vec::new();
                         let mut raw_r = Vec::new();
+                        let mut raw_e = Vec::new();
                         for (i, &(c, a)) in chunk.iter().enumerate() {
                             if (i & 255) == 0 {
                                 check_cancel(cancel)?;
                             }
                             raw_c.clear();
                             raw_r.clear();
-                            self.collect_class_forward_consequences(c, a, &mut raw_c, &mut raw_r);
+                            if check_eq {
+                                raw_e.clear();
+                                self.collect_class_forward_consequences(
+                                    c,
+                                    a,
+                                    &mut raw_c,
+                                    &mut raw_r,
+                                    Some(&mut raw_e),
+                                );
+                                for &(ea, eb) in &raw_e {
+                                    if self.rep(ea) != self.rep(eb) {
+                                        le.push((ea, eb));
+                                    }
+                                }
+                            } else {
+                                self.collect_class_forward_consequences(
+                                    c,
+                                    a,
+                                    &mut raw_c,
+                                    &mut raw_r,
+                                    None,
+                                );
+                            }
                             for &(nc, na) in &raw_c {
                                 if !self.class_store.contains_live(nc, na) {
                                     lc.push((nc, na));
@@ -1490,7 +2051,7 @@ impl RlProgram {
                                 }
                             }
                         }
-                        Ok((lc, lr))
+                        Ok((lc, lr, le))
                     })
                     .collect();
                 let class_chunks = class_chunks?;
@@ -1500,15 +2061,41 @@ impl RlProgram {
                     .map(|chunk| {
                         let mut lc = Vec::new();
                         let mut lr = Vec::new();
+                        let mut le = Vec::new();
                         let mut raw_c = Vec::new();
                         let mut raw_r = Vec::new();
+                        let mut raw_e = Vec::new();
                         for (i, &(r, a, b)) in chunk.iter().enumerate() {
                             if (i & 255) == 0 {
                                 check_cancel(cancel)?;
                             }
                             raw_c.clear();
                             raw_r.clear();
-                            self.collect_role_forward_consequences(r, a, b, &mut raw_c, &mut raw_r);
+                            if check_eq {
+                                raw_e.clear();
+                                self.collect_role_forward_consequences(
+                                    r,
+                                    a,
+                                    b,
+                                    &mut raw_c,
+                                    &mut raw_r,
+                                    Some(&mut raw_e),
+                                );
+                                for &(ea, eb) in &raw_e {
+                                    if self.rep(ea) != self.rep(eb) {
+                                        le.push((ea, eb));
+                                    }
+                                }
+                            } else {
+                                self.collect_role_forward_consequences(
+                                    r,
+                                    a,
+                                    b,
+                                    &mut raw_c,
+                                    &mut raw_r,
+                                    None,
+                                );
+                            }
                             for &(nc, na) in &raw_c {
                                 if !self.class_store.contains_live(nc, na) {
                                     lc.push((nc, na));
@@ -1520,17 +2107,22 @@ impl RlProgram {
                                 }
                             }
                         }
-                        Ok((lc, lr))
+                        Ok((lc, lr, le))
                     })
                     .collect();
                 let role_chunks = role_chunks?;
 
                 // Deterministic chunk-order merge into compact live stores.
-                let use_bulk_csr = record_role.is_none();
+                let use_bulk_csr = record_role.is_none() && undo_log.is_none();
                 let mut grouped_roles: FxMap<RoleName, Vec<(u32, u32)>> = FxMap::default();
-                for (lc, lr) in class_chunks.into_iter().chain(role_chunks) {
+                let mut pending_merges: Vec<EqFact> = Vec::new();
+                for (lc, lr, le) in class_chunks.into_iter().chain(role_chunks) {
                     for (nc, na) in lc {
+                        let na = self.rep(na);
                         if self.insert_class_live(nc, na) {
+                            if let Some(log) = undo_log.as_deref_mut() {
+                                log.push(DeltaUndoOp::AddedClass(nc, na));
+                            }
                             pending_class.push_back((nc, na));
                             if let Some(rec) = record_class.as_deref_mut() {
                                 rec.insert((nc, na));
@@ -1539,6 +2131,8 @@ impl RlProgram {
                     }
                     if use_bulk_csr {
                         for (nr, na, nb) in lr {
+                            let na = self.rep(na);
+                            let nb = self.rep(nb);
                             grouped_roles
                                 .entry(nr)
                                 .or_default()
@@ -1546,13 +2140,21 @@ impl RlProgram {
                         }
                     } else {
                         for (nr, na, nb) in lr {
+                            let na = self.rep(na);
+                            let nb = self.rep(nb);
                             if self.insert_role_live(nr, na, nb) {
+                                if let Some(log) = undo_log.as_deref_mut() {
+                                    log.push(DeltaUndoOp::AddedRole(nr, na, nb));
+                                }
                                 pending_role.push_back((nr, na, nb));
                                 if let Some(rec) = record_role.as_deref_mut() {
                                     rec.insert((nr, na, nb));
                                 }
                             }
                         }
+                    }
+                    if !le.is_empty() {
+                        pending_merges.extend(le);
                     }
                 }
                 if use_bulk_csr && !grouped_roles.is_empty() {
@@ -1574,21 +2176,59 @@ impl RlProgram {
                         }
                     }
                 }
+                for (ea, eb) in pending_merges {
+                    self.merge_individuals(
+                        ea,
+                        eb,
+                        pending_class,
+                        pending_role,
+                        record_class.as_deref_mut(),
+                        record_role.as_deref_mut(),
+                        undo_log.as_deref_mut(),
+                        pre_merge_classes.as_deref_mut(),
+                    );
+                }
                 continue;
             }
 
-            while let Some((c, a)) = pending_class.pop_front() {
+            while let Some((c, raw_a)) = pending_class.pop_front() {
                 if steps & 255 == 0 {
                     check_cancel(cancel)?;
                 }
                 steps += 1;
 
+                let a = self.rep(raw_a);
+                if a != raw_a && !self.class_store.contains_live(c, a) {
+                    continue;
+                }
+
                 emit_class.clear();
                 emit_role.clear();
-                self.collect_class_forward_consequences(c, a, &mut emit_class, &mut emit_role);
+                if check_eq {
+                    emit_eq.clear();
+                    self.collect_class_forward_consequences(
+                        c,
+                        a,
+                        &mut emit_class,
+                        &mut emit_role,
+                        Some(&mut emit_eq),
+                    );
+                } else {
+                    self.collect_class_forward_consequences(
+                        c,
+                        a,
+                        &mut emit_class,
+                        &mut emit_role,
+                        None,
+                    );
+                }
 
                 for &(nc, na) in &emit_class {
+                    let na = self.rep(na);
                     if self.insert_class_live(nc, na) {
+                        if let Some(log) = undo_log.as_deref_mut() {
+                            log.push(DeltaUndoOp::AddedClass(nc, na));
+                        }
                         pending_class.push_back((nc, na));
                         if let Some(rec) = record_class.as_deref_mut() {
                             rec.insert((nc, na));
@@ -1596,27 +2236,75 @@ impl RlProgram {
                     }
                 }
                 for &(nr, na, nb) in &emit_role {
+                    let na = self.rep(na);
+                    let nb = self.rep(nb);
                     if self.insert_role_live(nr, na, nb) {
+                        if let Some(log) = undo_log.as_deref_mut() {
+                            log.push(DeltaUndoOp::AddedRole(nr, na, nb));
+                        }
                         pending_role.push_back((nr, na, nb));
                         if let Some(rec) = record_role.as_deref_mut() {
                             rec.insert((nr, na, nb));
                         }
+                    }
+                }
+                if check_eq && !emit_eq.is_empty() {
+                    for &(ea, eb) in &emit_eq {
+                        self.merge_individuals(
+                            ea,
+                            eb,
+                            pending_class,
+                            pending_role,
+                            record_class.as_deref_mut(),
+                            record_role.as_deref_mut(),
+                            undo_log.as_deref_mut(),
+                            pre_merge_classes.as_deref_mut(),
+                        );
                     }
                 }
             }
 
-            while let Some((r, a, b)) = pending_role.pop_front() {
+            while let Some((r, raw_a, raw_b)) = pending_role.pop_front() {
                 if steps & 255 == 0 {
                     check_cancel(cancel)?;
                 }
                 steps += 1;
 
+                let a = self.rep(raw_a);
+                let b = self.rep(raw_b);
+                if (a != raw_a || b != raw_b) && !self.role_store.contains_live(r, a, b) {
+                    continue;
+                }
+
                 emit_class.clear();
                 emit_role.clear();
-                self.collect_role_forward_consequences(r, a, b, &mut emit_class, &mut emit_role);
+                if check_eq {
+                    emit_eq.clear();
+                    self.collect_role_forward_consequences(
+                        r,
+                        a,
+                        b,
+                        &mut emit_class,
+                        &mut emit_role,
+                        Some(&mut emit_eq),
+                    );
+                } else {
+                    self.collect_role_forward_consequences(
+                        r,
+                        a,
+                        b,
+                        &mut emit_class,
+                        &mut emit_role,
+                        None,
+                    );
+                }
 
                 for &(nc, na) in &emit_class {
+                    let na = self.rep(na);
                     if self.insert_class_live(nc, na) {
+                        if let Some(log) = undo_log.as_deref_mut() {
+                            log.push(DeltaUndoOp::AddedClass(nc, na));
+                        }
                         pending_class.push_back((nc, na));
                         if let Some(rec) = record_class.as_deref_mut() {
                             rec.insert((nc, na));
@@ -1624,16 +2312,94 @@ impl RlProgram {
                     }
                 }
                 for &(nr, na, nb) in &emit_role {
+                    let na = self.rep(na);
+                    let nb = self.rep(nb);
                     if self.insert_role_live(nr, na, nb) {
+                        if let Some(log) = undo_log.as_deref_mut() {
+                            log.push(DeltaUndoOp::AddedRole(nr, na, nb));
+                        }
                         pending_role.push_back((nr, na, nb));
                         if let Some(rec) = record_role.as_deref_mut() {
                             rec.insert((nr, na, nb));
                         }
+                    }
+                }
+                if check_eq && !emit_eq.is_empty() {
+                    for &(ea, eb) in &emit_eq {
+                        self.merge_individuals(
+                            ea,
+                            eb,
+                            pending_class,
+                            pending_role,
+                            record_class.as_deref_mut(),
+                            record_role.as_deref_mut(),
+                            undo_log.as_deref_mut(),
+                            pre_merge_classes.as_deref_mut(),
+                        );
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// `true` iff canonical individuals `x` and `y` share at least one named
+    /// witness `z` along `role` (`R(x, z) ∧ R(y, z)` for atomic `R`, or
+    /// `R(z, x) ∧ R(z, y)` for inverse `R⁻`).
+    fn roles_share_named_witness(&self, role: Role, x: IndividualName, y: IndividualName) -> bool {
+        match role {
+            Role::Atomic(r) => {
+                let Some(store) = self.role_store.role(r) else {
+                    return false;
+                };
+                let dx = store.degree_fwd(x.as_u32());
+                let dy = store.degree_fwd(y.as_u32());
+                if dx == 0 || dy == 0 {
+                    return false;
+                }
+                if dx <= dy {
+                    store.any_target(x.as_u32(), |z| {
+                        store.contains_live(y.as_u32(), z)
+                            && self
+                                .equiv
+                                .has_named(IndividualName::from_raw(z), &self.named_individual_slots)
+                    })
+                } else {
+                    store.any_target(y.as_u32(), |z| {
+                        store.contains_live(x.as_u32(), z)
+                            && self
+                                .equiv
+                                .has_named(IndividualName::from_raw(z), &self.named_individual_slots)
+                    })
+                }
+            }
+            Role::Inverse(r) => {
+                let Some(store) = self.role_store.role(r) else {
+                    return false;
+                };
+                let dx = store.degree_inv(x.as_u32());
+                let dy = store.degree_inv(y.as_u32());
+                if dx == 0 || dy == 0 {
+                    return false;
+                }
+                if dx <= dy {
+                    store.any_source(x.as_u32(), |z| {
+                        store.contains_live(z, y.as_u32())
+                            && self
+                                .equiv
+                                .has_named(IndividualName::from_raw(z), &self.named_individual_slots)
+                    })
+                } else {
+                    store.any_source(y.as_u32(), |z| {
+                        store.contains_live(z, x.as_u32())
+                            && self
+                                .equiv
+                                .has_named(IndividualName::from_raw(z), &self.named_individual_slots)
+                    })
+                }
+            }
+            Role::Top => false,
+        }
     }
 
     /// Collect all immediate consequences of class fact `c(a)` against the live store.
@@ -1643,6 +2409,7 @@ impl RlProgram {
         a: IndividualName,
         emit_class: &mut Vec<(ConceptName, IndividualName)>,
         emit_role: &mut Vec<(RoleName, IndividualName, IndividualName)>,
+        emit_eq: Option<&mut Vec<(IndividualName, IndividualName)>>,
     ) {
         // 1. `cax-sco`: (C ⊑ D) ∧ C(a) → D(a).
         if let Some(sups) = self.subclass_supers.get(&c) {
@@ -1664,11 +2431,11 @@ impl RlProgram {
                 }
             }
         }
-        // 3. `cls-hv1`: (C ⊑ ∃R.{val}) ∧ C(a) → R(a, val).
+        // 3. `cls-hv1`: (C ⊑ ∃R.{val}) ∧ C(a) → R(a, rep(val)).
         if let Some(hv_idxs) = self.hv_rhs_by_class.get(&c) {
             for &idx in hv_idxs {
                 let (_, r, val) = self.has_value_rhs[idx];
-                emit_role.push((r, a, val));
+                emit_role.push((r, a, self.rep(val)));
             }
         }
         // 4. `cls-avf`: (C ⊑ ∀R.D) ∧ C(a) ∧ R(a, y) → D(y).
@@ -1693,6 +2460,176 @@ impl RlProgram {
                 }
             }
         }
+
+        let Some(eq_out) = emit_eq else {
+            return;
+        };
+
+        // 6. `cls-maxc1` / `cls-maxqc1` triggered by subject class `c(a)`.
+        if let Some(mc_idxs) = self.maxc1_by_class.get(&c) {
+            for &idx in mc_idxs {
+                let rule = self.maxc1_rules[idx];
+                let Some(store) = self.role_store.role(rule.role) else {
+                    continue;
+                };
+                if store.degree_fwd(a.as_u32()) < 2 {
+                    continue;
+                }
+                let mut first_y: Option<IndividualName> = None;
+                store.for_each_target(a.as_u32(), |y_raw| {
+                    let y = IndividualName::from_raw(y_raw);
+                    if rule
+                        .filler
+                        .is_none_or(|d| self.class_store.contains_live(d, y))
+                    {
+                        if let Some(y0) = first_y {
+                            eq_out.push((y0, y));
+                        } else {
+                            first_y = Some(y);
+                        }
+                    }
+                });
+            }
+        }
+        // 7. `cls-maxqc1` triggered by filler class `c(a)` (where `a` is target `y`).
+        if let Some(mc_idxs) = self.maxc1_by_filler.get(&c) {
+            for &idx in mc_idxs {
+                let rule = self.maxc1_rules[idx];
+                let Some(store) = self.role_store.role(rule.role) else {
+                    continue;
+                };
+                let Some(filler) = rule.filler else {
+                    continue;
+                };
+                store.for_each_source(a.as_u32(), |x_raw| {
+                    let x = IndividualName::from_raw(x_raw);
+                    if store.degree_fwd(x_raw) >= 2 && self.class_store.contains_live(rule.class, x)
+                    {
+                        let mut partner: Option<IndividualName> = None;
+                        store.any_target(x_raw, |y0_raw| {
+                            if y0_raw != a.as_u32() {
+                                let y0 = IndividualName::from_raw(y0_raw);
+                                if self.class_store.contains_live(filler, y0) {
+                                    partner = Some(y0);
+                                    return true;
+                                }
+                            }
+                            false
+                        });
+                        if let Some(y0) = partner {
+                            eq_out.push((y0, a));
+                        }
+                    }
+                });
+            }
+        }
+        // 8. `cls-key` (`HasKey`) triggered by subject class `c(a)` (named only).
+        if let Some(hk_idxs) = self.has_key_by_class.get(&c)
+            && self.equiv.has_named(a, &self.named_individual_slots)
+        {
+            for &idx in hk_idxs {
+                let rule = &self.has_key_rules[idx];
+                if rule.roles.is_empty() {
+                    // Empty key list: all named members of `rule.class` collapse
+                    // via star-topology to the minimum named member.
+                    if let Some(members) = self.class_store.concept_members(rule.class) {
+                        let mut first_other: Option<IndividualName> = None;
+                        for raw in members.iter() {
+                            if raw == a.as_u32() {
+                                continue;
+                            }
+                            let ind = IndividualName::from_raw(raw);
+                            if self.equiv.has_named(ind, &self.named_individual_slots) {
+                                first_other = Some(ind);
+                                break;
+                            }
+                        }
+                        if let Some(other) = first_other {
+                            eq_out.push((other, a));
+                        }
+                    }
+                    continue;
+                }
+                // Pick the key role with minimal degree for `a` (early exit on 0).
+                let mut best_idx = 0usize;
+                let mut best_deg = usize::MAX;
+                for (ri, &role) in rule.roles.iter().enumerate() {
+                    let deg = match role {
+                        Role::Atomic(r) => {
+                            self.role_store.role(r).map_or(0, |s| s.degree_fwd(a.as_u32()))
+                        }
+                        Role::Inverse(r) => {
+                            self.role_store.role(r).map_or(0, |s| s.degree_inv(a.as_u32()))
+                        }
+                        Role::Top => 0,
+                    };
+                    if deg < best_deg {
+                        best_deg = deg;
+                        best_idx = ri;
+                        if deg == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best_deg == 0 {
+                    continue;
+                }
+                let best_role = rule.roles[best_idx];
+                match best_role {
+                    Role::Atomic(r) => {
+                        if let Some(store) = self.role_store.role(r) {
+                            store.for_each_target(a.as_u32(), |z_raw| {
+                                let z = IndividualName::from_raw(z_raw);
+                                if !self.equiv.has_named(z, &self.named_individual_slots) {
+                                    return;
+                                }
+                                store.for_each_source(z_raw, |y_raw| {
+                                    if y_raw == a.as_u32() {
+                                        return;
+                                    }
+                                    let y = IndividualName::from_raw(y_raw);
+                                    if self.class_store.contains_live(rule.class, y)
+                                        && self.equiv.has_named(y, &self.named_individual_slots)
+                                        && rule.roles.iter().enumerate().all(|(rj, &role)| {
+                                            rj == best_idx
+                                                || self.roles_share_named_witness(role, a, y)
+                                        })
+                                    {
+                                        eq_out.push((a, y));
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    Role::Inverse(r) => {
+                        if let Some(store) = self.role_store.role(r) {
+                            store.for_each_source(a.as_u32(), |z_raw| {
+                                let z = IndividualName::from_raw(z_raw);
+                                if !self.equiv.has_named(z, &self.named_individual_slots) {
+                                    return;
+                                }
+                                store.for_each_target(z_raw, |y_raw| {
+                                    if y_raw == a.as_u32() {
+                                        return;
+                                    }
+                                    let y = IndividualName::from_raw(y_raw);
+                                    if self.class_store.contains_live(rule.class, y)
+                                        && self.equiv.has_named(y, &self.named_individual_slots)
+                                        && rule.roles.iter().enumerate().all(|(rj, &role)| {
+                                            rj == best_idx
+                                                || self.roles_share_named_witness(role, a, y)
+                                        })
+                                    {
+                                        eq_out.push((a, y));
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    Role::Top => {}
+                }
+            }
+        }
     }
 
     /// Collect all immediate consequences of role fact `r(a, b)` against the live store.
@@ -1703,6 +2640,7 @@ impl RlProgram {
         b: IndividualName,
         emit_class: &mut Vec<(ConceptName, IndividualName)>,
         emit_role: &mut Vec<(RoleName, IndividualName, IndividualName)>,
+        emit_eq: Option<&mut Vec<(IndividualName, IndividualName)>>,
     ) {
         // 1. `prp-dom`: (R domain C) ∧ R(a, b) → C(a).
         if let Some(doms) = self.domain.get(&r) {
@@ -1753,11 +2691,11 @@ impl RlProgram {
                 }
             }
         }
-        // 7. `cls-hv2`: (∃R.{val} ⊑ C) ∧ R(a, val) → C(a).
+        // 7. `cls-hv2`: (∃R.{val} ⊑ C) ∧ R(a, b) with b == rep(val) → C(a).
         if let Some(hv_idxs) = self.hv_lhs_by_role.get(&r) {
             for &idx in hv_idxs {
                 let (c, _, val) = self.has_value_lhs[idx];
-                if b == val {
+                if b == self.rep(val) {
                     emit_class.push((c, a));
                 }
             }
@@ -1787,28 +2725,163 @@ impl RlProgram {
                 }
             }
         }
+
+        let Some(eq_out) = emit_eq else {
+            return;
+        };
+
+        // 10. `prp-fp`: Functional(R) ∧ R(a, b) ∧ R(a, y) → b = y (`O(1)` star-link).
+        if self.functional_roles.contains(&r)
+            && let Some(store) = self.role_store.role(r)
+            && store.degree_fwd(a.as_u32()) >= 2
+        {
+            let mut partner: Option<IndividualName> = None;
+            store.any_target(a.as_u32(), |y_raw| {
+                if y_raw != b.as_u32() {
+                    partner = Some(IndividualName::from_raw(y_raw));
+                    return true;
+                }
+                false
+            });
+            if let Some(y0) = partner {
+                eq_out.push((y0, b));
+            }
+        }
+        // 11. `prp-ifp`: InverseFunctional(R) ∧ R(a, b) ∧ R(x, b) → a = x (`O(1)` star-link).
+        if self.inverse_functional_roles.contains(&r)
+            && let Some(store) = self.role_store.role(r)
+            && store.degree_inv(b.as_u32()) >= 2
+        {
+            let mut partner: Option<IndividualName> = None;
+            store.any_source(b.as_u32(), |x_raw| {
+                if x_raw != a.as_u32() {
+                    partner = Some(IndividualName::from_raw(x_raw));
+                    return true;
+                }
+                false
+            });
+            if let Some(x0) = partner {
+                eq_out.push((x0, a));
+            }
+        }
+        // 12. `cls-maxc1` / `cls-maxqc1` triggered by role edge `r(a, b)`.
+        if let Some(mc_idxs) = self.maxc1_by_role.get(&r)
+            && self.class_store.has_any_class(a)
+            && let Some(store) = self.role_store.role(r)
+            && store.degree_fwd(a.as_u32()) >= 2
+        {
+            for &idx in mc_idxs {
+                let rule = self.maxc1_rules[idx];
+                if self.class_store.contains_live(rule.class, a)
+                    && rule
+                        .filler
+                        .is_none_or(|d| self.class_store.contains_live(d, b))
+                {
+                    let mut partner: Option<IndividualName> = None;
+                    store.any_target(a.as_u32(), |y_raw| {
+                        if y_raw != b.as_u32() {
+                            let y = IndividualName::from_raw(y_raw);
+                            if rule
+                                .filler
+                                .is_none_or(|d| self.class_store.contains_live(d, y))
+                            {
+                                partner = Some(y);
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if let Some(y0) = partner {
+                        eq_out.push((y0, b));
+                    }
+                }
+            }
+        }
+        // 13. `cls-key` (`HasKey`) triggered by atomic key role edge `r(a, b)`.
+        if let Some(hk_idxs) = self.has_key_by_atomic_role.get(&r)
+            && self.equiv.has_named(a, &self.named_individual_slots)
+            && self.equiv.has_named(b, &self.named_individual_slots)
+            && let Some(store) = self.role_store.role(r)
+            && store.degree_inv(b.as_u32()) >= 2
+        {
+            for &idx in hk_idxs {
+                let rule = &self.has_key_rules[idx];
+                if !self.class_store.contains_live(rule.class, a) {
+                    continue;
+                }
+                store.for_each_source(b.as_u32(), |y_raw| {
+                    if y_raw == a.as_u32() {
+                        return;
+                    }
+                    let y = IndividualName::from_raw(y_raw);
+                    if self.class_store.contains_live(rule.class, y)
+                        && self.equiv.has_named(y, &self.named_individual_slots)
+                        && rule.roles.iter().all(|&role| {
+                            role == Role::Atomic(r) || self.roles_share_named_witness(role, a, y)
+                        })
+                    {
+                        eq_out.push((a, y));
+                    }
+                });
+            }
+        }
+        // 14. `cls-key` (`HasKey`) triggered by inverse key role edge `r⁻(b, a)`.
+        if let Some(hk_idxs) = self.has_key_by_inverse_role.get(&r)
+            && self.equiv.has_named(b, &self.named_individual_slots)
+            && self.equiv.has_named(a, &self.named_individual_slots)
+            && let Some(store) = self.role_store.role(r)
+            && store.degree_fwd(a.as_u32()) >= 2
+        {
+            for &idx in hk_idxs {
+                let rule = &self.has_key_rules[idx];
+                if !self.class_store.contains_live(rule.class, b) {
+                    continue;
+                }
+                store.for_each_target(a.as_u32(), |y_raw| {
+                    if y_raw == b.as_u32() {
+                        return;
+                    }
+                    let y = IndividualName::from_raw(y_raw);
+                    if self.class_store.contains_live(rule.class, y)
+                        && self.equiv.has_named(y, &self.named_individual_slots)
+                        && rule.roles.iter().all(|&role| {
+                            role == Role::Inverse(r) || self.roles_share_named_witness(role, b, y)
+                        })
+                    {
+                        eq_out.push((b, y));
+                    }
+                });
+            }
+        }
     }
 
-    /// Cancellation-aware RL fixpoint.
-    ///
-    /// 1. **Stage 1**: Compiles closed `subClassOf` (including propositional
-    ///    intersection closure), closed `subPropertyOf`, and all forward /
-    ///    reverse rule trigger indexes.
-    /// 2. **Stage 2**: Seeds all explicit ABox facts into the compact columnar
-    ///    / CSR store and runs the true semi-naive delta loop to fixpoint,
-    ///    compacts derived role overlays into flat CSRs, and checks clashes.
-    pub fn saturate_with_cancel(
+    /// Seed live stores from explicit ABox facts (respecting explicit
+    /// `SameIndividual` equivalences), saturate queues to fixpoint, compact CSRs,
+    /// and update `self.inconsistent`. Assumes Stage 1 `compile_static_rules`
+    /// has already run.
+    fn saturate_live_only(
         &mut self,
         cancel: Option<&crate::cancel::CancellationToken>,
     ) -> Result<(), crate::cancel::Cancelled> {
         check_cancel(cancel)?;
-        if self.saturated {
-            return Ok(());
-        }
 
-        // Stage 1: static TBox / RBox rule compilation.
-        self.compile_static_rules();
-        check_cancel(cancel)?;
+        // Seed initial explicit `SameIndividual` equivalence classes in deterministic order.
+        self.equiv.clear();
+        if !self.explicit_same_axioms.is_empty() {
+            let mut same_lists: Vec<Vec<IndividualName>> = self
+                .explicit_same_axioms
+                .iter()
+                .filter(|&(inds, &cnt)| cnt > 0 && inds.len() >= 2)
+                .map(|(inds, _)| inds.clone())
+                .collect();
+            same_lists.sort_unstable();
+            for inds in same_lists {
+                let first = inds[0];
+                for &other in &inds[1..] {
+                    self.equiv.union(first, other, &self.named_individual_slots);
+                }
+            }
+        }
 
         // Pre-size reverse class bit-matrix from known schema dimensions.
         let total_concepts = self.public_concept_slots.len() + (self.next_synth_concept as usize);
@@ -1826,23 +2899,38 @@ impl RlProgram {
         self.class_store
             .for_each_explicit(|c, a| initial_class.push((c, a)));
         for (c, a) in initial_class {
-            if self.insert_class_live(c, a) {
-                pending_class.push_back((c, a));
+            let ra = self.rep(a);
+            if self.insert_class_live(c, ra) {
+                pending_class.push_back((c, ra));
             }
         }
 
-        // Zero-copy promotion of pre-compacted explicit role CSRs to live state.
-        self.role_store.promote_all_explicit_to_live();
-        self.role_store
-            .for_each_explicit(|r, a, b| pending_role.push_back((r, a, b)));
+        if self.equiv.is_empty() {
+            // Zero-copy promotion of pre-compacted explicit role CSRs to live state.
+            self.role_store.promote_all_explicit_to_live();
+            self.role_store
+                .for_each_explicit(|r, a, b| pending_role.push_back((r, a, b)));
+        } else {
+            let equiv_ref = &self.equiv;
+            self.role_store.seed_all_canonical_live(
+                |ind| equiv_ref.find(ind),
+                |r, a, b| pending_role.push_back((r, a, b)),
+            );
+        }
 
         check_cancel(cancel)?;
-        if let Err(cancelled) =
-            self.saturate_queues(&mut pending_class, &mut pending_role, None, None, cancel)
-        {
-            // Keep program cleanly unsaturated so a retry starts fresh.
+        if let Err(cancelled) = self.saturate_queues(
+            &mut pending_class,
+            &mut pending_role,
+            None,
+            None,
+            None,
+            None,
+            cancel,
+        ) {
             self.class_store.clear_live();
             self.role_store.reset_all_live_to_unseeded();
+            self.equiv.clear();
             self.inconsistent = false;
             return Err(cancelled);
         }
@@ -1851,9 +2939,36 @@ impl RlProgram {
         self.role_store.compact_all();
 
         self.inconsistent = false;
-        self.has_value_unsat.clear();
         self.recompute_inconsistent();
         self.saturated = true;
+        Ok(())
+    }
+
+    /// Cancellation-aware RL fixpoint.
+    ///
+    /// 1. **Stage 1**: Compiles closed `subClassOf` (including propositional
+    ///    intersection closure), closed `subPropertyOf`, and all forward /
+    ///    reverse rule trigger indexes.
+    /// 2. **Stage 2**: Seeds all explicit ABox facts into the compact columnar
+    ///    / CSR store and runs the true semi-naive delta loop to fixpoint
+    ///    (including `owl:sameAs` canonical-representative singularization),
+    ///    compacts derived role overlays into flat CSRs, and checks clashes.
+    pub fn saturate_with_cancel(
+        &mut self,
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<(), crate::cancel::Cancelled> {
+        check_cancel(cancel)?;
+        if self.saturated {
+            return Ok(());
+        }
+
+        // Stage 1: static TBox / RBox rule compilation.
+        self.compile_static_rules();
+        check_cancel(cancel)?;
+
+        // Stage 2: seed & saturate live store.
+        self.has_value_unsat.clear();
+        self.saturate_live_only(cancel)?;
 
         // Stage 3: when `ObjectHasValue` appears on the RHS (`C ⊑ ∃R.{a}`),
         // probe each candidate public concept with a fresh witness individual
@@ -1866,6 +2981,7 @@ impl RlProgram {
         {
             self.class_store.clear_live();
             self.role_store.reset_all_live_to_unseeded();
+            self.equiv.clear();
             self.has_value_unsat.clear();
             self.inconsistent = false;
             self.saturated = false;
@@ -1917,7 +3033,8 @@ impl RlProgram {
             if self.inconsistent {
                 discovered_unsat.push(c);
             } else {
-                self.class_store.for_each_class_of(SYNTH_WITNESS_IND, |d| {
+                let witness_rep = self.rep(SYNTH_WITNESS_IND);
+                self.class_store.for_each_class_of(witness_rep, |d| {
                     if d != c && self.is_public_concept_in_range(d, public_count) {
                         discovered_supers.push((c, d));
                     }
@@ -1983,6 +3100,8 @@ impl RlProgram {
         let mut class_net: FxMap<(ConceptName, IndividualName), isize> = FxMap::default();
         let mut role_net: FxMap<(RoleName, IndividualName, IndividualName), isize> =
             FxMap::default();
+        let mut same_net: FxMap<Vec<IndividualName>, isize> = FxMap::default();
+        let mut diff_net: FxMap<Vec<IndividualName>, isize> = FxMap::default();
         for ax in adds {
             match ax {
                 Axiom::ClassAssertion(Concept::Named(c), a) => {
@@ -1990,6 +3109,12 @@ impl RlProgram {
                 }
                 Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
                     *role_net.entry((*r, *a, *b)).or_default() += 1;
+                }
+                Axiom::SameIndividual(inds) => {
+                    *same_net.entry(inds.clone()).or_default() += 1;
+                }
+                Axiom::DifferentIndividuals(inds) => {
+                    *diff_net.entry(inds.clone()).or_default() += 1;
                 }
                 _ => {}
             }
@@ -2002,6 +3127,12 @@ impl RlProgram {
                 Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
                     *role_net.entry((*r, *a, *b)).or_default() -= 1;
                 }
+                Axiom::SameIndividual(inds) => {
+                    *same_net.entry(inds.clone()).or_default() -= 1;
+                }
+                Axiom::DifferentIndividuals(inds) => {
+                    *diff_net.entry(inds.clone()).or_default() -= 1;
+                }
                 _ => {}
             }
         }
@@ -2009,10 +3140,16 @@ impl RlProgram {
         let mut class_old_new: Vec<((ConceptName, IndividualName), usize, usize)> = Vec::new();
         let mut role_old_new: Vec<((RoleName, IndividualName, IndividualName), usize, usize)> =
             Vec::new();
+        let mut same_old_new: Vec<(Vec<IndividualName>, usize, usize)> = Vec::new();
+        let mut diff_old_new: Vec<(Vec<IndividualName>, usize, usize)> = Vec::new();
         let mut seed_del_class: Vec<(ConceptName, IndividualName)> = Vec::new();
         let mut seed_del_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
         let mut seed_add_class: Vec<(ConceptName, IndividualName)> = Vec::new();
         let mut seed_add_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut seed_add_same: Vec<Vec<IndividualName>> = Vec::new();
+        let mut removed_effective_same = false;
+        let mut added_effective_diff = false;
+        let mut removed_effective_diff = false;
 
         for (key, delta) in class_net {
             if delta == 0 {
@@ -2050,14 +3187,143 @@ impl RlProgram {
                 seed_add_role.push(key);
             }
         }
+        for (inds, delta) in same_net {
+            if delta == 0 {
+                continue;
+            }
+            let old = self.explicit_same_count(&inds);
+            let new = old.saturating_add_signed(delta);
+            if old == new {
+                continue;
+            }
+            if old > 0 && new == 0 && inds.len() >= 2 {
+                removed_effective_same = true;
+            } else if old == 0 && new > 0 && inds.len() >= 2 {
+                seed_add_same.push(inds.clone());
+            }
+            same_old_new.push((inds, old, new));
+        }
+        for (inds, delta) in diff_net {
+            if delta == 0 {
+                continue;
+            }
+            let old = self.explicit_different_count(&inds);
+            let new = old.saturating_add_signed(delta);
+            if old == new {
+                continue;
+            }
+            if old > 0 && new == 0 && inds.len() >= 2 {
+                removed_effective_diff = true;
+            } else if old == 0 && new > 0 && inds.len() >= 2 {
+                added_effective_diff = true;
+            }
+            diff_old_new.push((inds, old, new));
+        }
 
         let prev_inconsistent = self.inconsistent;
-        if class_old_new.is_empty() && role_old_new.is_empty() {
+        if class_old_new.is_empty()
+            && role_old_new.is_empty()
+            && same_old_new.is_empty()
+            && diff_old_new.is_empty()
+        {
             return Ok(RlDeltaOutcome {
                 was_inconsistent: prev_inconsistent,
                 now_inconsistent: prev_inconsistent,
                 ..RlDeltaOutcome::default()
             });
+        }
+
+        // Fast path A: pure `DifferentIndividuals` delta (never mutates live
+        // class/role facts or equivalence classes; only updates clash state).
+        if class_old_new.is_empty() && role_old_new.is_empty() && same_old_new.is_empty() {
+            for (inds, _, new) in diff_old_new {
+                if new == 0 {
+                    self.explicit_diff_axioms.swap_remove(&inds);
+                } else {
+                    self.explicit_diff_axioms.insert(inds, new);
+                }
+            }
+            self.rebuild_diff_pairs();
+            if prev_inconsistent {
+                if removed_effective_diff {
+                    self.inconsistent = false;
+                    self.recompute_inconsistent();
+                }
+            } else if added_effective_diff && self.has_different_individuals_clash() {
+                self.inconsistent = true;
+            }
+            if count_metric {
+                RL_FBF_DELTA_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(RlDeltaOutcome {
+                was_inconsistent: prev_inconsistent,
+                now_inconsistent: self.inconsistent,
+                ..RlDeltaOutcome::default()
+            });
+        }
+
+        let equality_active =
+            self.has_equality_rules() || !same_old_new.is_empty() || !diff_old_new.is_empty();
+
+        // Fast path B: pure additions (no effective removals of class, role, or
+        // `SameIndividual`) when equality rules / `owl:sameAs` are active.
+        // Monotonic forward saturation with chronological undo rollback and
+        // exact equivalence-class member diff projection.
+        if equality_active
+            && seed_del_class.is_empty()
+            && seed_del_role.is_empty()
+            && !removed_effective_same
+        {
+            return self.apply_pure_addition_with_equality(
+                &class_old_new,
+                &role_old_new,
+                &same_old_new,
+                &diff_old_new,
+                seed_add_class,
+                seed_add_role,
+                seed_add_same,
+                added_effective_diff,
+                removed_effective_diff,
+                prev_inconsistent,
+                cancel,
+                count_metric,
+            );
+        }
+
+        // Fast path C (equality un-merge guard): when `SameIndividual` is
+        // removed, or when merged equivalence classes exist and the removal
+        // touches a merged individual or equality-rule premise, execute atomic
+        // candidate re-saturation so un-merges are 100% sound and cancel-safe.
+        if removed_effective_same {
+            return self.apply_delta_via_equality_resat(
+                &class_old_new,
+                &role_old_new,
+                &same_old_new,
+                &diff_old_new,
+                prev_inconsistent,
+                cancel,
+                count_metric,
+            );
+        }
+
+        // If merged individuals exist, check whether any seed removal already
+        // sits on a merged individual (so raw explicit facts vs canonical live
+        // facts differ) before running the D-step cone.
+        if !self.equiv.is_empty()
+            && (seed_del_class.iter().any(|&(_, a)| self.equiv.is_merged(a))
+                || seed_del_role
+                    .iter()
+                    .any(|&(_, a, b)| self.equiv.is_merged(a) || self.equiv.is_merged(b)))
+        {
+            return self.apply_delta_via_equality_resat(
+                &class_old_new,
+                &role_old_new,
+                &same_old_new,
+                &diff_old_new,
+                prev_inconsistent,
+                cancel,
+                count_metric,
+            );
         }
 
         // Step 2 (D-step / FBF Backward-Pruned Over-deletion): read-only over
@@ -2117,6 +3383,27 @@ impl RlProgram {
             )?;
         }
 
+        // If equivalence classes exist (or mixed additions introduce equality),
+        // verify the D-step cone stayed completely disjoint from merged
+        // individuals and equality-rule premises; otherwise delegate atomically.
+        if equality_active
+            && (!seed_add_same.is_empty()
+                || !self.equiv.is_empty()
+                    && self.overdeletion_touches_equality(&overdeleted_class, &overdeleted_role)
+                || (self.has_equality_generating_rules()
+                    && (!seed_add_class.is_empty() || !seed_add_role.is_empty())))
+        {
+            return self.apply_delta_via_equality_resat(
+                &class_old_new,
+                &role_old_new,
+                &same_old_new,
+                &diff_old_new,
+                prev_inconsistent,
+                cancel,
+                count_metric,
+            );
+        }
+
         check_cancel(cancel)?;
 
         // Step 3: Commit explicit counts and strip `D` from the live store (`M -> M \ D`).
@@ -2125,6 +3412,16 @@ impl RlProgram {
         }
         for &(key, _, new) in &role_old_new {
             self.role_store.set_explicit_count(key.0, key.1, key.2, new);
+        }
+        for (inds, _, new) in &diff_old_new {
+            if *new == 0 {
+                self.explicit_diff_axioms.swap_remove(inds);
+            } else {
+                self.explicit_diff_axioms.insert(inds.clone(), *new);
+            }
+        }
+        if !diff_old_new.is_empty() {
+            self.rebuild_diff_pairs();
         }
         for &(c, a) in &overdeleted_class {
             self.remove_class_live(c, a);
@@ -2180,6 +3477,7 @@ impl RlProgram {
                     self.rollback_delta(
                         &class_old_new,
                         &role_old_new,
+                        &diff_old_new,
                         &overdeleted_class,
                         &overdeleted_role,
                         &FxSet::default(),
@@ -2199,6 +3497,7 @@ impl RlProgram {
                     self.rollback_delta(
                         &class_old_new,
                         &role_old_new,
+                        &diff_old_new,
                         &overdeleted_class,
                         &overdeleted_role,
                         &FxSet::default(),
@@ -2219,6 +3518,7 @@ impl RlProgram {
                     self.rollback_delta(
                         &class_old_new,
                         &role_old_new,
+                        &diff_old_new,
                         &overdeleted_class,
                         &overdeleted_role,
                         &FxSet::default(),
@@ -2262,11 +3562,14 @@ impl RlProgram {
             &mut pending_role,
             Some(&mut inserted_class),
             Some(&mut inserted_role),
+            None,
+            None,
             cancel,
         ) {
             self.rollback_delta(
                 &class_old_new,
                 &role_old_new,
+                &diff_old_new,
                 &overdeleted_class,
                 &overdeleted_role,
                 &inserted_class,
@@ -2301,13 +3604,20 @@ impl RlProgram {
         }
 
         if prev_inconsistent {
-            if !overdeleted_class.is_empty() || !overdeleted_role.is_empty() {
+            if !overdeleted_class.is_empty()
+                || !overdeleted_role.is_empty()
+                || removed_effective_diff
+            {
                 self.inconsistent = false;
                 self.recompute_inconsistent();
             }
-        } else if !net_added_class_all.is_empty() || !net_added_role_all.is_empty() {
+        } else if !net_added_class_all.is_empty()
+            || !net_added_role_all.is_empty()
+            || added_effective_diff
+        {
             self.inconsistent =
-                self.detect_clash_for_added(&net_added_class_all, &net_added_role_all);
+                self.detect_clash_for_added(&net_added_class_all, &net_added_role_all)
+                    || (added_effective_diff && self.has_different_individuals_clash());
         }
 
         if count_metric {
@@ -2326,12 +3636,374 @@ impl RlProgram {
         })
     }
 
+    /// `true` iff any over-deleted fact touches a currently merged individual,
+    /// an equality-generating rule premise (`prp-fp`, `prp-ifp`, `cls-maxc1/qc1`,
+    /// `cls-key`), or a merged `ObjectHasValue` nominal.
+    fn overdeletion_touches_equality(
+        &self,
+        overdeleted_class: &FxSet<(ConceptName, IndividualName)>,
+        overdeleted_role: &FxSet<(RoleName, IndividualName, IndividualName)>,
+    ) -> bool {
+        for &(c, a) in overdeleted_class {
+            if self.equiv.is_merged(a)
+                || self.maxc1_by_class.contains_key(&c)
+                || self.maxc1_by_filler.contains_key(&c)
+                || self.has_key_by_class.contains_key(&c)
+                || self.hv_rhs_by_class.contains_key(&c)
+            {
+                return true;
+            }
+        }
+        for &(r, a, b) in overdeleted_role {
+            if self.equiv.is_merged(a)
+                || self.equiv.is_merged(b)
+                || self.functional_roles.contains(&r)
+                || self.inverse_functional_roles.contains(&r)
+                || self.maxc1_by_role.contains_key(&r)
+                || self.has_key_by_atomic_role.contains_key(&r)
+                || self.has_key_by_inverse_role.contains_key(&r)
+                || self.hv_lhs_by_role.contains_key(&r)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Monotonic pure-addition delta with active `owl:sameAs` / equality rules:
+    /// runs incremental semi-naive saturation + canonical union-find merges
+    /// with chronological undo rollback on cancellation and exact per-member
+    /// `net_added_class` projection.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_pure_addition_with_equality(
+        &mut self,
+        class_old_new: &[((ConceptName, IndividualName), usize, usize)],
+        role_old_new: &[((RoleName, IndividualName, IndividualName), usize, usize)],
+        same_old_new: &[(Vec<IndividualName>, usize, usize)],
+        diff_old_new: &[(Vec<IndividualName>, usize, usize)],
+        seed_add_class: Vec<(ConceptName, IndividualName)>,
+        seed_add_role: Vec<(RoleName, IndividualName, IndividualName)>,
+        mut seed_add_same: Vec<Vec<IndividualName>>,
+        added_effective_diff: bool,
+        removed_effective_diff: bool,
+        prev_inconsistent: bool,
+        cancel: Option<&crate::cancel::CancellationToken>,
+        count_metric: bool,
+    ) -> Result<RlDeltaOutcome, crate::cancel::Cancelled> {
+        let equiv_snap = cancel.map(|_| self.equiv.clone());
+        let mut undo_log: Option<Vec<DeltaUndoOp>> = cancel.map(|_| Vec::new());
+
+        // Commit explicit counts (rolled back if `cancel` fires).
+        for &(key, _, new) in class_old_new {
+            self.class_store.set_explicit_count(key.0, key.1, new);
+        }
+        for &(key, _, new) in role_old_new {
+            self.role_store.set_explicit_count(key.0, key.1, key.2, new);
+        }
+        for (inds, _, new) in same_old_new {
+            if *new == 0 {
+                self.explicit_same_axioms.swap_remove(inds);
+            } else {
+                self.explicit_same_axioms.insert(inds.clone(), *new);
+            }
+        }
+        for (inds, _, new) in diff_old_new {
+            if *new == 0 {
+                self.explicit_diff_axioms.swap_remove(inds);
+            } else {
+                self.explicit_diff_axioms.insert(inds.clone(), *new);
+            }
+        }
+        if !diff_old_new.is_empty() {
+            self.rebuild_diff_pairs();
+        }
+
+        let mut pending_class: VecDeque<(ConceptName, IndividualName)> =
+            VecDeque::with_capacity(seed_add_class.len());
+        let mut pending_role: VecDeque<(RoleName, IndividualName, IndividualName)> =
+            VecDeque::with_capacity(seed_add_role.len());
+        let mut inserted_class: FxSet<(ConceptName, IndividualName)> = FxSet::default();
+        let mut inserted_role: FxSet<(RoleName, IndividualName, IndividualName)> = FxSet::default();
+        let mut pre_merge_classes: FxMap<IndividualName, Vec<ConceptName>> = FxMap::default();
+
+        // 1. Apply explicit `SameIndividual` additions deterministically first.
+        seed_add_same.sort_unstable();
+        for inds in seed_add_same {
+            let first = inds[0];
+            for &other in &inds[1..] {
+                self.merge_individuals(
+                    first,
+                    other,
+                    &mut pending_class,
+                    &mut pending_role,
+                    Some(&mut inserted_class),
+                    Some(&mut inserted_role),
+                    undo_log.as_mut(),
+                    Some(&mut pre_merge_classes),
+                );
+            }
+        }
+
+        // 2. Seed new canonicalized class & role facts.
+        for (c, a) in seed_add_class {
+            let ra = self.rep(a);
+            if self.insert_class_live(c, ra) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedClass(c, ra));
+                }
+                pending_class.push_back((c, ra));
+                inserted_class.insert((c, ra));
+            }
+        }
+        for (r, a, b) in seed_add_role {
+            let ra = self.rep(a);
+            let rb = self.rep(b);
+            if self.insert_role_live(r, ra, rb) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedRole(r, ra, rb));
+                }
+                pending_role.push_back((r, ra, rb));
+                inserted_role.insert((r, ra, rb));
+            }
+        }
+
+        // 3. Saturate forward with equality merges.
+        if let Err(cancelled) = self.saturate_queues(
+            &mut pending_class,
+            &mut pending_role,
+            Some(&mut inserted_class),
+            Some(&mut inserted_role),
+            undo_log.as_mut(),
+            Some(&mut pre_merge_classes),
+            cancel,
+        ) {
+            if let Some(log) = undo_log {
+                for op in log.into_iter().rev() {
+                    match op {
+                        DeltaUndoOp::AddedClass(c, a) => {
+                            self.remove_class_live(c, a);
+                        }
+                        DeltaUndoOp::RemovedClass(c, a) => {
+                            self.insert_class_live(c, a);
+                        }
+                        DeltaUndoOp::AddedRole(r, a, b) => {
+                            self.remove_role_live(r, a, b);
+                        }
+                        DeltaUndoOp::RemovedRole(r, a, b) => {
+                            self.insert_role_live(r, a, b);
+                        }
+                    }
+                }
+            }
+            if let Some(snap) = equiv_snap {
+                self.equiv = snap;
+            }
+            for &(key, old, _) in class_old_new {
+                self.class_store.set_explicit_count(key.0, key.1, old);
+            }
+            for &(key, old, _) in role_old_new {
+                self.role_store.set_explicit_count(key.0, key.1, key.2, old);
+            }
+            for (inds, old, _) in same_old_new {
+                if *old == 0 {
+                    self.explicit_same_axioms.swap_remove(inds);
+                } else {
+                    self.explicit_same_axioms.insert(inds.clone(), *old);
+                }
+            }
+            for (inds, old, _) in diff_old_new {
+                if *old == 0 {
+                    self.explicit_diff_axioms.swap_remove(inds);
+                } else {
+                    self.explicit_diff_axioms.insert(inds.clone(), *old);
+                }
+            }
+            if !diff_old_new.is_empty() {
+                self.rebuild_diff_pairs();
+            }
+            self.inconsistent = prev_inconsistent;
+            return Err(cancelled);
+        }
+
+        // 4. Compute exact public `net_added_class` projected to ALL members
+        //    (both merged and unmerged equivalence classes).
+        let mut net_added_class_public: Vec<(ConceptName, IndividualName)> = Vec::new();
+        for (m, old_cls) in &pre_merge_classes {
+            let new_rep = self.rep(*m);
+            self.class_store.for_each_class_of(new_rep, |c| {
+                if !is_synth_concept(c) && !old_cls.contains(&c) {
+                    net_added_class_public.push((c, *m));
+                }
+            });
+        }
+        for &(c, rep) in &inserted_class {
+            if is_synth_concept(c) {
+                continue;
+            }
+            let cur_rep = self.rep(rep);
+            if let Some(members) = self.equiv.members_slice(cur_rep) {
+                for &m in members {
+                    if !pre_merge_classes.contains_key(&m) {
+                        net_added_class_public.push((c, m));
+                    }
+                }
+            } else if !pre_merge_classes.contains_key(&cur_rep) {
+                net_added_class_public.push((c, cur_rep));
+            }
+        }
+
+        // 5. Update inconsistency flag.
+        let net_added_class_canon: Vec<(ConceptName, IndividualName)> = inserted_class
+            .iter()
+            .map(|&(c, a)| (c, self.rep(a)))
+            .collect();
+        let net_added_role_canon: Vec<(RoleName, IndividualName, IndividualName)> = inserted_role
+            .iter()
+            .map(|&(r, a, b)| (r, self.rep(a), self.rep(b)))
+            .collect();
+
+        if prev_inconsistent {
+            if removed_effective_diff {
+                self.inconsistent = false;
+                self.recompute_inconsistent();
+            }
+        } else {
+            let any_merge = !pre_merge_classes.is_empty();
+            if !net_added_class_canon.is_empty() || !net_added_role_canon.is_empty() {
+                self.inconsistent =
+                    self.detect_clash_for_added(&net_added_class_canon, &net_added_role_canon);
+            }
+            if !self.inconsistent
+                && (any_merge || added_effective_diff)
+                && self.has_different_individuals_clash()
+            {
+                self.inconsistent = true;
+            }
+        }
+
+        if count_metric {
+            RL_FBF_DELTA_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        self.role_store.maybe_compact_all();
+        Ok(RlDeltaOutcome {
+            overdeleted_class: 0,
+            overdeleted_role: 0,
+            rederived_class: 0,
+            rederived_role: 0,
+            net_added_class: net_added_class_public,
+            net_removed_class: Vec::new(),
+            was_inconsistent: prev_inconsistent,
+            now_inconsistent: self.inconsistent,
+        })
+    }
+
+    /// Atomic equality-preserving delta path used when a deletion removes
+    /// `SameIndividual` or touches a merged individual / equality-rule premise.
+    /// Executes on a candidate copy so mid-run cancellation leaves `self`
+    /// completely untouched, then projects exact per-individual class diffs.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_delta_via_equality_resat(
+        &mut self,
+        class_old_new: &[((ConceptName, IndividualName), usize, usize)],
+        role_old_new: &[((RoleName, IndividualName, IndividualName), usize, usize)],
+        same_old_new: &[(Vec<IndividualName>, usize, usize)],
+        diff_old_new: &[(Vec<IndividualName>, usize, usize)],
+        prev_inconsistent: bool,
+        cancel: Option<&crate::cancel::CancellationToken>,
+        count_metric: bool,
+    ) -> Result<RlDeltaOutcome, crate::cancel::Cancelled> {
+        check_cancel(cancel)?;
+        let mut candidate = self.clone();
+        for &(key, _, new) in class_old_new {
+            candidate.class_store.set_explicit_count(key.0, key.1, new);
+        }
+        for &(key, _, new) in role_old_new {
+            candidate
+                .role_store
+                .set_explicit_count(key.0, key.1, key.2, new);
+        }
+        for (inds, _, new) in same_old_new {
+            if *new == 0 {
+                candidate.explicit_same_axioms.swap_remove(inds);
+            } else {
+                candidate.explicit_same_axioms.insert(inds.clone(), *new);
+            }
+        }
+        for (inds, _, new) in diff_old_new {
+            if *new == 0 {
+                candidate.explicit_diff_axioms.swap_remove(inds);
+            } else {
+                candidate.explicit_diff_axioms.insert(inds.clone(), *new);
+            }
+        }
+        if !diff_old_new.is_empty() {
+            candidate.rebuild_diff_pairs();
+        }
+        candidate.class_store.clear_live();
+        candidate.role_store.reset_all_live_to_unseeded();
+        candidate.equiv.clear();
+        candidate.inconsistent = false;
+        candidate.saturated = false;
+        candidate.saturate_live_only(cancel)?;
+
+        // Compute exact public per-individual class diffs between `self` and `candidate`.
+        let mut touched_inds: FxSet<IndividualName> = FxSet::default();
+        for rep in self.class_store.iter_active_individuals() {
+            if let Some(members) = self.equiv.members_slice(rep) {
+                touched_inds.extend(members.iter().copied());
+            } else {
+                touched_inds.insert(rep);
+            }
+        }
+        for rep in candidate.class_store.iter_active_individuals() {
+            if let Some(members) = candidate.equiv.members_slice(rep) {
+                touched_inds.extend(members.iter().copied());
+            } else {
+                touched_inds.insert(rep);
+            }
+        }
+
+        let mut net_added_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut net_removed_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        for ind in touched_inds {
+            let old_rep = self.rep(ind);
+            let new_rep = candidate.rep(ind);
+            self.class_store.for_each_class_of(old_rep, |c| {
+                if !is_synth_concept(c) && !candidate.class_store.contains_live(c, new_rep) {
+                    net_removed_class.push((c, ind));
+                }
+            });
+            candidate.class_store.for_each_class_of(new_rep, |c| {
+                if !is_synth_concept(c) && !self.class_store.contains_live(c, old_rep) {
+                    net_added_class.push((c, ind));
+                }
+            });
+        }
+
+        let now_inconsistent = candidate.inconsistent;
+        *self = candidate;
+        if count_metric {
+            RL_FBF_DELTA_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(RlDeltaOutcome {
+            overdeleted_class: 0,
+            overdeleted_role: 0,
+            rederived_class: 0,
+            rederived_role: 0,
+            net_added_class,
+            net_removed_class,
+            was_inconsistent: prev_inconsistent,
+            now_inconsistent,
+        })
+    }
+
     /// Atomic `O(|touched|)` rollback when cancellation fires after D-step.
     #[allow(clippy::too_many_arguments)]
     fn rollback_delta(
         &mut self,
         class_old_new: &[((ConceptName, IndividualName), usize, usize)],
         role_old_new: &[((RoleName, IndividualName, IndividualName), usize, usize)],
+        diff_old_new: &[(Vec<IndividualName>, usize, usize)],
         overdeleted_class: &FxSet<(ConceptName, IndividualName)>,
         overdeleted_role: &FxSet<(RoleName, IndividualName, IndividualName)>,
         inserted_class: &FxSet<(ConceptName, IndividualName)>,
@@ -2355,6 +4027,16 @@ impl RlProgram {
         }
         for &(key, old, _) in role_old_new {
             self.role_store.set_explicit_count(key.0, key.1, key.2, old);
+        }
+        for (inds, old, _) in diff_old_new {
+            if *old == 0 {
+                self.explicit_diff_axioms.swap_remove(inds);
+            } else {
+                self.explicit_diff_axioms.insert(inds.clone(), *old);
+            }
+        }
+        if !diff_old_new.is_empty() {
+            self.rebuild_diff_pairs();
         }
         self.inconsistent = prev_inconsistent;
     }
@@ -2623,7 +4305,14 @@ impl RlProgram {
 
                 emit_class.clear();
                 emit_role.clear();
-                self.collect_role_forward_consequences(r, a, b, &mut emit_class, &mut emit_role);
+                self.collect_role_forward_consequences(
+                    r,
+                    a,
+                    b,
+                    &mut emit_class,
+                    &mut emit_role,
+                    None,
+                );
 
                 for &(nc, na) in &emit_class {
                     if self.has_class_membership(nc, na)
@@ -2894,6 +4583,23 @@ impl RlProgram {
         if !self.inconsistent {
             self.detect_max_cardinality_zero_clash();
         }
+        if !self.inconsistent && self.has_different_individuals_clash() {
+            self.inconsistent = true;
+        }
+    }
+
+    /// `eq-diff1/2/3`: `DifferentIndividuals(a, b) ∧ a = b → ⊥` (including
+    /// duplicate entries within the same `DifferentIndividuals` axiom).
+    fn has_different_individuals_clash(&self) -> bool {
+        if self.self_diff_clash {
+            return true;
+        }
+        if self.diff_pairs.is_empty() || self.equiv.is_empty() {
+            return false;
+        }
+        self.diff_pairs
+            .iter()
+            .any(|&(a, b)| self.equiv.find(a) == self.equiv.find(b))
     }
 
     /// Incremental `O(|net_added|)` clash check when `self.inconsistent` was
@@ -3086,20 +4792,21 @@ impl RlProgram {
         }
     }
 
-    /// `true` iff the saturation derived `c(a)`.
+    /// `true` iff the saturation derived `c(a)` (resolving `owl:sameAs`).
     #[must_use]
     pub fn has_class_membership(&self, c: ConceptName, a: IndividualName) -> bool {
-        self.class_store.contains_live(c, a)
+        self.class_store.contains_live(c, self.rep(a))
     }
 
-    /// `true` iff the saturation derived `r(a, b)`.
+    /// `true` iff the saturation derived `r(a, b)` (resolving `owl:sameAs`).
     #[must_use]
     pub fn has_role_assertion(&self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
-        self.role_store.contains_live(r, a, b)
+        self.role_store.contains_live(r, self.rep(a), self.rep(b))
     }
 
     /// Materialise the saturated public `(C, a)` set as a BTreeSet in
-    /// `(ConceptName, IndividualName)` raw-id order. Diagnostic-only helper.
+    /// `(ConceptName, IndividualName)` raw-id order (expanding `owl:sameAs`
+    /// equivalence classes to all members). Diagnostic-only helper.
     #[doc(hidden)]
     #[must_use]
     pub fn class_membership_btree(&self) -> BTreeSet<(ConceptName, IndividualName)> {
@@ -3109,13 +4816,21 @@ impl RlProgram {
                 continue;
             }
             for a_raw in inds.iter() {
-                out.insert((c, IndividualName::from_raw(a_raw)));
+                let rep = IndividualName::from_raw(a_raw);
+                if let Some(members) = self.equiv.members_slice(rep) {
+                    for &m in members {
+                        out.insert((c, m));
+                    }
+                } else {
+                    out.insert((c, rep));
+                }
             }
         }
         out
     }
 
-    /// Materialise the saturated public `R(a, b)` set as a per-role BTreeMap.
+    /// Materialise the saturated public `R(a, b)` set as a per-role BTreeMap
+    /// (expanding `owl:sameAs` equivalence classes to all member pairs).
     /// Diagnostic-only helper.
     #[doc(hidden)]
     #[must_use]
@@ -3129,8 +4844,33 @@ impl RlProgram {
                 continue;
             }
             let mut set = BTreeSet::new();
-            store.for_each_live_pair(|a, b| {
-                set.insert((IndividualName::from_raw(a), IndividualName::from_raw(b)));
+            store.for_each_live_pair(|a_raw, b_raw| {
+                let rep_a = IndividualName::from_raw(a_raw);
+                let rep_b = IndividualName::from_raw(b_raw);
+                let a_slice = self.equiv.members_slice(rep_a);
+                let b_slice = self.equiv.members_slice(rep_b);
+                match (a_slice, b_slice) {
+                    (None, None) => {
+                        set.insert((rep_a, rep_b));
+                    }
+                    (Some(ms_a), None) => {
+                        for &ma in ms_a {
+                            set.insert((ma, rep_b));
+                        }
+                    }
+                    (None, Some(ms_b)) => {
+                        for &mb in ms_b {
+                            set.insert((rep_a, mb));
+                        }
+                    }
+                    (Some(ms_a), Some(ms_b)) => {
+                        for &ma in ms_a {
+                            for &mb in ms_b {
+                                set.insert((ma, mb));
+                            }
+                        }
+                    }
+                }
             });
             if !set.is_empty() {
                 out.insert(r, set);
@@ -3315,17 +5055,38 @@ impl RlProgram {
         }
         let mut assertions: BTreeSet<(ConceptName, IndividualName)> = BTreeSet::new();
         let mut scratch: Vec<ConceptName> = Vec::new();
-        for ind in self.class_store.iter_active_individuals() {
-            if !self.is_named_individual(ind) {
-                continue;
-            }
-            scratch.clear();
-            self.class_store
-                .for_each_class_of(ind, |c| scratch.push(c));
-            for c in self
-                .most_specific_public_types_from_iter(scratch.iter().copied(), original_concept_count)
-            {
-                assertions.insert((c, ind));
+        for rep in self.class_store.iter_active_individuals() {
+            if let Some(members) = self.equiv.members_slice(rep) {
+                if !self.equiv.has_named(rep, &self.named_individual_slots) {
+                    continue;
+                }
+                scratch.clear();
+                self.class_store
+                    .for_each_class_of(rep, |c| scratch.push(c));
+                let direct = self.most_specific_public_types_from_iter(
+                    scratch.iter().copied(),
+                    original_concept_count,
+                );
+                for &m in members {
+                    if self.is_named_individual(m) {
+                        for &c in &direct {
+                            assertions.insert((c, m));
+                        }
+                    }
+                }
+            } else {
+                if !self.is_named_individual(rep) {
+                    continue;
+                }
+                scratch.clear();
+                self.class_store
+                    .for_each_class_of(rep, |c| scratch.push(c));
+                for c in self.most_specific_public_types_from_iter(
+                    scratch.iter().copied(),
+                    original_concept_count,
+                ) {
+                    assertions.insert((c, rep));
+                }
             }
         }
         Realization { assertions }
@@ -4482,48 +6243,72 @@ mod tests {
         );
     }
 
-    /// `classify_supported` must STILL reject shapes the rule
-    /// subset cannot derive — specifically `≤n R.C` for `n ≥ 1`,
-    /// which would require a same-as union-find. The perf #3
-    /// extension must NOT over-broaden.
+    /// `classify_supported` must accept all Pillar 2.4 equality & key shapes
+    /// (`Functional`, `InverseFunctional`, `≤1 R.C`, `SameIndividual`,
+    /// `DifferentIndividuals`, object-property `HasKey`) while STILL rejecting
+    /// shapes outside the RL fast path (`≤2 R.C`, reflexive roles, negative
+    /// assertions, and data-property `HasKey`).
     #[test]
     fn rl_classify_supported_still_rejects_unsupported() {
-        // ≤2 R.C is in OWL 2 RL syntax (sup position accepts
-        // `≤0/1`) but our rule subset doesn't fire on n ≥ 1.
-        // Specifically the `is_concept_in_rl_sup` profile predicate
-        // accepts `n ∈ {0, 1}` only — `≤2 R.C` is also outside the
-        // `is_in_rl` profile guard, so `classify_supported` must
-        // reject.
         let mut o = Ontology::new();
         let c = cn(&mut o, "C");
         let d = cn(&mut o, "D");
         let r = o.interner_mut().intern_role("R");
-        // C ⊑ ≤2 R.D — n = 2 is unsupported.
+        // C ⊑ ≤2 R.D — n = 2 is outside OWL 2 RL.
         o.add_axiom(Axiom::SubClassOf(
             Concept::named(c),
             Concept::at_most(2, Role::Atomic(r), Concept::named(d)),
         ));
         assert!(
             !classify_supported(&o),
-            "≤2 R.C must NOT satisfy classify_supported — perf #3 must not over-broaden"
+            "≤2 R.C must NOT satisfy classify_supported"
         );
 
-        // Functional / inverse-functional are also explicitly out
-        // (deferred — they need a same-as union-find).
-        let mut o2 = Ontology::new();
-        let r = o2.interner_mut().intern_role("R");
-        o2.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(r)));
+        // NegativeObjectPropertyAssertion and data-property HasKey fall through.
+        let mut o_neg = Ontology::new();
+        let r_neg = o_neg.interner_mut().intern_role("R");
+        let a_neg = o_neg.interner_mut().intern_individual("a");
+        let b_neg = o_neg.interner_mut().intern_individual("b");
+        o_neg.add_axiom(Axiom::NegativeObjectPropertyAssertion(
+            Role::Atomic(r_neg),
+            a_neg,
+            b_neg,
+        ));
+        assert!(!classify_supported(&o_neg));
+
+        let mut o_dkey = Ontology::new();
+        let c_dk = cn(&mut o_dkey, "C");
+        let dp = o_dkey.interner_mut().intern_data_property("ssn");
+        o_dkey.add_axiom(Axiom::HasKey(Concept::named(c_dk), vec![], vec![dp]));
         assert!(
-            !classify_supported(&o2),
-            "FunctionalObjectProperty must NOT be supported by perf #3 (deferred)"
+            !classify_supported(&o_dkey),
+            "HasKey with data properties must fall through to SROIQ"
         );
 
-        let mut o3 = Ontology::new();
-        let r = o3.interner_mut().intern_role("R");
-        o3.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(r)));
+        // Pillar 2.4 equality shapes ARE supported in Tier 0 RL.
+        let mut o_eq = Ontology::new();
+        let ce = cn(&mut o_eq, "C");
+        let de = cn(&mut o_eq, "D");
+        let re = o_eq.interner_mut().intern_role("R");
+        let se = o_eq.interner_mut().intern_role("S");
+        let a = o_eq.interner_mut().intern_individual("a");
+        let b = o_eq.interner_mut().intern_individual("b");
+        o_eq.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(re)));
+        o_eq.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(se)));
+        o_eq.add_axiom(Axiom::SubClassOf(
+            Concept::named(ce),
+            Concept::at_most(1, Role::Atomic(re), Concept::named(de)),
+        ));
+        o_eq.add_axiom(Axiom::HasKey(
+            Concept::named(ce),
+            vec![Role::Atomic(re)],
+            vec![],
+        ));
+        o_eq.add_axiom(Axiom::SameIndividual(vec![a, b]));
+        o_eq.add_axiom(Axiom::DifferentIndividuals(vec![a, b]));
         assert!(
-            !classify_supported(&o3),
-            "InverseFunctionalObjectProperty must NOT be supported by perf #3 (deferred)"
+            classify_supported(&o_eq),
+            "all Pillar 2.4 equality & object-key shapes must be supported in Tier 0 RL"
         );
     }
 
@@ -4625,5 +6410,91 @@ mod tests {
         prog.apply_delta(&[], std::slice::from_ref(&lead_hub));
         assert!(!prog.has_class_membership(senior, lead));
         assert!(prog.has_class_membership(worker, lead));
+    }
+
+    #[test]
+    fn fbf_equality_mid_delta_cancellation_rolls_back_atomically() {
+        use crate::cancel::CancellationToken;
+        let mut o = Ontology::new();
+        let node = cn(&mut o, "Node");
+        let hot = cn(&mut o, "Hot");
+        let next = o.interner_mut().intern_role("next");
+        let fp = o.interner_mut().intern_role("fp");
+
+        o.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(fp)));
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(hot),
+            Concept::forall(Role::Atomic(next), Concept::named(hot)),
+        ));
+
+        let hub = o.interner_mut().intern_individual("hub");
+        let mut chain = Vec::new();
+        for i in 0..320 {
+            let ind = o.interner_mut().intern_individual(&format!("n_{i}"));
+            o.add_axiom(Axiom::ClassAssertion(Concept::named(node), ind));
+            if i > 0 {
+                o.add_axiom(Axiom::ObjectPropertyAssertion(
+                    Role::Atomic(next),
+                    chain[i - 1],
+                    ind,
+                ));
+            }
+            chain.push(ind);
+        }
+        let seed_fp1 = Axiom::ObjectPropertyAssertion(Role::Atomic(fp), hub, chain[0]);
+        let seed_fp2 = Axiom::ObjectPropertyAssertion(Role::Atomic(fp), hub, chain[1]);
+        o.add_axiom(seed_fp1.clone());
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(hot), chain[1]));
+
+        let mut prog = RlProgram::from_ontology(&o).unwrap();
+        prog.saturate();
+        let snap_cls = prog.class_membership_btree();
+        let snap_role = prog.role_assertions_btree();
+
+        // 1. Mid-delta cancellation on pure-addition merge (`seed_fp2` merges chain[0] = chain[1],
+        //    propagating `Hot` across all 320 chain nodes so cancel triggers mid-saturation!).
+        let mut saw_add_cancel = false;
+        for checks in 1..=8 {
+            let cancel = CancellationToken::after_checks(checks);
+            let res = prog.apply_delta_with_cancel(std::slice::from_ref(&seed_fp2), &[], Some(&cancel));
+            if res.is_err() {
+                saw_add_cancel = true;
+                assert_eq!(prog.class_membership_btree(), snap_cls);
+                assert_eq!(prog.role_assertions_btree(), snap_role);
+                assert!(!prog.are_same_individual(chain[0], chain[1]));
+            } else {
+                prog.apply_delta(&[], std::slice::from_ref(&seed_fp2));
+                assert_eq!(prog.class_membership_btree(), snap_cls);
+                assert_eq!(prog.role_assertions_btree(), snap_role);
+            }
+        }
+        assert!(saw_add_cancel, "must exercise mid-merge addition rollback");
+
+        // Commit the merge, then test mid-delta cancellation on un-merge deletion!
+        prog.apply_delta(std::slice::from_ref(&seed_fp2), &[]);
+        assert!(prog.are_same_individual(chain[0], chain[1]));
+        let merged_cls = prog.class_membership_btree();
+        let merged_role = prog.role_assertions_btree();
+
+        let mut saw_del_cancel = false;
+        for checks in 1..=8 {
+            let cancel = CancellationToken::after_checks(checks);
+            let res = prog.apply_delta_with_cancel(&[], std::slice::from_ref(&seed_fp2), Some(&cancel));
+            if res.is_err() {
+                saw_del_cancel = true;
+                assert_eq!(prog.class_membership_btree(), merged_cls);
+                assert_eq!(prog.role_assertions_btree(), merged_role);
+                assert!(prog.are_same_individual(chain[0], chain[1]));
+            } else {
+                prog.apply_delta(std::slice::from_ref(&seed_fp2), &[]);
+            }
+        }
+        assert!(saw_del_cancel, "must exercise mid-unmerge deletion rollback");
+
+        // Final uncancelled un-merge restores exact initial state!
+        prog.apply_delta(&[], std::slice::from_ref(&seed_fp2));
+        assert!(!prog.are_same_individual(chain[0], chain[1]));
+        assert_eq!(prog.class_membership_btree(), snap_cls);
+        assert_eq!(prog.role_assertions_btree(), snap_role);
     }
 }

@@ -7784,6 +7784,8 @@ fn rl_explicit_count(prog: &crate::rl::RlProgram, ax: &Axiom) -> usize {
         Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
             prog.explicit_role_count(*r, *a, *b)
         }
+        Axiom::SameIndividual(inds) => prog.explicit_same_count(inds),
+        Axiom::DifferentIndividuals(inds) => prog.explicit_different_count(inds),
         _ => 0,
     }
 }
@@ -19495,9 +19497,14 @@ mod tests {
         assert!(crate::rl::classify_supported(&rl));
 
         let mut ql = Ontology::new();
+        let ql_r = ql.interner_mut().intern_role("ql:r");
         let ql_alice = ql.interner_mut().intern_individual("ql:alice");
         let ql_bob = ql.interner_mut().intern_individual("ql:bob");
-        ql.add_axiom(Axiom::DifferentIndividuals(vec![ql_alice, ql_bob]));
+        ql.add_axiom(Axiom::ObjectPropertyAssertion(
+            sroiq_syntax::Role::Inverse(ql_r),
+            ql_alice,
+            ql_bob,
+        ));
         assert!(!crate::rl::classify_supported(&ql));
         assert!(crate::ql::classify_supported(&ql));
 
@@ -19545,10 +19552,15 @@ mod tests {
 
         let mut ql = Ontology::new();
         let ql_a = intern_concept(&mut ql, "ql:A");
+        let ql_r = ql.interner_mut().intern_role("ql:r");
         let ql_alice = ql.interner_mut().intern_individual("ql:alice");
         let ql_bob = ql.interner_mut().intern_individual("ql:bob");
         ql.add_axiom(Axiom::ClassAssertion(Concept::named(ql_a), ql_alice));
-        ql.add_axiom(Axiom::DifferentIndividuals(vec![ql_alice, ql_bob]));
+        ql.add_axiom(Axiom::ObjectPropertyAssertion(
+            sroiq_syntax::Role::Inverse(ql_r),
+            ql_alice,
+            ql_bob,
+        ));
         assert!(!crate::rl::realize_supported(&ql));
         assert!(crate::ql::realize_supported(&ql));
 
@@ -20941,14 +20953,17 @@ mod tests {
             sroiq_syntax::Role::Atomic(knows),
             Concept::named(person),
         ));
-        // Push us out of RL with a DifferentIndividuals that QL still
-        // admits (soundly a no-op there: the closure has no equality
-        // reasoning that could contradict it). Endpoints unrelated to
-        // bob's entailment so it doesn't muddy the test.
-        o.add_axiom(Axiom::DifferentIndividuals(vec![alice, carol]));
+        // Push us out of RL with an inverse ObjectPropertyAssertion that QL
+        // admits directly. Uses an inert role unrelated to `bob`'s entailment.
+        let ql_inert = o.interner_mut().intern_role("ql_inert");
+        o.add_axiom(Axiom::ObjectPropertyAssertion(
+            sroiq_syntax::Role::Inverse(ql_inert),
+            alice,
+            carol,
+        ));
         assert!(
             !crate::rl::realize_supported(&o),
-            "DifferentIndividuals must knock base out of RL so we exercise QL"
+            "inverse ObjectPropertyAssertion must knock base out of RL so we exercise QL"
         );
         assert!(crate::ql::realize_supported(&o), "base must be in QL");
 

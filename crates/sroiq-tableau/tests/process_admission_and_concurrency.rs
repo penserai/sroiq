@@ -65,7 +65,7 @@ fn build_ql_ontology() -> Ontology {
         Role::Atomic(r),
         Role::Atomic(s),
     ));
-    o.add_axiom(Axiom::DifferentIndividuals(vec![x, y]));
+    o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Inverse(r), x, y));
     o.add_axiom(Axiom::ClassAssertion(Concept::named(a), x));
     assert!(!sroiq_tableau::el::classify_supported(&o));
     assert!(!sroiq_tableau::rl::classify_supported(&o));

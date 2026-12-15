@@ -1606,22 +1606,37 @@ impl PerRoleStore {
         sort_pairs_deterministic(&mut pairs);
         pairs.dedup();
 
-        // Capture explicit counts for every surviving edge plus any explicit
-        // edge that might somehow not be live (none in consistent saturated
-        // state, but preserved defensively).
+        // Capture explicit counts for every surviving edge, plus any explicit
+        // edge that is not currently live (e.g., rewritten to a canonical
+        // `owl:sameAs` representative). When all explicit edges are live,
+        // `matched_explicit == self.explicit_unique_count` and no extra scan runs.
         let mut new_explicit_bits = vec![0u64; pairs.len().div_ceil(64)];
         let mut new_overrides: FxMap<(u32, u32), usize> = FxMap::default();
-        for (idx, &(a, b)) in pairs.iter().enumerate() {
-            let cnt = self.explicit_count(a, b);
-            if cnt > 0 {
-                bit_set(&mut new_explicit_bits, idx);
-                if cnt > 1 {
-                    new_overrides.insert((a, b), cnt);
+        let mut matched_explicit = 0usize;
+        if self.explicit_unique_count > 0 {
+            for (idx, &(a, b)) in pairs.iter().enumerate() {
+                let cnt = self.explicit_count(a, b);
+                if cnt > 0 {
+                    matched_explicit += 1;
+                    bit_set(&mut new_explicit_bits, idx);
+                    if cnt > 1 {
+                        new_overrides.insert((a, b), cnt);
+                    }
                 }
             }
         }
 
         let new_pso = CsrIndex::from_sorted_pairs(&pairs);
+        if matched_explicit < self.explicit_unique_count {
+            self.for_each_explicit(|ea, eb| {
+                if new_pso.find_idx(ea, eb).is_none() {
+                    let cnt = self.explicit_count(ea, eb);
+                    if cnt > 0 {
+                        new_overrides.insert((ea, eb), cnt);
+                    }
+                }
+            });
+        }
         for pair in &mut pairs {
             *pair = (pair.1, pair.0);
         }
@@ -1639,6 +1654,55 @@ impl PerRoleStore {
         self.delta_added_count = 0;
         self.delta_removed_count = 0;
         self.live_edges = self.pso.len();
+    }
+
+    /// Promote explicit edges into canonicalized live CSR edges using `remap`,
+    /// preserving raw un-canonicalized explicit counts for exact FBF/retraction.
+    /// Returns the deduplicated live `(ra, rb)` pairs in sorted order.
+    fn seed_canonical_live(&mut self, mut remap: impl FnMut(u32) -> u32) -> Vec<(u32, u32)> {
+        let mut raw_explicit: Vec<(u32, u32, usize)> = Vec::with_capacity(self.explicit_unique_count);
+        let mut live_pairs: Vec<(u32, u32)> = Vec::with_capacity(self.explicit_unique_count);
+        self.for_each_explicit(|a, b| {
+            let cnt = self.explicit_count(a, b);
+            if cnt > 0 {
+                raw_explicit.push((a, b, cnt));
+                live_pairs.push((remap(a), remap(b)));
+            }
+        });
+        sort_pairs_deterministic(&mut live_pairs);
+        live_pairs.dedup();
+
+        let new_pso = CsrIndex::from_sorted_pairs(&live_pairs);
+        let mut new_explicit_bits = vec![0u64; live_pairs.len().div_ceil(64)];
+        let mut new_overrides: FxMap<(u32, u32), usize> = FxMap::default();
+        for &(ea, eb, cnt) in &raw_explicit {
+            if let Some(idx) = new_pso.find_idx(ea, eb) {
+                bit_set(&mut new_explicit_bits, idx);
+                if cnt > 1 {
+                    new_overrides.insert((ea, eb), cnt);
+                }
+            } else {
+                new_overrides.insert((ea, eb), cnt);
+            }
+        }
+        let mut pos_pairs: Vec<(u32, u32)> = live_pairs.iter().map(|&(a, b)| (b, a)).collect();
+        sort_pairs_deterministic(&mut pos_pairs);
+        let new_pos = CsrIndex::from_sorted_pairs(&pos_pairs);
+
+        self.pso = new_pso;
+        self.pos = new_pos;
+        self.csr_explicit_bits = new_explicit_bits;
+        self.explicit_overrides = new_overrides;
+        self.explicit_unique_count = raw_explicit.len();
+        self.delta_fwd.clear();
+        self.delta_inv.clear();
+        self.delta_removed_fwd.clear();
+        self.delta_removed_inv.clear();
+        self.delta_added_count = 0;
+        self.delta_removed_count = 0;
+        self.live_seeded = true;
+        self.live_edges = self.pso.len();
+        live_pairs
     }
 
     /// Compact lazily only when post-FBF deltas grow past 25% of CSR (and `>= 4,096`).
@@ -1690,10 +1754,12 @@ impl PerRoleStore {
 
         let mut new_explicit_bits = vec![0u64; all_pairs.len().div_ceil(64)];
         let mut new_overrides: FxMap<(u32, u32), usize> = FxMap::default();
+        let mut matched_explicit = 0usize;
         if self.explicit_unique_count > 0 {
             for (idx, &(a, b)) in all_pairs.iter().enumerate() {
                 let cnt = self.explicit_count(a, b);
                 if cnt > 0 {
+                    matched_explicit += 1;
                     bit_set(&mut new_explicit_bits, idx);
                     if cnt > 1 {
                         new_overrides.insert((a, b), cnt);
@@ -1702,6 +1768,16 @@ impl PerRoleStore {
             }
         }
         let new_pso = CsrIndex::from_sorted_pairs(&all_pairs);
+        if matched_explicit < self.explicit_unique_count {
+            self.for_each_explicit(|ea, eb| {
+                if new_pso.find_idx(ea, eb).is_none() {
+                    let cnt = self.explicit_count(ea, eb);
+                    if cnt > 0 {
+                        new_overrides.insert((ea, eb), cnt);
+                    }
+                }
+            });
+        }
         for pair in &mut all_pairs {
             *pair = (pair.1, pair.0);
         }
@@ -1875,6 +1951,90 @@ impl CompactRoleStore {
         self.finalize_staging();
         for store in self.roles.values_mut() {
             store.promote_explicit_to_live();
+        }
+    }
+
+    /// Promote all explicit edges into canonicalized live CSR edges using `remap`,
+    /// emitting each unique canonical `(r, ra, rb)` edge in deterministic order.
+    pub fn seed_all_canonical_live(
+        &mut self,
+        mut remap: impl FnMut(IndividualName) -> IndividualName,
+        mut emit: impl FnMut(RoleName, IndividualName, IndividualName),
+    ) {
+        self.finalize_staging();
+        let mut role_names: Vec<RoleName> = self.roles.keys().copied().collect();
+        role_names.sort_unstable();
+        for r in role_names {
+            if let Some(store) = self.roles.get_mut(&r) {
+                let live_pairs = store.seed_canonical_live(|raw| {
+                    remap(IndividualName::from_raw(raw)).as_u32()
+                });
+                for (a, b) in live_pairs {
+                    emit(r, IndividualName::from_raw(a), IndividualName::from_raw(b));
+                }
+            }
+        }
+    }
+
+    /// Rewrite all live role edges incident to `drop` onto `keep` (used when
+    /// `owl:sameAs` merges `drop` into `keep`). Calls `on_removed` for every
+    /// edge stripped from `drop` and `on_added` for every strictly novel edge
+    /// inserted on `keep` (both in deterministic role/pair order).
+    pub fn remap_live_individual(
+        &mut self,
+        drop: IndividualName,
+        keep: IndividualName,
+        mut on_removed: impl FnMut(RoleName, IndividualName, IndividualName),
+        mut on_added: impl FnMut(RoleName, IndividualName, IndividualName),
+    ) {
+        let drop_raw = drop.as_u32();
+        let keep_raw = keep.as_u32();
+        debug_assert_ne!(drop_raw, keep_raw);
+
+        let mut role_names: Vec<RoleName> = self
+            .roles
+            .iter()
+            .filter_map(|(&r, s)| {
+                (s.has_source(drop_raw) || s.has_target(drop_raw)).then_some(r)
+            })
+            .collect();
+        role_names.sort_unstable();
+
+        let mut out_targets: Vec<u32> = Vec::new();
+        let mut in_sources: Vec<u32> = Vec::new();
+        for r in role_names {
+            let Some(store) = self.roles.get_mut(&r) else {
+                continue;
+            };
+            out_targets.clear();
+            in_sources.clear();
+            store.for_each_target(drop_raw, |y| out_targets.push(y));
+            store.for_each_source(drop_raw, |x| {
+                if x != drop_raw {
+                    in_sources.push(x);
+                }
+            });
+            for &y in &out_targets {
+                if store.remove_live(drop_raw, y) {
+                    on_removed(r, drop, IndividualName::from_raw(y));
+                }
+            }
+            for &x in &in_sources {
+                if store.remove_live(x, drop_raw) {
+                    on_removed(r, IndividualName::from_raw(x), drop);
+                }
+            }
+            for &y in &out_targets {
+                let ny = if y == drop_raw { keep_raw } else { y };
+                if store.insert_live(keep_raw, ny) {
+                    on_added(r, keep, IndividualName::from_raw(ny));
+                }
+            }
+            for &x in &in_sources {
+                if store.insert_live(x, keep_raw) {
+                    on_added(r, IndividualName::from_raw(x), keep);
+                }
+            }
         }
     }
 
@@ -2148,5 +2308,53 @@ mod tests {
             rs.explicit_count(r, IndividualName::from_raw(0), IndividualName::from_raw(99)),
             0
         );
+    }
+
+    #[test]
+    fn compact_role_store_preserves_explicit_across_canonical_remap_and_compact() {
+        let mut rs = CompactRoleStore::default();
+        let r = RoleName::from_raw(0);
+        let a = IndividualName::from_raw(1);
+        let b = IndividualName::from_raw(2);
+        let c = IndividualName::from_raw(3);
+        rs.stage_explicit(r, b, c);
+        rs.stage_explicit(r, b, c);
+        rs.stage_explicit(r, c, b);
+        rs.finalize_staging();
+        rs.promote_all_explicit_to_live();
+
+        // Merge b -> a: live edges move to (a, c) and (c, a), while explicit
+        // counts stay attached to original raw (b, c) and (c, b).
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        rs.remap_live_individual(
+            b,
+            a,
+            |role, x, y| removed.push((role, x, y)),
+            |role, x, y| added.push((role, x, y)),
+        );
+        assert_eq!(removed, vec![(r, b, c), (r, c, b)]);
+        assert_eq!(added, vec![(r, a, c), (r, c, a)]);
+        assert!(rs.contains_live(r, a, c));
+        assert!(rs.contains_live(r, c, a));
+        assert!(!rs.contains_live(r, b, c));
+        assert_eq!(rs.explicit_count(r, b, c), 2);
+        assert_eq!(rs.explicit_count(r, c, b), 1);
+        assert_eq!(rs.explicit_count(r, a, c), 0);
+
+        // Compact must preserve non-live explicit counts verbatim!
+        rs.compact_all();
+        assert!(rs.contains_live(r, a, c));
+        assert!(rs.contains_live(r, c, a));
+        assert!(!rs.contains_live(r, b, c));
+        assert_eq!(rs.explicit_count(r, b, c), 2);
+        assert_eq!(rs.explicit_count(r, c, b), 1);
+        assert_eq!(rs.explicit_count(r, a, c), 0);
+
+        // Reset to unseeded restores raw explicit edges cleanly.
+        rs.reset_all_live_to_unseeded();
+        assert_eq!(rs.explicit_count(r, b, c), 2);
+        assert_eq!(rs.explicit_count(r, c, b), 1);
+        assert_eq!(rs.total_live_edges(), 0);
     }
 }

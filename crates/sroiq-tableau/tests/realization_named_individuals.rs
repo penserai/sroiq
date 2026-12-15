@@ -35,8 +35,13 @@ fn fixture(route: Route, inconsistent: bool) -> (Ontology, ConceptName, Individu
         }
         Route::Ql => {
             let inv_role = Role::Atomic(ontology.interner_mut().intern_role("related_inv"));
+            let ql_inert = ontology.interner_mut().intern_role("ql_inert");
             ontology.add_axiom(Axiom::InverseObjectProperties(role, inv_role));
-            ontology.add_axiom(Axiom::DifferentIndividuals(vec![named, blank]));
+            ontology.add_axiom(Axiom::ObjectPropertyAssertion(
+                Role::Inverse(ql_inert),
+                named,
+                blank,
+            ));
         }
         Route::Sroiq => {
             let gate = ontology.interner_mut().intern_concept("Gate");

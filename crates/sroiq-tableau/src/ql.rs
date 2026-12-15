@@ -224,7 +224,7 @@ fn is_axiom_supported(axiom: &Axiom) -> bool {
         }
         Axiom::ObjectPropertyDomain(_, _) | Axiom::ObjectPropertyRange(_, _) => false,
         Axiom::ClassAssertion(c, _) => matches!(c, Concept::Named(_)),
-        Axiom::ObjectPropertyAssertion(Role::Atomic(_), _, _) => true,
+        Axiom::ObjectPropertyAssertion(Role::Atomic(_) | Role::Inverse(_), _, _) => true,
         Axiom::ObjectPropertyAssertion(_, _, _) => false,
         // QL-admitted property characteristics the polynomial closure
         // does NOT implement. These were previously accepted as no-ops,
@@ -453,6 +453,9 @@ impl QlProgram {
                 }
                 Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
                     prog.role_assertions.entry(*r).or_default().insert((*a, *b));
+                }
+                Axiom::ObjectPropertyAssertion(Role::Inverse(r), a, b) => {
+                    prog.role_assertions.entry(*r).or_default().insert((*b, *a));
                 }
                 _ => {
                     // Unsupported shapes — gated upstream by
@@ -1273,10 +1276,15 @@ mod tests {
         let mut o = Ontology::new();
         let a = cn(&mut o, "A");
         let b = cn(&mut o, "B");
+        let r = o.interner_mut().intern_role("ql_only_rel");
         let alice = o.interner_mut().intern_individual("alice");
         let bob = o.interner_mut().intern_individual("bob");
         o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
-        o.add_axiom(Axiom::DifferentIndividuals(vec![alice, bob]));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Inverse(r),
+            alice,
+            bob,
+        ));
         assert!(classify_supported(&o));
         assert!(
             !crate::el::classify_supported(&o),
@@ -1304,11 +1312,16 @@ mod tests {
         let mut o = Ontology::new();
         let a = cn(&mut o, "A");
         let b = cn(&mut o, "B");
+        let r = o.interner_mut().intern_role("ql_only_rel");
         let alice = o.interner_mut().intern_individual("alice");
         let bob = o.interner_mut().intern_individual("bob");
         o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
         o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
-        o.add_axiom(Axiom::DifferentIndividuals(vec![alice, bob]));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Inverse(r),
+            alice,
+            bob,
+        ));
         assert!(realize_supported(&o));
         assert!(
             !crate::el::realize_supported(&o),
@@ -1352,19 +1365,21 @@ mod tests {
         use crate::services as svc;
 
         // Build a QL-only fixture: SubClassOf + ClassAssertion +
-        // DifferentIndividuals. DifferentIndividuals is rejected by
-        // EL (`is_axiom_in_el` returns false on it) and by the RL
-        // chunk-3 closure (`classify_supported` rejects it), so
-        // both fast paths fall through and the QL fast path takes
-        // over.
+        // inverse ObjectPropertyAssertion (rejected by EL and RL's atomic-role
+        // assertion fast path, accepted natively by QL).
         let mut o = Ontology::new();
         let a = cn(&mut o, "A");
         let b = cn(&mut o, "B");
+        let r = o.interner_mut().intern_role("ql_only_rel");
         let alice = o.interner_mut().intern_individual("alice");
         let bob = o.interner_mut().intern_individual("bob");
         o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
         o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
-        o.add_axiom(Axiom::DifferentIndividuals(vec![alice, bob]));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Inverse(r),
+            alice,
+            bob,
+        ));
         assert!(
             !crate::el::realize_supported(&o),
             "fixture must lie outside the EL fast path"

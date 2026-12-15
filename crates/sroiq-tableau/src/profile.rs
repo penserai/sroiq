@@ -211,7 +211,8 @@ pub fn is_axiom_in_rl(axiom: &Axiom) -> bool {
         | Axiom::EquivalentDataProperties(..)
         | Axiom::DisjointDataProperties(..) => true,
 
-        Axiom::DatatypeDefinition(..) | Axiom::HasKey(..) | Axiom::DlSafeRule(..) => false,
+        Axiom::HasKey(c, _, _) => is_concept_in_rl_sub(c),
+        Axiom::DatatypeDefinition(..) | Axiom::DlSafeRule(..) => false,
     }
 }
 

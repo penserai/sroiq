@@ -7908,20 +7908,21 @@ fn patch_rl_realization_baseline(
     }
 
     for ind in affected {
-        let new_types = prog.saturated_classes_for(ind);
-        let new_direct = match new_types {
-            Some(set) => prog
-                .most_specific_public_types_from_iter(set.iter().copied(), original_concept_count),
-            None => Vec::new(),
+        let new_types = prog.saturated_classes_vec(ind);
+        let new_direct = if new_types.is_empty() {
+            Vec::new()
+        } else {
+            prog.most_specific_public_types_from_iter(
+                new_types.iter().copied(),
+                original_concept_count,
+            )
         };
         let added = added_by_ind.get(&ind);
         let removed = removed_by_ind.get(&ind);
         let mut old_candidates: Vec<ConceptName> = Vec::new();
-        if let Some(set) = new_types {
-            for &c in set {
-                if added.is_none_or(|a| !a.contains(&c)) {
-                    old_candidates.push(c);
-                }
+        for &c in &new_types {
+            if added.is_none_or(|a| !a.contains(&c)) {
+                old_candidates.push(c);
             }
         }
         if let Some(rem) = removed {

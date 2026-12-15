@@ -13,6 +13,8 @@ use crate::Concept;
 use crate::collections::{FxMap, FxSet};
 use crate::datatype::Literal;
 use crate::name::{ConceptName, DataPropertyName, IndividualName, LiteralId, RoleName};
+use rustc_hash::FxHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Maximum number of distinct names we can intern in one sub-pool. We hand out
@@ -249,6 +251,155 @@ struct ChainAuxiliary {
     prefix: usize,
 }
 
+/// Contiguous UTF-8 arena for individual IRIs and blank-node display labels.
+///
+/// Stores every individual's string bytes back-to-back in a single `Vec<u8>`
+/// indexed by `offsets: Vec<u64>` (`offsets[id]..offsets[id + 1]`), with a
+/// compact open-addressing `Vec<u32>` hash table (`u32::MAX` = empty slot,
+/// deterministic `FxHasher`, load factor `≤ 0.65`) for named IRIs.
+///
+/// Eliminates millions of individual `Arc<str>` heap allocations and atomic
+/// refcounts on multi-million-individual graphs while keeping named and
+/// anonymous identities strictly disjoint.
+#[derive(Clone, Debug)]
+struct IndividualArena {
+    bytes: Vec<u8>,
+    /// `offsets.len() == count + 1`; string `id` is `bytes[offsets[id]..offsets[id + 1]]`.
+    offsets: Vec<u64>,
+    /// Open-addressing hash table mapping named IRI strings → `u32` ID (`u32::MAX` = empty).
+    /// Anonymous individuals are stored in `bytes`/`offsets` for `resolve(id)`
+    /// but are deliberately excluded from `named_buckets`.
+    named_buckets: Vec<u32>,
+    named_len: usize,
+}
+
+impl Default for IndividualArena {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            offsets: vec![0u64],
+            named_buckets: Vec::new(),
+            named_len: 0,
+        }
+    }
+}
+
+impl IndividualArena {
+    const EMPTY: u32 = u32::MAX;
+
+    #[inline]
+    fn hash_str(s: &str) -> u64 {
+        let mut h = FxHasher::default();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    fn resolve(&self, id: u32) -> Option<&str> {
+        let idx = id as usize;
+        if idx + 1 >= self.offsets.len() {
+            return None;
+        }
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        // All bytes appended to `self.bytes` come exclusively from valid `&str`.
+        std::str::from_utf8(&self.bytes[start..end]).ok()
+    }
+
+    #[inline]
+    fn slice_unchecked_valid(&self, id: u32) -> &str {
+        let idx = id as usize;
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        debug_assert!(std::str::from_utf8(&self.bytes[start..end]).is_ok());
+        std::str::from_utf8(&self.bytes[start..end]).expect("arena holds valid UTF-8")
+    }
+
+    fn get_named(&self, iri: &str) -> Option<IndividualName> {
+        if self.named_buckets.is_empty() {
+            return None;
+        }
+        let mask = self.named_buckets.len() - 1;
+        let mut slot = (Self::hash_str(iri) as usize) & mask;
+        loop {
+            let entry = self.named_buckets[slot];
+            if entry == Self::EMPTY {
+                return None;
+            }
+            if self.slice_unchecked_valid(entry) == iri {
+                return Some(IndividualName::from_raw(entry));
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn contains_named(&self, iri: &str) -> bool {
+        self.get_named(iri).is_some()
+    }
+
+    fn intern_named(&mut self, iri: &str) -> IndividualName {
+        if let Some(id) = self.get_named(iri) {
+            return id;
+        }
+        if (self.named_len + 1) * 10 > self.named_buckets.len() * 6 {
+            let new_cap = (self.named_buckets.len() * 2).max(64);
+            self.rehash(new_cap);
+        }
+        let id_u32 = self.push_string(iri);
+        let mask = self.named_buckets.len() - 1;
+        let mut slot = (Self::hash_str(iri) as usize) & mask;
+        while self.named_buckets[slot] != Self::EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        self.named_buckets[slot] = id_u32;
+        self.named_len += 1;
+        IndividualName::from_raw(id_u32)
+    }
+
+    /// Append an anonymous display label without registering it in `named_buckets`.
+    fn push_anonymous_label(&mut self, label: &str) -> IndividualName {
+        IndividualName::from_raw(self.push_string(label))
+    }
+
+    #[inline]
+    fn push_string(&mut self, s: &str) -> u32 {
+        let id = u32::try_from(self.len()).expect("individual interner overflow");
+        assert!(id != Self::EMPTY, "individual interner overflow");
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.offsets.push(self.bytes.len() as u64);
+        id
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two());
+        let mut new_buckets = vec![Self::EMPTY; new_cap];
+        let mask = new_cap - 1;
+        for &entry in &self.named_buckets {
+            if entry == Self::EMPTY {
+                continue;
+            }
+            let s = self.slice_unchecked_valid(entry);
+            let mut slot = (Self::hash_str(s) as usize) & mask;
+            while new_buckets[slot] != Self::EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = entry;
+        }
+        self.named_buckets = new_buckets;
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.bytes.capacity()
+            + self.offsets.capacity() * std::mem::size_of::<u64>()
+            + self.named_buckets.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
 /// Bundles per-kind sub-interners. Concepts, roles, and individuals each have
 /// their own ID space — there is no aliasing across kinds, and the type system
 /// (via [`ConceptName`], [`RoleName`], [`IndividualName`]) reflects that.
@@ -263,9 +414,8 @@ pub struct Interner {
     chain_auxiliaries: FxMap<ChainAuxiliary, RoleName>,
     // Named IRIs and anonymous labels occupy disjoint semantic identities,
     // even when their displayed strings happen to match. IDs stay dense and
-    // insertion ordered across both categories.
-    individual_labels: Vec<Arc<str>>,
-    named_individuals: FxMap<Arc<str>, IndividualName>,
+    // insertion ordered across both categories inside a contiguous UTF-8 arena.
+    individual_arena: IndividualArena,
     /// Document-local blank-node labels.  A label identifies one anonymous
     /// individual within a parsed document, while remaining disjoint from
     /// named IRIs even when the displayed strings match.
@@ -286,6 +436,12 @@ impl Interner {
         Self::default()
     }
 
+    /// Approximate heap bytes occupied by the contiguous individual IRI arena.
+    #[must_use]
+    pub fn individual_arena_heap_bytes(&self) -> usize {
+        self.individual_arena.heap_bytes()
+    }
+
     /// Clone all non-individual vocabulary tables (concepts, roles, data
     /// properties, literals) with an empty individual table.
     ///
@@ -299,8 +455,7 @@ impl Interner {
             roles: self.roles.clone(),
             structural_concepts: self.structural_concepts.clone(),
             chain_auxiliaries: self.chain_auxiliaries.clone(),
-            individual_labels: Vec::new(),
-            named_individuals: FxMap::default(),
+            individual_arena: IndividualArena::default(),
             anonymous_individuals_by_label: FxMap::default(),
             anonymous_individuals: FxSet::default(),
             next_anonymous_individual_label: 0,
@@ -318,10 +473,7 @@ impl Interner {
     }
 
     pub fn intern_individual(&mut self, iri: &str) -> IndividualName {
-        if let Some(id) = self.named_individuals.get(iri) {
-            return *id;
-        }
-        self.insert_named_individual(Arc::from(iri))
+        self.individual_arena.intern_named(iri)
     }
 
     /// Steal-the-allocation variants — the OFN parser's prefix-name
@@ -337,19 +489,7 @@ impl Interner {
     }
 
     pub fn intern_individual_owned(&mut self, iri: String) -> IndividualName {
-        if let Some(id) = self.named_individuals.get(iri.as_str()) {
-            return *id;
-        }
-        self.insert_named_individual(Arc::from(iri))
-    }
-
-    fn insert_named_individual(&mut self, iri: Arc<str>) -> IndividualName {
-        let id = IndividualName::from_raw(
-            u32::try_from(self.individual_labels.len()).expect("individual interner overflow"),
-        );
-        self.individual_labels.push(Arc::clone(&iri));
-        self.named_individuals.insert(iri, id);
-        id
+        self.individual_arena.intern_named(iri.as_str())
     }
 
     /// Phase 10 chunk 1 — intern a data-property IRI in the
@@ -448,15 +588,12 @@ impl Interner {
     /// (`is_satisfiable`, `is_subsumed_by`) to introduce a probe individual
     /// without colliding with any IRI in the ontology.
     pub fn intern_anonymous_individual(&mut self) -> IndividualName {
-        let id = IndividualName::from_raw(
-            u32::try_from(self.individual_labels.len()).expect("individual interner overflow"),
-        );
         let mut suffix = self
             .next_anonymous_individual_label
-            .max(self.individual_labels.len());
+            .max(self.individual_arena.len());
         let label = loop {
             let candidate = format!("__sroiq:individual:{suffix}");
-            if !self.named_individuals.contains_key(candidate.as_str())
+            if !self.individual_arena.contains_named(candidate.as_str())
                 && !self
                     .anonymous_individuals_by_label
                     .contains_key(candidate.as_str())
@@ -466,7 +603,7 @@ impl Interner {
             suffix += 1;
         };
         self.next_anonymous_individual_label = suffix + 1;
-        self.insert_anonymous_individual(Arc::from(label), id)
+        self.insert_anonymous_individual(Arc::from(label))
     }
 
     /// Intern a document-local blank-node label.
@@ -474,24 +611,17 @@ impl Interner {
     /// OWL serialisations may mention the same anonymous individual many
     /// times.  Reusing the ID for a repeated label preserves that identity
     /// through parsing and subsequent format conversion.  The label cache is
-    /// deliberately separate from [`Self::named_individuals`]: a blank node
-    /// and a named IRI with the same spelling are still different individuals.
+    /// deliberately separate from named IRIs: a blank node and a named IRI
+    /// with the same spelling are still different individuals.
     pub fn intern_anonymous_individual_with_label(&mut self, label: &str) -> IndividualName {
         if let Some(id) = self.anonymous_individuals_by_label.get(label) {
             return *id;
         }
-        let id = IndividualName::from_raw(
-            u32::try_from(self.individual_labels.len()).expect("individual interner overflow"),
-        );
-        self.insert_anonymous_individual(Arc::from(label), id)
+        self.insert_anonymous_individual(Arc::from(label))
     }
 
-    fn insert_anonymous_individual(
-        &mut self,
-        label: Arc<str>,
-        id: IndividualName,
-    ) -> IndividualName {
-        self.individual_labels.push(Arc::clone(&label));
+    fn insert_anonymous_individual(&mut self, label: Arc<str>) -> IndividualName {
+        let id = self.individual_arena.push_anonymous_label(label.as_ref());
         self.anonymous_individuals_by_label.insert(label, id);
         self.anonymous_individuals.insert(id);
         id
@@ -506,7 +636,7 @@ impl Interner {
     /// Whether this ID was explicitly interned as a named IRI. Out-of-range
     /// tableau-only witnesses are not named.
     pub fn is_named_individual(&self, individual: IndividualName) -> bool {
-        (individual.as_u32() as usize) < self.individual_labels.len()
+        (individual.as_u32() as usize) < self.individual_arena.len()
             && !self.is_anonymous_individual(individual)
     }
 
@@ -519,7 +649,7 @@ impl Interner {
     }
 
     pub fn get_individual(&self, iri: &str) -> Option<IndividualName> {
-        self.named_individuals.get(iri).copied()
+        self.individual_arena.get_named(iri)
     }
 
     pub fn get_anonymous_individual(&self, label: &str) -> Option<IndividualName> {
@@ -541,9 +671,7 @@ impl Interner {
     }
 
     pub fn resolve_individual(&self, name: IndividualName) -> Option<&str> {
-        self.individual_labels
-            .get(name.as_u32() as usize)
-            .map(AsRef::as_ref)
+        self.individual_arena.resolve(name.as_u32())
     }
 
     pub fn resolve_data_property(&self, name: DataPropertyName) -> Option<&str> {
@@ -559,7 +687,7 @@ impl Interner {
     }
 
     pub fn individual_count(&self) -> usize {
-        self.individual_labels.len()
+        self.individual_arena.len()
     }
 
     pub fn data_property_count(&self) -> usize {

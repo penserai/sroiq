@@ -67,7 +67,9 @@
 //! [`BTreeMap`] or raw-ID sorting; rule dispatch order is fixed. Output
 //! is byte-identical across runs and thread counts.
 
+use crate::rl_store::{CompactClassStore, CompactRoleStore};
 use crate::services::{ClassHierarchy, Realization};
+use rayon::prelude::*;
 use sroiq_syntax::{
     Axiom, Concept, ConceptName, FxMap, FxSet, IndividualName, Ontology, Role, RoleName,
     SubRoleExpression,
@@ -490,23 +492,14 @@ pub struct RlProgram {
     /// Whether `saturate_with_cancel` has run to fixpoint.
     saturated: bool,
 
-    // ---- explicit ABox multiplicities (source of truth for DRed/FBF) ----
-    /// Exact multiplicity of explicit `ClassAssertion(C, a)` assertions
-    /// currently live in this program (zero entries are removed).
-    explicit_class: FxMap<(ConceptName, IndividualName), usize>,
-    /// Exact multiplicity of explicit `ObjectPropertyAssertion(R, a, b)`
-    /// assertions currently live in this program (zero entries are removed).
-    explicit_role: FxMap<(RoleName, IndividualName, IndividualName), usize>,
-
-    // ---- materialized (saturated) fact indexes ----
-    /// `saturated_class[C]` = set of individuals provably typed `C`.
-    saturated_class: FxMap<ConceptName, FxSet<IndividualName>>,
-    /// `saturated_class_by_individual[a]` = set of classes `a` belongs to.
-    saturated_class_by_individual: FxMap<IndividualName, FxSet<ConceptName>>,
-    /// Per-role forward adjacency: `saturated_role[R][a] = {b | R(a, b)}`.
-    saturated_role: FxMap<RoleName, RoleAdjacency>,
-    /// Per-role reverse adjacency: `saturated_role_inverse[R][b] = {a | R(a, b)}`.
-    saturated_role_inverse: FxMap<RoleName, RoleAdjacency>,
+    // ---- compact packed u32 columnar & CSR ABox storage ----
+    /// Explicit + materialized `ClassAssertion(C, a)` store (paged bitsets +
+    /// flat `u64` reverse bit-matrix + 1-bit explicit multiplicity flags).
+    class_store: CompactClassStore,
+    /// Explicit + materialized `ObjectPropertyAssertion(R, a, b)` store
+    /// (adaptive `u32` `PSO`/`POS` CSR + 1-bit explicit flags + microsecond
+    /// FBF dynamic delta overlay).
+    role_store: CompactRoleStore,
 
     // ---- compiled static TBox/RBox rule tables & trigger/reverse indexes ----
     /// Closed sub → supers adjacency for the subClassOf hierarchy (including
@@ -625,6 +618,55 @@ impl RlProgram {
         Ok(Self::from_ontology_validated(ontology))
     }
 
+    /// Build an [`RlProgram`] from a TBox/RBox schema ontology, ready to accept
+    /// millions of zero-AST streamed ABox facts via [`Self::stage_class_assertion`]
+    /// and [`Self::stage_role_assertion`], finalized with
+    /// [`Self::finish_streaming_load`].
+    pub fn from_tbox_schema(tbox: &Ontology) -> Result<Self, crate::reasoner::ReasonerError> {
+        Self::from_ontology(tbox)
+    }
+
+    /// Stage one explicit `ClassAssertion(c, a)` directly into the compact
+    /// columnar class store without constructing an [`Axiom`] AST node.
+    #[inline]
+    pub fn stage_class_assertion(&mut self, c: ConceptName, a: IndividualName) {
+        debug_assert!(!self.saturated, "cannot stage after saturation; use apply_delta");
+        self.class_store.add_explicit(c, a);
+    }
+
+    /// Stage one explicit `ObjectPropertyAssertion(r, a, b)` directly into the
+    /// flat staging buffer (`8 B/edge`) without constructing an [`Axiom`] AST node.
+    #[inline]
+    pub fn stage_role_assertion(&mut self, r: RoleName, a: IndividualName, b: IndividualName) {
+        debug_assert!(!self.saturated, "cannot stage after saturation; use apply_delta");
+        self.role_store.stage_explicit(r, a, b);
+    }
+
+    /// Finalize zero-AST streaming ingestion: refresh public concept and named
+    /// individual vocabulary bit-vectors from `interner` and compact all staged
+    /// explicit role edges into flat `PSO` + `POS` CSRs.
+    pub fn finish_streaming_load(&mut self, interner: &sroiq_syntax::Interner) {
+        let c_count = interner.concept_count();
+        if self.public_concept_slots.len() < c_count {
+            let start = self.public_concept_slots.len();
+            self.public_concept_slots.reserve(c_count - start);
+            for raw in start..c_count {
+                self.public_concept_slots
+                    .push(interner.is_public_concept(ConceptName::from_raw(raw as u32)));
+            }
+        }
+        let i_count = interner.individual_count();
+        if self.named_individual_slots.len() < i_count {
+            let start = self.named_individual_slots.len();
+            self.named_individual_slots.reserve(i_count - start);
+            for raw in start..i_count {
+                self.named_individual_slots
+                    .push(interner.is_named_individual(IndividualName::from_raw(raw as u32)));
+            }
+        }
+        self.role_store.finalize_staging();
+    }
+
     pub(crate) fn from_ontology_validated(ontology: &Ontology) -> Self {
         let interner = ontology.interner();
         let public_concept_slots = (0..interner.concept_count())
@@ -736,16 +778,17 @@ impl RlProgram {
                     }
                 }
                 Axiom::ClassAssertion(Concept::Named(c), ind) => {
-                    *prog.explicit_class.entry((*c, *ind)).or_default() += 1;
+                    prog.class_store.add_explicit(*c, *ind);
                 }
                 Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
-                    *prog.explicit_role.entry((*r, *a, *b)).or_default() += 1;
+                    prog.role_store.stage_explicit(*r, *a, *b);
                 }
                 _ => {
                     // Unsupported shapes — gated upstream by `classify_supported`.
                 }
             }
         }
+        prog.role_store.finalize_staging();
         prog
     }
 
@@ -1079,7 +1122,7 @@ impl RlProgram {
     /// Exact multiplicity of explicit `ClassAssertion(c, a)` currently live.
     #[must_use]
     pub fn explicit_class_count(&self, c: ConceptName, a: IndividualName) -> usize {
-        self.explicit_class.get(&(c, a)).copied().unwrap_or(0)
+        self.class_store.explicit_count(c, a)
     }
 
     /// Exact multiplicity of explicit `ObjectPropertyAssertion(r, a, b)` currently live.
@@ -1090,7 +1133,7 @@ impl RlProgram {
         a: IndividualName,
         b: IndividualName,
     ) -> usize {
-        self.explicit_role.get(&(r, a, b)).copied().unwrap_or(0)
+        self.role_store.explicit_count(r, a, b)
     }
 
     /// `true` iff `ind` is a named source individual (not an anonymous blank node).
@@ -1103,10 +1146,23 @@ impl RlProgram {
             .unwrap_or(false)
     }
 
-    /// Borrow the saturated class set for individual `ind`, if non-empty.
+    /// Collect all saturated classes of individual `ind` in deterministic order.
     #[must_use]
-    pub fn saturated_classes_for(&self, ind: IndividualName) -> Option<&FxSet<ConceptName>> {
-        self.saturated_class_by_individual.get(&ind)
+    pub fn saturated_classes_vec(&self, ind: IndividualName) -> Vec<ConceptName> {
+        self.class_store.classes_of_vec(ind)
+    }
+
+    /// Approximate heap memory in bytes occupied by the packed columnar class
+    /// and CSR role stores (for density profiling and benchmarks).
+    #[must_use]
+    pub fn abox_store_heap_bytes(&self) -> usize {
+        self.class_store.heap_bytes() + self.role_store.heap_bytes()
+    }
+
+    /// Total number of live materialized class + role facts in the store.
+    #[must_use]
+    pub fn total_materialized_facts(&self) -> usize {
+        self.class_store.live_len() + self.role_store.total_live_edges()
     }
 
     /// Run the rule saturation to fixpoint. Idempotent — calling
@@ -1352,74 +1408,38 @@ impl RlProgram {
     /// Insert `C(a)` into the live materialized store. Returns `true` iff novel.
     #[inline]
     fn insert_class_live(&mut self, c: ConceptName, a: IndividualName) -> bool {
-        let novel = self.saturated_class.entry(c).or_default().insert(a);
-        if novel {
-            self.saturated_class_by_individual
-                .entry(a)
-                .or_default()
-                .insert(c);
-        }
-        novel
+        self.class_store.insert_live(c, a)
     }
 
     /// Remove `C(a)` from the live materialized store. Returns `true` iff present.
     #[inline]
     fn remove_class_live(&mut self, c: ConceptName, a: IndividualName) -> bool {
-        let removed = if let Some(inds) = self.saturated_class.get_mut(&c) {
-            let r = inds.swap_remove(&a);
-            if inds.is_empty() {
-                self.saturated_class.swap_remove(&c);
-            }
-            r
-        } else {
-            false
-        };
-        if removed && let Some(classes) = self.saturated_class_by_individual.get_mut(&a) {
-            classes.swap_remove(&c);
-            if classes.is_empty() {
-                self.saturated_class_by_individual.swap_remove(&a);
-            }
-        }
-        removed
+        self.class_store.remove_live(c, a)
     }
 
     /// Insert `R(a, b)` into the live materialized store. Returns `true` iff novel.
     #[inline]
     fn insert_role_live(&mut self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
-        let novel = self.saturated_role.entry(r).or_default().insert(a, b);
-        if novel {
-            self.saturated_role_inverse
-                .entry(r)
-                .or_default()
-                .insert(b, a);
-        }
-        novel
+        self.role_store.insert_live(r, a, b)
     }
 
     /// Remove `R(a, b)` from the live materialized store. Returns `true` iff present.
     #[inline]
     fn remove_role_live(&mut self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
-        let removed = if let Some(adj) = self.saturated_role.get_mut(&r) {
-            let rem = adj.remove(a, b);
-            if adj.forward.is_empty() {
-                self.saturated_role.swap_remove(&r);
-            }
-            rem
-        } else {
-            false
-        };
-        if removed && let Some(inv) = self.saturated_role_inverse.get_mut(&r) {
-            inv.remove(b, a);
-            if inv.forward.is_empty() {
-                self.saturated_role_inverse.swap_remove(&r);
-            }
-        }
-        removed
+        self.role_store.remove_live(r, a, b)
     }
 
     /// True semi-naive forward saturation loop over pending delta queues.
     /// Every tuple in `pending_class` / `pending_role` must already be present
-    /// in `self.saturated_*` before popping.
+    /// in the live store before popping.
+    ///
+    /// - Small waves (`< PARALLEL_WAVE_THRESHOLD`) run directly on a zero-overhead
+    ///   single-threaded FIFO loop, keeping single-fact FBF deltas in ~3 µs.
+    /// - Large waves (`>= PARALLEL_WAVE_THRESHOLD`) execute **deterministic
+    ///   Bulk-Synchronous Parallel (BSP) wave evaluation** over immutable
+    ///   snapshots via Rayon, pre-filtering redundant derivations lock-free on
+    ///   worker threads and merging chunks in strict index order so outputs are
+    ///   byte-identical across `threads ∈ {1, 2, 4, 8, …}`.
     fn saturate_queues(
         &mut self,
         pending_class: &mut VecDeque<(ConceptName, IndividualName)>,
@@ -1428,11 +1448,135 @@ impl RlProgram {
         mut record_role: Option<&mut FxSet<(RoleName, IndividualName, IndividualName)>>,
         cancel: Option<&crate::cancel::CancellationToken>,
     ) -> Result<(), crate::cancel::Cancelled> {
-        let mut emit_class: Vec<(ConceptName, IndividualName)> = Vec::new();
-        let mut emit_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        const PARALLEL_WAVE_THRESHOLD: usize = 4096;
+        const PARALLEL_CHUNK_SIZE: usize = 2048;
+        type ClassFact = (ConceptName, IndividualName);
+        type RoleFact = (RoleName, IndividualName, IndividualName);
+        type BspWaveResult = Result<Vec<(Vec<ClassFact>, Vec<RoleFact>)>, crate::cancel::Cancelled>;
+
+        let mut emit_class: Vec<ClassFact> = Vec::new();
+        let mut emit_role: Vec<RoleFact> = Vec::new();
         let mut steps: u64 = 0;
 
         while !pending_class.is_empty() || !pending_role.is_empty() {
+            if pending_class.len() + pending_role.len() >= PARALLEL_WAVE_THRESHOLD {
+                check_cancel(cancel)?;
+                let wave_class: Vec<ClassFact> = pending_class.drain(..).collect();
+                let wave_role: Vec<RoleFact> = pending_role.drain(..).collect();
+
+                // Read-only parallel BSP evaluation over immutable `&*self`.
+                let class_chunks: BspWaveResult = wave_class
+                    .par_chunks(PARALLEL_CHUNK_SIZE)
+                    .map(|chunk| {
+                        let mut lc = Vec::new();
+                        let mut lr = Vec::new();
+                        let mut raw_c = Vec::new();
+                        let mut raw_r = Vec::new();
+                        for (i, &(c, a)) in chunk.iter().enumerate() {
+                            if (i & 255) == 0 {
+                                check_cancel(cancel)?;
+                            }
+                            raw_c.clear();
+                            raw_r.clear();
+                            self.collect_class_forward_consequences(c, a, &mut raw_c, &mut raw_r);
+                            for &(nc, na) in &raw_c {
+                                if !self.class_store.contains_live(nc, na) {
+                                    lc.push((nc, na));
+                                }
+                            }
+                            for &(nr, na, nb) in &raw_r {
+                                if !self.role_store.contains_live(nr, na, nb) {
+                                    lr.push((nr, na, nb));
+                                }
+                            }
+                        }
+                        Ok((lc, lr))
+                    })
+                    .collect();
+                let class_chunks = class_chunks?;
+
+                let role_chunks: BspWaveResult = wave_role
+                    .par_chunks(PARALLEL_CHUNK_SIZE)
+                    .map(|chunk| {
+                        let mut lc = Vec::new();
+                        let mut lr = Vec::new();
+                        let mut raw_c = Vec::new();
+                        let mut raw_r = Vec::new();
+                        for (i, &(r, a, b)) in chunk.iter().enumerate() {
+                            if (i & 255) == 0 {
+                                check_cancel(cancel)?;
+                            }
+                            raw_c.clear();
+                            raw_r.clear();
+                            self.collect_role_forward_consequences(r, a, b, &mut raw_c, &mut raw_r);
+                            for &(nc, na) in &raw_c {
+                                if !self.class_store.contains_live(nc, na) {
+                                    lc.push((nc, na));
+                                }
+                            }
+                            for &(nr, na, nb) in &raw_r {
+                                if !self.role_store.contains_live(nr, na, nb) {
+                                    lr.push((nr, na, nb));
+                                }
+                            }
+                        }
+                        Ok((lc, lr))
+                    })
+                    .collect();
+                let role_chunks = role_chunks?;
+
+                // Deterministic chunk-order merge into compact live stores.
+                let use_bulk_csr = record_role.is_none();
+                let mut grouped_roles: FxMap<RoleName, Vec<(u32, u32)>> = FxMap::default();
+                for (lc, lr) in class_chunks.into_iter().chain(role_chunks) {
+                    for (nc, na) in lc {
+                        if self.insert_class_live(nc, na) {
+                            pending_class.push_back((nc, na));
+                            if let Some(rec) = record_class.as_deref_mut() {
+                                rec.insert((nc, na));
+                            }
+                        }
+                    }
+                    if use_bulk_csr {
+                        for (nr, na, nb) in lr {
+                            grouped_roles
+                                .entry(nr)
+                                .or_default()
+                                .push((na.as_u32(), nb.as_u32()));
+                        }
+                    } else {
+                        for (nr, na, nb) in lr {
+                            if self.insert_role_live(nr, na, nb) {
+                                pending_role.push_back((nr, na, nb));
+                                if let Some(rec) = record_role.as_deref_mut() {
+                                    rec.insert((nr, na, nb));
+                                }
+                            }
+                        }
+                    }
+                }
+                if use_bulk_csr && !grouped_roles.is_empty() {
+                    let mut roles_sorted: Vec<RoleName> = grouped_roles.keys().copied().collect();
+                    roles_sorted.sort_unstable();
+                    for nr in roles_sorted {
+                        if let Some(cands) = grouped_roles.swap_remove(&nr) {
+                            let novel = self
+                                .role_store
+                                .role_mut_or_default(nr)
+                                .bulk_insert_live(cands);
+                            for (na, nb) in novel {
+                                pending_role.push_back((
+                                    nr,
+                                    IndividualName::from_raw(na),
+                                    IndividualName::from_raw(nb),
+                                ));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             while let Some((c, a)) = pending_class.pop_front() {
                 if steps & 255 == 0 {
                     check_cancel(cancel)?;
@@ -1507,13 +1651,14 @@ impl RlProgram {
             }
         }
         // 2. `cls-int1`: Inter(H, [D₁, …, Dₙ]) ∧ ∀i. Dᵢ(a) → H(a).
-        if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c)
-            && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
-        {
+        if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c) {
             for &idx in rule_idxs {
                 let rule = &self.intersection_rules[idx];
-                if !a_classes.contains(&rule.head)
-                    && rule.conjuncts.iter().all(|d| a_classes.contains(d))
+                if !self.class_store.contains_live(rule.head, a)
+                    && rule
+                        .conjuncts
+                        .iter()
+                        .all(|&d| self.class_store.contains_live(d, a))
                 {
                     emit_class.push((rule.head, a));
                 }
@@ -1530,14 +1675,10 @@ impl RlProgram {
         if let Some(fa_idxs) = self.forall_by_class.get(&c) {
             for &idx in fa_idxs {
                 let rule = self.forall_rules[idx];
-                if let Some(succs) = self
-                    .saturated_role
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                {
-                    for &y in succs {
-                        emit_class.push((rule.target, y));
-                    }
+                if let Some(store) = self.role_store.role(rule.role) {
+                    store.for_each_target(a.as_u32(), |y| {
+                        emit_class.push((rule.target, IndividualName::from_raw(y)));
+                    });
                 }
             }
         }
@@ -1545,14 +1686,10 @@ impl RlProgram {
         if let Some(ex_idxs) = self.exists_by_filler.get(&c) {
             for &idx in ex_idxs {
                 let rule = self.exists_rules[idx];
-                if let Some(preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                {
-                    for &u in preds {
-                        emit_class.push((rule.head, u));
-                    }
+                if let Some(store) = self.role_store.role(rule.role) {
+                    store.for_each_source(a.as_u32(), |u| {
+                        emit_class.push((rule.head, IndividualName::from_raw(u)));
+                    });
                 }
             }
         }
@@ -1599,28 +1736,20 @@ impl RlProgram {
         if let Some(chain_idxs) = self.chains_by_left.get(&r) {
             for &idx in chain_idxs {
                 let rule = self.binary_chain_rules[idx];
-                if let Some(succs) = self
-                    .saturated_role
-                    .get(&rule.right)
-                    .and_then(|adj| adj.forward.get(&b))
-                {
-                    for &z in succs {
-                        emit_role.push((rule.head, a, z));
-                    }
+                if let Some(store) = self.role_store.role(rule.right) {
+                    store.for_each_target(b.as_u32(), |z| {
+                        emit_role.push((rule.head, a, IndividualName::from_raw(z)));
+                    });
                 }
             }
         }
         if let Some(chain_idxs) = self.chains_by_right.get(&r) {
             for &idx in chain_idxs {
                 let rule = self.binary_chain_rules[idx];
-                if let Some(preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.left)
-                    .and_then(|adj| adj.forward.get(&a))
-                {
-                    for &u in preds {
-                        emit_role.push((rule.head, u, b));
-                    }
+                if let Some(store) = self.role_store.role(rule.left) {
+                    store.for_each_source(a.as_u32(), |u| {
+                        emit_role.push((rule.head, IndividualName::from_raw(u), b));
+                    });
                 }
             }
         }
@@ -1635,23 +1764,23 @@ impl RlProgram {
         }
         // 8. `cls-avf`: (C ⊑ ∀R.D) ∧ C(a) ∧ R(a, b) → D(b).
         if let Some(fa_idxs) = self.forall_by_role.get(&r)
-            && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
+            && self.class_store.has_any_class(a)
         {
             for &idx in fa_idxs {
                 let rule = self.forall_rules[idx];
-                if a_classes.contains(&rule.class) {
+                if self.class_store.contains_live(rule.class, a) {
                     emit_class.push((rule.target, b));
                 }
             }
         }
         // 9. `cls-svf1/2`: (∃R.F ⊑ E) ∧ R(a, b) [∧ F(b)] → E(a).
         if let Some(ex_idxs) = self.exists_by_role.get(&r) {
-            let b_classes = self.saturated_class_by_individual.get(&b);
+            let b_has_any = self.class_store.has_any_class(b);
             for &idx in ex_idxs {
                 let rule = self.exists_rules[idx];
                 let filler_ok = match rule.filler {
                     None => true,
-                    Some(f) => b_classes.is_some_and(|set| set.contains(&f)),
+                    Some(f) => b_has_any && self.class_store.contains_live(f, b),
                 };
                 if filler_ok {
                     emit_class.push((rule.head, a));
@@ -1665,9 +1794,9 @@ impl RlProgram {
     /// 1. **Stage 1**: Compiles closed `subClassOf` (including propositional
     ///    intersection closure), closed `subPropertyOf`, and all forward /
     ///    reverse rule trigger indexes.
-    /// 2. **Stage 2**: Seeds all explicit ABox facts into the live store and
-    ///    runs the true semi-naive delta loop to fixpoint, followed by clash
-    ///    detection.
+    /// 2. **Stage 2**: Seeds all explicit ABox facts into the compact columnar
+    ///    / CSR store and runs the true semi-naive delta loop to fixpoint,
+    ///    compacts derived role overlays into flat CSRs, and checks clashes.
     pub fn saturate_with_cancel(
         &mut self,
         cancel: Option<&crate::cancel::CancellationToken>,
@@ -1681,39 +1810,45 @@ impl RlProgram {
         self.compile_static_rules();
         check_cancel(cancel)?;
 
+        // Pre-size reverse class bit-matrix from known schema dimensions.
+        let total_concepts = self.public_concept_slots.len() + (self.next_synth_concept as usize);
+        self.class_store
+            .reserve_for_schema(total_concepts, self.named_individual_slots.len());
+
         // Stage 2: seed live store & pending queues from explicit ABox facts.
         let mut pending_class: VecDeque<(ConceptName, IndividualName)> =
-            VecDeque::with_capacity(self.explicit_class.len());
+            VecDeque::with_capacity(self.class_store.explicit_unique_len());
         let mut pending_role: VecDeque<(RoleName, IndividualName, IndividualName)> =
-            VecDeque::with_capacity(self.explicit_role.len());
+            VecDeque::with_capacity(self.role_store.explicit_unique_len());
 
-        let initial_class: Vec<(ConceptName, IndividualName)> =
-            self.explicit_class.keys().copied().collect();
+        let mut initial_class: Vec<(ConceptName, IndividualName)> =
+            Vec::with_capacity(self.class_store.explicit_unique_len());
+        self.class_store
+            .for_each_explicit(|c, a| initial_class.push((c, a)));
         for (c, a) in initial_class {
             if self.insert_class_live(c, a) {
                 pending_class.push_back((c, a));
             }
         }
-        let initial_role: Vec<(RoleName, IndividualName, IndividualName)> =
-            self.explicit_role.keys().copied().collect();
-        for (r, a, b) in initial_role {
-            if self.insert_role_live(r, a, b) {
-                pending_role.push_back((r, a, b));
-            }
-        }
+
+        // Zero-copy promotion of pre-compacted explicit role CSRs to live state.
+        self.role_store.promote_all_explicit_to_live();
+        self.role_store
+            .for_each_explicit(|r, a, b| pending_role.push_back((r, a, b)));
 
         check_cancel(cancel)?;
         if let Err(cancelled) =
             self.saturate_queues(&mut pending_class, &mut pending_role, None, None, cancel)
         {
             // Keep program cleanly unsaturated so a retry starts fresh.
-            self.saturated_class.clear();
-            self.saturated_class_by_individual.clear();
-            self.saturated_role.clear();
-            self.saturated_role_inverse.clear();
+            self.class_store.clear_live();
+            self.role_store.reset_all_live_to_unseeded();
             self.inconsistent = false;
             return Err(cancelled);
         }
+
+        // Compact any derived role delta overlays into flat PSO/POS CSRs.
+        self.role_store.compact_all();
 
         self.inconsistent = false;
         self.has_value_unsat.clear();
@@ -1729,10 +1864,8 @@ impl RlProgram {
             && !self.has_value_rhs.is_empty()
             && let Err(cancelled) = self.probe_has_value_tbox_closure(cancel)
         {
-            self.saturated_class.clear();
-            self.saturated_class_by_individual.clear();
-            self.saturated_role.clear();
-            self.saturated_role_inverse.clear();
+            self.class_store.clear_live();
+            self.role_store.reset_all_live_to_unseeded();
             self.has_value_unsat.clear();
             self.inconsistent = false;
             self.saturated = false;
@@ -1783,13 +1916,12 @@ impl RlProgram {
             self.apply_delta_internal(std::slice::from_ref(&witness_ax), &[], cancel, false)?;
             if self.inconsistent {
                 discovered_unsat.push(c);
-            } else if let Some(derived) = self.saturated_class_by_individual.get(&SYNTH_WITNESS_IND)
-            {
-                for &d in derived {
+            } else {
+                self.class_store.for_each_class_of(SYNTH_WITNESS_IND, |d| {
                     if d != c && self.is_public_concept_in_range(d, public_count) {
                         discovered_supers.push((c, d));
                     }
-                }
+                });
             }
             // Always complete the witness retraction atomically so `explicit_class`
             // and the live store never retain `SYNTH_WITNESS_IND`.
@@ -1886,7 +2018,7 @@ impl RlProgram {
             if delta == 0 {
                 continue;
             }
-            let old = self.explicit_class.get(&key).copied().unwrap_or(0);
+            let old = self.class_store.explicit_count(key.0, key.1);
             let new = old.saturating_add_signed(delta);
             if old == new {
                 continue;
@@ -1904,7 +2036,7 @@ impl RlProgram {
             if delta == 0 {
                 continue;
             }
-            let old = self.explicit_role.get(&key).copied().unwrap_or(0);
+            let old = self.role_store.explicit_count(key.0, key.1, key.2);
             let new = old.saturating_add_signed(delta);
             if old == new {
                 continue;
@@ -1989,18 +2121,10 @@ impl RlProgram {
 
         // Step 3: Commit explicit counts and strip `D` from the live store (`M -> M \ D`).
         for &(key, _, new) in &class_old_new {
-            if new == 0 {
-                self.explicit_class.swap_remove(&key);
-            } else {
-                self.explicit_class.insert(key, new);
-            }
+            self.class_store.set_explicit_count(key.0, key.1, new);
         }
         for &(key, _, new) in &role_old_new {
-            if new == 0 {
-                self.explicit_role.swap_remove(&key);
-            } else {
-                self.explicit_role.insert(key, new);
-            }
+            self.role_store.set_explicit_count(key.0, key.1, key.2, new);
         }
         for &(c, a) in &overdeleted_class {
             self.remove_class_live(c, a);
@@ -2010,48 +2134,103 @@ impl RlProgram {
         }
 
         // Step 4 (B-step / One-step backward re-derivation from surviving `M \ D`).
+        const PARALLEL_BSTEP_THRESHOLD: usize = 4096;
         let mut to_restore_class: Vec<(ConceptName, IndividualName)> = Vec::new();
         let mut to_restore_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
-        let mut steps: u64 = 0;
+        if overdeleted_class.len() + overdeleted_role.len() >= PARALLEL_BSTEP_THRESHOLD {
+            let cls_slice: Vec<(ConceptName, IndividualName)> =
+                overdeleted_class.iter().copied().collect();
+            let role_slice: Vec<(RoleName, IndividualName, IndividualName)> =
+                overdeleted_role.iter().copied().collect();
+            let cls_res: Result<Vec<Option<(ConceptName, IndividualName)>>, crate::cancel::Cancelled> =
+                cls_slice
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, &(c, a))| {
+                        if (i & 255) == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        Ok(self.can_rederive_class_one_step(c, a).then_some((c, a)))
+                    })
+                    .collect();
+            type RoleRestoreRes =
+                Result<Vec<Option<(RoleName, IndividualName, IndividualName)>>, crate::cancel::Cancelled>;
+            let role_res: RoleRestoreRes = if cls_res.is_ok() {
+                role_slice
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, &(r, a, b))| {
+                        if (i & 255) == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        Ok(self
+                            .can_rederive_role_one_step(r, a, b)
+                            .then_some((r, a, b)))
+                    })
+                    .collect()
+            } else {
+                Err(crate::cancel::Cancelled)
+            };
+            match (cls_res, role_res) {
+                (Ok(cv), Ok(rv)) => {
+                    to_restore_class.extend(cv.into_iter().flatten());
+                    to_restore_role.extend(rv.into_iter().flatten());
+                }
+                _ => {
+                    self.rollback_delta(
+                        &class_old_new,
+                        &role_old_new,
+                        &overdeleted_class,
+                        &overdeleted_role,
+                        &FxSet::default(),
+                        &FxSet::default(),
+                        prev_inconsistent,
+                    );
+                    return Err(crate::cancel::Cancelled);
+                }
+            }
+        } else {
+            let mut steps: u64 = 0;
 
-        for &(c, a) in &overdeleted_class {
-            if steps & 255 == 0
-                && check_cancel(cancel).is_err()
-            {
-                self.rollback_delta(
-                    &class_old_new,
-                    &role_old_new,
-                    &overdeleted_class,
-                    &overdeleted_role,
-                    &FxSet::default(),
-                    &FxSet::default(),
-                    prev_inconsistent,
-                );
-                return Err(crate::cancel::Cancelled);
+            for &(c, a) in &overdeleted_class {
+                if steps & 255 == 0
+                    && check_cancel(cancel).is_err()
+                {
+                    self.rollback_delta(
+                        &class_old_new,
+                        &role_old_new,
+                        &overdeleted_class,
+                        &overdeleted_role,
+                        &FxSet::default(),
+                        &FxSet::default(),
+                        prev_inconsistent,
+                    );
+                    return Err(crate::cancel::Cancelled);
+                }
+                steps += 1;
+                if self.can_rederive_class_one_step(c, a) {
+                    to_restore_class.push((c, a));
+                }
             }
-            steps += 1;
-            if self.can_rederive_class_one_step(c, a) {
-                to_restore_class.push((c, a));
-            }
-        }
-        for &(r, a, b) in &overdeleted_role {
-            if steps & 255 == 0
-                && check_cancel(cancel).is_err()
-            {
-                self.rollback_delta(
-                    &class_old_new,
-                    &role_old_new,
-                    &overdeleted_class,
-                    &overdeleted_role,
-                    &FxSet::default(),
-                    &FxSet::default(),
-                    prev_inconsistent,
-                );
-                return Err(crate::cancel::Cancelled);
-            }
-            steps += 1;
-            if self.can_rederive_role_one_step(r, a, b) {
-                to_restore_role.push((r, a, b));
+            for &(r, a, b) in &overdeleted_role {
+                if steps & 255 == 0
+                    && check_cancel(cancel).is_err()
+                {
+                    self.rollback_delta(
+                        &class_old_new,
+                        &role_old_new,
+                        &overdeleted_class,
+                        &overdeleted_role,
+                        &FxSet::default(),
+                        &FxSet::default(),
+                        prev_inconsistent,
+                    );
+                    return Err(crate::cancel::Cancelled);
+                }
+                steps += 1;
+                if self.can_rederive_role_one_step(r, a, b) {
+                    to_restore_role.push((r, a, b));
+                }
             }
         }
         let rederived_class = to_restore_class.len();
@@ -2134,6 +2313,7 @@ impl RlProgram {
         if count_metric {
             RL_FBF_DELTA_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        self.role_store.maybe_compact_all();
         Ok(RlDeltaOutcome {
             overdeleted_class: overdeleted_class.len(),
             overdeleted_role: overdeleted_role.len(),
@@ -2171,18 +2351,10 @@ impl RlProgram {
             self.insert_role_live(r, a, b);
         }
         for &(key, old, _) in class_old_new {
-            if old == 0 {
-                self.explicit_class.swap_remove(&key);
-            } else {
-                self.explicit_class.insert(key, old);
-            }
+            self.class_store.set_explicit_count(key.0, key.1, old);
         }
         for &(key, old, _) in role_old_new {
-            if old == 0 {
-                self.explicit_role.swap_remove(&key);
-            } else {
-                self.explicit_role.insert(key, old);
-            }
+            self.role_store.set_explicit_count(key.0, key.1, key.2, old);
         }
         self.inconsistent = prev_inconsistent;
     }
@@ -2197,7 +2369,7 @@ impl RlProgram {
     ) -> bool {
         match class_after.get(&(c, a)) {
             Some(&cnt) => cnt > 0,
-            None => self.explicit_class.contains_key(&(c, a)),
+            None => self.class_store.has_explicit(c, a),
         }
     }
 
@@ -2212,7 +2384,7 @@ impl RlProgram {
     ) -> bool {
         match role_after.get(&(r, a, b)) {
             Some(&cnt) => cnt > 0,
-            None => self.explicit_role.contains_key(&(r, a, b)),
+            None => self.role_store.has_explicit(r, a, b),
         }
     }
 
@@ -2239,14 +2411,10 @@ impl RlProgram {
         }
         if let Some(dom_roles) = self.domain_by_class.get(&c) {
             for &r in dom_roles {
-                if let Some(succs) = self
-                    .saturated_role
-                    .get(&r)
-                    .and_then(|adj| adj.forward.get(&a))
-                    && succs
-                        .iter()
-                        .take(MAX_PROBE)
-                        .any(|&y| self.has_explicit_role_after(r, a, y, role_after))
+                if let Some(store) = self.role_store.role(r)
+                    && store.any_target_bounded(a.as_u32(), MAX_PROBE, |y| {
+                        self.has_explicit_role_after(r, a, IndividualName::from_raw(y), role_after)
+                    })
                 {
                     return true;
                 }
@@ -2254,14 +2422,10 @@ impl RlProgram {
         }
         if let Some(rng_roles) = self.range_by_class.get(&c) {
             for &r in rng_roles {
-                if let Some(preds) = self
-                    .saturated_role_inverse
-                    .get(&r)
-                    .and_then(|adj| adj.forward.get(&a))
-                    && preds
-                        .iter()
-                        .take(MAX_PROBE)
-                        .any(|&u| self.has_explicit_role_after(r, u, a, role_after))
+                if let Some(store) = self.role_store.role(r)
+                    && store.any_source_bounded(a.as_u32(), MAX_PROBE, |u| {
+                        self.has_explicit_role_after(r, IndividualName::from_raw(u), a, role_after)
+                    })
                 {
                     return true;
                 }
@@ -2288,11 +2452,9 @@ impl RlProgram {
         if let Some(fa_idxs) = self.forall_by_target.get(&c) {
             for &idx in fa_idxs {
                 let rule = self.forall_rules[idx];
-                if let Some(preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                    && preds.iter().take(MAX_PROBE).any(|&u| {
+                if let Some(store) = self.role_store.role(rule.role)
+                    && store.any_source_bounded(a.as_u32(), MAX_PROBE, |u_raw| {
+                        let u = IndividualName::from_raw(u_raw);
                         self.has_explicit_role_after(rule.role, u, a, role_after)
                             && self.has_explicit_class_after(rule.class, u, class_after)
                     })
@@ -2304,11 +2466,9 @@ impl RlProgram {
         if let Some(ex_idxs) = self.exists_by_head.get(&c) {
             for &idx in ex_idxs {
                 let rule = self.exists_rules[idx];
-                if let Some(succs) = self
-                    .saturated_role
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                    && succs.iter().take(MAX_PROBE).any(|&y| {
+                if let Some(store) = self.role_store.role(rule.role)
+                    && store.any_target_bounded(a.as_u32(), MAX_PROBE, |y_raw| {
+                        let y = IndividualName::from_raw(y_raw);
                         self.has_explicit_role_after(rule.role, a, y, role_after)
                             && rule.filler.is_none_or(|f| {
                                 self.has_explicit_class_after(f, y, class_after)
@@ -2363,30 +2523,29 @@ impl RlProgram {
         if let Some(rule_idxs) = self.chains_by_head.get(&r) {
             for &idx in rule_idxs {
                 let rule = self.binary_chain_rules[idx];
-                let Some(left_succs) = self
-                    .saturated_role
-                    .get(&rule.left)
-                    .and_then(|adj| adj.forward.get(&a))
-                else {
+                let Some(left_store) = self.role_store.role(rule.left) else {
                     continue;
                 };
-                let Some(right_preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.right)
-                    .and_then(|adj| adj.forward.get(&b))
-                else {
+                let Some(right_store) = self.role_store.role(rule.right) else {
                     continue;
                 };
-                if left_succs.len() <= right_preds.len() {
-                    if left_succs.iter().take(MAX_PROBE).any(|&mid| {
-                        right_preds.contains(&mid)
+                let left_deg = left_store.degree_fwd(a.as_u32());
+                let right_deg = right_store.degree_inv(b.as_u32());
+                if left_deg == 0 || right_deg == 0 {
+                    continue;
+                }
+                if left_deg <= right_deg {
+                    if left_store.any_target_bounded(a.as_u32(), MAX_PROBE, |mid_raw| {
+                        let mid = IndividualName::from_raw(mid_raw);
+                        right_store.contains_live(mid_raw, b.as_u32())
                             && self.has_explicit_role_after(rule.left, a, mid, role_after)
                             && self.has_explicit_role_after(rule.right, mid, b, role_after)
                     }) {
                         return true;
                     }
-                } else if right_preds.iter().take(MAX_PROBE).any(|&mid| {
-                    left_succs.contains(&mid)
+                } else if right_store.any_source_bounded(b.as_u32(), MAX_PROBE, |mid_raw| {
+                    let mid = IndividualName::from_raw(mid_raw);
+                    left_store.contains_live(a.as_u32(), mid_raw)
                         && self.has_explicit_role_after(rule.left, a, mid, role_after)
                         && self.has_explicit_role_after(rule.right, mid, b, role_after)
                 }) {
@@ -2515,13 +2674,14 @@ impl RlProgram {
                 emit_class.push((d, a));
             }
         }
-        if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c)
-            && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
-        {
+        if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c) {
             for &idx in rule_idxs {
                 let rule = &self.intersection_rules[idx];
-                if a_classes.contains(&rule.head)
-                    && rule.conjuncts.iter().all(|d| a_classes.contains(d))
+                if self.class_store.contains_live(rule.head, a)
+                    && rule
+                        .conjuncts
+                        .iter()
+                        .all(|&d| self.class_store.contains_live(d, a))
                 {
                     emit_class.push((rule.head, a));
                 }
@@ -2536,28 +2696,20 @@ impl RlProgram {
         if let Some(fa_idxs) = self.forall_by_class.get(&c) {
             for &idx in fa_idxs {
                 let rule = self.forall_rules[idx];
-                if let Some(succs) = self
-                    .saturated_role
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                {
-                    for &y in succs {
-                        emit_class.push((rule.target, y));
-                    }
+                if let Some(store) = self.role_store.role(rule.role) {
+                    store.for_each_target(a.as_u32(), |y| {
+                        emit_class.push((rule.target, IndividualName::from_raw(y)));
+                    });
                 }
             }
         }
         if let Some(ex_idxs) = self.exists_by_filler.get(&c) {
             for &idx in ex_idxs {
                 let rule = self.exists_rules[idx];
-                if let Some(preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                {
-                    for &u in preds {
-                        emit_class.push((rule.head, u));
-                    }
+                if let Some(store) = self.role_store.role(rule.role) {
+                    store.for_each_source(a.as_u32(), |u| {
+                        emit_class.push((rule.head, IndividualName::from_raw(u)));
+                    });
                 }
             }
         }
@@ -2567,45 +2719,39 @@ impl RlProgram {
     /// from surviving facts in `M \ D`.
     fn can_rederive_class_one_step(&self, c: ConceptName, a: IndividualName) -> bool {
         // 1. Still explicitly asserted.
-        if self.explicit_class.contains_key(&(c, a)) {
+        if self.class_store.has_explicit(c, a) {
             return true;
         }
-        let a_classes = self.saturated_class_by_individual.get(&a);
+        let a_has_any = self.class_store.has_any_class(a);
         // 2. `cax-sco`: ∃sub ∈ subclass_subs[c]. sub(a).
-        if let Some(a_cls) = a_classes
+        if a_has_any
             && let Some(subs) = self.subclass_subs.get(&c)
-            && subs.iter().any(|sub| a_cls.contains(sub))
+            && subs
+                .iter()
+                .any(|&sub| self.class_store.contains_live(sub, a))
         {
             return true;
         }
         // 3. `prp-dom`: ∃R with (R domain c) and ∃y. R(a, y).
         if let Some(dom_roles) = self.domain_by_class.get(&c)
-            && dom_roles.iter().any(|r| {
-                self.saturated_role
-                    .get(r)
-                    .is_some_and(|adj| adj.has_source(a))
-            })
+            && dom_roles.iter().any(|&r| self.role_store.has_source(r, a))
         {
             return true;
         }
         // 4. `prp-rng`: ∃R with (R range c) and ∃u. R(u, a).
         if let Some(rng_roles) = self.range_by_class.get(&c)
-            && rng_roles.iter().any(|r| {
-                self.saturated_role_inverse
-                    .get(r)
-                    .is_some_and(|adj| adj.has_source(a))
-            })
+            && rng_roles.iter().any(|&r| self.role_store.has_target(r, a))
         {
             return true;
         }
         // 5. `cls-int1`: ∃rule with head == c and ∀d ∈ conjuncts. d(a).
-        if let Some(a_cls) = a_classes
+        if a_has_any
             && let Some(rule_idxs) = self.intersections_by_head.get(&c)
             && rule_idxs.iter().any(|&idx| {
                 self.intersection_rules[idx]
                     .conjuncts
                     .iter()
-                    .all(|d| a_cls.contains(d))
+                    .all(|&d| self.class_store.contains_live(d, a))
             })
         {
             return true;
@@ -2623,13 +2769,10 @@ impl RlProgram {
         if let Some(fa_idxs) = self.forall_by_target.get(&c) {
             for &idx in fa_idxs {
                 let rule = self.forall_rules[idx];
-                if let Some(preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                    && preds
-                        .iter()
-                        .any(|&u| self.has_class_membership(rule.class, u))
+                if let Some(store) = self.role_store.role(rule.role)
+                    && store.any_source(a.as_u32(), |u| {
+                        self.has_class_membership(rule.class, IndividualName::from_raw(u))
+                    })
                 {
                     return true;
                 }
@@ -2639,19 +2782,17 @@ impl RlProgram {
         if let Some(ex_idxs) = self.exists_by_head.get(&c) {
             for &idx in ex_idxs {
                 let rule = self.exists_rules[idx];
-                if let Some(succs) = self
-                    .saturated_role
-                    .get(&rule.role)
-                    .and_then(|adj| adj.forward.get(&a))
-                {
+                if let Some(store) = self.role_store.role(rule.role) {
                     match rule.filler {
                         None => {
-                            if !succs.is_empty() {
+                            if store.has_source(a.as_u32()) {
                                 return true;
                             }
                         }
                         Some(f) => {
-                            if succs.iter().any(|&y| self.has_class_membership(f, y)) {
+                            if store.any_target(a.as_u32(), |y| {
+                                self.has_class_membership(f, IndividualName::from_raw(y))
+                            }) {
                                 return true;
                             }
                         }
@@ -2671,7 +2812,7 @@ impl RlProgram {
         b: IndividualName,
     ) -> bool {
         // 1. Still explicitly asserted.
-        if self.explicit_role.contains_key(&(r, a, b)) {
+        if self.role_store.has_explicit(r, a, b) {
             return true;
         }
         // 2. `prp-spo1`: ∃P ∈ subprop_subs[r]. P(a, b).
@@ -2694,25 +2835,26 @@ impl RlProgram {
         if let Some(rule_idxs) = self.chains_by_head.get(&r) {
             for &idx in rule_idxs {
                 let rule = self.binary_chain_rules[idx];
-                let Some(left_succs) = self
-                    .saturated_role
-                    .get(&rule.left)
-                    .and_then(|adj| adj.forward.get(&a))
-                else {
+                let Some(left_store) = self.role_store.role(rule.left) else {
                     continue;
                 };
-                let Some(right_preds) = self
-                    .saturated_role_inverse
-                    .get(&rule.right)
-                    .and_then(|adj| adj.forward.get(&b))
-                else {
+                let Some(right_store) = self.role_store.role(rule.right) else {
                     continue;
                 };
-                if left_succs.len() <= right_preds.len() {
-                    if left_succs.iter().any(|mid| right_preds.contains(mid)) {
+                let left_deg = left_store.degree_fwd(a.as_u32());
+                let right_deg = right_store.degree_inv(b.as_u32());
+                if left_deg == 0 || right_deg == 0 {
+                    continue;
+                }
+                if left_deg <= right_deg {
+                    if left_store
+                        .any_target(a.as_u32(), |mid| right_store.contains_live(mid, b.as_u32()))
+                    {
                         return true;
                     }
-                } else if right_preds.iter().any(|mid| left_succs.contains(mid)) {
+                } else if right_store
+                    .any_source(b.as_u32(), |mid| left_store.contains_live(a.as_u32(), mid))
+                {
                     return true;
                 }
             }
@@ -2767,27 +2909,27 @@ impl RlProgram {
                 return true;
             }
             if let Some(partners) = self.disjoint_partners.get(&c)
-                && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
-                && partners.iter().any(|p| a_classes.contains(p))
+                && self.class_store.has_any_class(a)
+                && partners
+                    .iter()
+                    .any(|&p| self.class_store.contains_live(p, a))
             {
                 return true;
             }
             if let Some(idxs) = self.maxc0_by_class.get(&c) {
                 for &idx in idxs {
                     let (_, r, d) = self.max_cardinality_zero[idx];
-                    if let Some(succs) = self
-                        .saturated_role
-                        .get(&r)
-                        .and_then(|adj| adj.forward.get(&a))
-                    {
+                    if let Some(store) = self.role_store.role(r) {
                         match d {
                             None => {
-                                if !succs.is_empty() {
+                                if store.has_source(a.as_u32()) {
                                     return true;
                                 }
                             }
                             Some(d_name) => {
-                                if succs.iter().any(|&y| self.has_class_membership(d_name, y)) {
+                                if store.any_target(a.as_u32(), |y| {
+                                    self.has_class_membership(d_name, IndividualName::from_raw(y))
+                                }) {
                                     return true;
                                 }
                             }
@@ -2798,11 +2940,10 @@ impl RlProgram {
             if let Some(idxs) = self.maxc0_by_filler.get(&c) {
                 for &idx in idxs {
                     let (src_cls, r, _) = self.max_cardinality_zero[idx];
-                    if let Some(preds) = self
-                        .saturated_role_inverse
-                        .get(&r)
-                        .and_then(|adj| adj.forward.get(&a))
-                        && preds.iter().any(|&u| self.has_class_membership(src_cls, u))
+                    if let Some(store) = self.role_store.role(r)
+                        && store.any_source(a.as_u32(), |u| {
+                            self.has_class_membership(src_cls, IndividualName::from_raw(u))
+                        })
                     {
                         return true;
                     }
@@ -2844,8 +2985,8 @@ impl RlProgram {
         if self.bottom_classes.is_empty() {
             return;
         }
-        for c in &self.bottom_classes {
-            if let Some(inds) = self.saturated_class.get(c)
+        for &c in &self.bottom_classes {
+            if let Some(inds) = self.class_store.concept_members(c)
                 && !inds.is_empty()
             {
                 self.inconsistent = true;
@@ -2854,24 +2995,14 @@ impl RlProgram {
         }
     }
 
-    /// Disjoint-class clash: any individual in two declared-disjoint classes.
+    /// Disjoint-class clash: any individual in two declared-disjoint classes
+    /// (word-wise 64-bit bitset intersection via [`PagedBitset::intersects`]).
     fn detect_disjoint_class_clash(&mut self) {
         if self.disjoint_pairs.is_empty() {
             return;
         }
         for &(a, b) in &self.disjoint_pairs {
-            let Some(a_inds) = self.saturated_class.get(&a) else {
-                continue;
-            };
-            let Some(b_inds) = self.saturated_class.get(&b) else {
-                continue;
-            };
-            let (small, large) = if a_inds.len() <= b_inds.len() {
-                (a_inds, b_inds)
-            } else {
-                (b_inds, a_inds)
-            };
-            if small.iter().any(|ind| large.contains(ind)) {
+            if self.class_store.concepts_intersect(a, b) {
                 self.inconsistent = true;
                 return;
             }
@@ -2880,38 +3011,26 @@ impl RlProgram {
 
     /// `prp-irp`: `Irr(R) ∧ R(a, a) → ⊥`.
     fn detect_irreflexive_clash(&mut self) {
-        for r in &self.irreflexive_roles {
-            let Some(adj) = self.saturated_role.get(r) else {
+        for &r in &self.irreflexive_roles {
+            let Some(store) = self.role_store.role(r) else {
                 continue;
             };
-            for (&a, succs) in &adj.forward {
-                if succs.contains(&a) {
-                    self.inconsistent = true;
-                    return;
-                }
+            if store.any_live_pair(|a, b| a == b) {
+                self.inconsistent = true;
+                return;
             }
         }
     }
 
     /// `prp-asyp`: `Asym(R) ∧ R(a, b) ∧ R(b, a) → ⊥` (including `a == b`).
     fn detect_asymmetric_clash(&mut self) {
-        for r in &self.asymmetric_roles {
-            let Some(adj) = self.saturated_role.get(r) else {
+        for &r in &self.asymmetric_roles {
+            let Some(store) = self.role_store.role(r) else {
                 continue;
             };
-            for (&a, succs) in &adj.forward {
-                for &b in succs {
-                    if a == b {
-                        self.inconsistent = true;
-                        return;
-                    }
-                    if let Some(b_succs) = adj.forward.get(&b)
-                        && b_succs.contains(&a)
-                    {
-                        self.inconsistent = true;
-                        return;
-                    }
-                }
+            if store.any_live_pair(|a, b| a == b || store.contains_live(b, a)) {
+                self.inconsistent = true;
+                return;
             }
         }
     }
@@ -2919,27 +3038,20 @@ impl RlProgram {
     /// `prp-pdw`: `Disj(P, Q) ∧ P(a, b) ∧ Q(a, b) → ⊥`.
     fn detect_disjoint_role_clash(&mut self) {
         for &(p, q) in &self.disjoint_role_pairs {
-            let Some(p_adj) = self.saturated_role.get(&p) else {
+            let Some(p_store) = self.role_store.role(p) else {
                 continue;
             };
-            let Some(q_adj) = self.saturated_role.get(&q) else {
+            let Some(q_store) = self.role_store.role(q) else {
                 continue;
             };
-            let (small, large) = if p_adj.forward.len() <= q_adj.forward.len() {
-                (p_adj, q_adj)
+            let (small, large) = if p_store.live_edge_count() <= q_store.live_edge_count() {
+                (p_store, q_store)
             } else {
-                (q_adj, p_adj)
+                (q_store, p_store)
             };
-            for (&a, succs) in &small.forward {
-                let Some(other_succs) = large.forward.get(&a) else {
-                    continue;
-                };
-                for &b in succs {
-                    if other_succs.contains(&b) {
-                        self.inconsistent = true;
-                        return;
-                    }
-                }
+            if small.any_live_pair(|a, b| large.contains_live(a, b)) {
+                self.inconsistent = true;
+                return;
             }
         }
     }
@@ -2950,39 +3062,26 @@ impl RlProgram {
             return;
         }
         for &(c, r, d) in &self.max_cardinality_zero {
-            let Some(adj) = self.saturated_role.get(&r) else {
+            let Some(store) = self.role_store.role(r) else {
                 continue;
             };
-            let Some(c_members) = self.saturated_class.get(&c) else {
+            let Some(c_members) = self.class_store.concept_members(c) else {
                 continue;
             };
             let d_members = match d {
                 None => None,
                 Some(d_name) => {
-                    let Some(m) = self.saturated_class.get(&d_name) else {
+                    let Some(m) = self.class_store.concept_members(d_name) else {
                         continue;
                     };
                     Some(m)
                 }
             };
-            for (&x, succs) in &adj.forward {
-                if !c_members.contains(&x) {
-                    continue;
-                }
-                match d_members {
-                    None => {
-                        if !succs.is_empty() {
-                            self.inconsistent = true;
-                            return;
-                        }
-                    }
-                    Some(dm) => {
-                        if succs.iter().any(|y| dm.contains(y)) {
-                            self.inconsistent = true;
-                            return;
-                        }
-                    }
-                }
+            if store.any_live_pair(|x, y| {
+                c_members.contains(x) && d_members.is_none_or(|dm| dm.contains(y))
+            }) {
+                self.inconsistent = true;
+                return;
             }
         }
     }
@@ -2990,17 +3089,13 @@ impl RlProgram {
     /// `true` iff the saturation derived `c(a)`.
     #[must_use]
     pub fn has_class_membership(&self, c: ConceptName, a: IndividualName) -> bool {
-        self.saturated_class
-            .get(&c)
-            .is_some_and(|inds| inds.contains(&a))
+        self.class_store.contains_live(c, a)
     }
 
     /// `true` iff the saturation derived `r(a, b)`.
     #[must_use]
     pub fn has_role_assertion(&self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
-        self.saturated_role
-            .get(&r)
-            .is_some_and(|adj| adj.contains(a, b))
+        self.role_store.contains_live(r, a, b)
     }
 
     /// Materialise the saturated public `(C, a)` set as a BTreeSet in
@@ -3009,12 +3104,12 @@ impl RlProgram {
     #[must_use]
     pub fn class_membership_btree(&self) -> BTreeSet<(ConceptName, IndividualName)> {
         let mut out = BTreeSet::new();
-        for (&c, inds) in &self.saturated_class {
+        for (c, inds) in self.class_store.iter_concepts() {
             if is_synth_concept(c) {
                 continue;
             }
-            for &a in inds {
-                out.insert((c, a));
+            for a_raw in inds.iter() {
+                out.insert((c, IndividualName::from_raw(a_raw)));
             }
         }
         out
@@ -3029,16 +3124,14 @@ impl RlProgram {
     ) -> BTreeMap<RoleName, BTreeSet<(IndividualName, IndividualName)>> {
         let mut out: BTreeMap<RoleName, BTreeSet<(IndividualName, IndividualName)>> =
             BTreeMap::new();
-        for (&r, adj) in &self.saturated_role {
-            if is_synth_role(r) {
+        for (r, store) in self.role_store.iter_roles() {
+            if is_synth_role(r) || store.is_empty_live() {
                 continue;
             }
             let mut set = BTreeSet::new();
-            for (&a, bs) in &adj.forward {
-                for &b in bs {
-                    set.insert((a, b));
-                }
-            }
+            store.for_each_live_pair(|a, b| {
+                set.insert((IndividualName::from_raw(a), IndividualName::from_raw(b)));
+            });
             if !set.is_empty() {
                 out.insert(r, set);
             }
@@ -3220,20 +3313,17 @@ impl RlProgram {
         if self.inconsistent {
             return Realization::default();
         }
-        let mut individuals: Vec<IndividualName> =
-            self.saturated_class_by_individual.keys().copied().collect();
-        individuals.sort_unstable();
-
         let mut assertions: BTreeSet<(ConceptName, IndividualName)> = BTreeSet::new();
-        for ind in individuals {
+        let mut scratch: Vec<ConceptName> = Vec::new();
+        for ind in self.class_store.iter_active_individuals() {
             if !self.is_named_individual(ind) {
                 continue;
             }
-            let Some(types) = self.saturated_class_by_individual.get(&ind) else {
-                continue;
-            };
+            scratch.clear();
+            self.class_store
+                .for_each_class_of(ind, |c| scratch.push(c));
             for c in self
-                .most_specific_public_types_from_iter(types.iter().copied(), original_concept_count)
+                .most_specific_public_types_from_iter(scratch.iter().copied(), original_concept_count)
             {
                 assertions.insert((c, ind));
             }
@@ -3294,51 +3384,6 @@ where
         }
     }
     out
-}
-
-/// Per-role indexed adjacency used for fast neighbour lookups during
-/// semi-naive saturation and DRed/FBF updates. `forward` keys on the
-/// source node; values are the destination set. Insertion order is
-/// preserved (`FxMap`/`FxSet`).
-#[derive(Clone, Debug, Default)]
-struct RoleAdjacency {
-    /// `forward[a]` = set of `b` such that `R(a, b)` is known.
-    forward: FxMap<IndividualName, FxSet<IndividualName>>,
-}
-
-impl RoleAdjacency {
-    /// Insert one `(a, b)` edge. Returns `true` iff this edge was novel.
-    #[inline]
-    fn insert(&mut self, a: IndividualName, b: IndividualName) -> bool {
-        self.forward.entry(a).or_default().insert(b)
-    }
-
-    /// Remove one `(a, b)` edge. Returns `true` iff this edge was present.
-    /// Removes empty source buckets so `has_source` and `forward.is_empty()`
-    /// remain exact.
-    #[inline]
-    fn remove(&mut self, a: IndividualName, b: IndividualName) -> bool {
-        let Some(targets) = self.forward.get_mut(&a) else {
-            return false;
-        };
-        let removed = targets.swap_remove(&b);
-        if targets.is_empty() {
-            self.forward.swap_remove(&a);
-        }
-        removed
-    }
-
-    /// `true` iff `(a, b)` is present.
-    #[inline]
-    fn contains(&self, a: IndividualName, b: IndividualName) -> bool {
-        self.forward.get(&a).is_some_and(|bs| bs.contains(&b))
-    }
-
-    /// `true` iff there is any `R(a, _)` edge.
-    #[inline]
-    fn has_source(&self, a: IndividualName) -> bool {
-        self.forward.get(&a).is_some_and(|s| !s.is_empty())
-    }
 }
 
 /// Cancellation-token check; returns `Ok(())` when the token is absent

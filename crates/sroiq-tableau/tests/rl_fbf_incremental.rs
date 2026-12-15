@@ -1187,3 +1187,116 @@ fn adversarial_sliding_window_overlay_cancellation_fast_path_exact() {
     assert_eq!(session.realize().unwrap().assertions, expected_assertions);
     assert_eq!(session.check_consistency(), Consistency::Consistent);
 }
+
+#[test]
+fn parallel_bsp_fbf_byte_identical_across_thread_counts_1_2_4_8() {
+    // 6,000-individual graph (> PARALLEL_WAVE_THRESHOLD = 4,096) exercising
+    // property chains, inverse, transitive, domain, range, cls-avf, cls-svf1,
+    // and large batch FBF deletions/additions (> PARALLEL_BSTEP_THRESHOLD).
+    let mut ont = Ontology::new();
+    let worker = ont.interner_mut().intern_concept("Worker");
+    let employee = ont.interner_mut().intern_concept("Employee");
+    let dept = ont.interner_mut().intern_concept("Department");
+    let org = ont.interner_mut().intern_concept("Organization");
+    let active = ont.interner_mut().intern_concept("Active");
+    let senior = ont.interner_mut().intern_concept("Senior");
+    let works_in = ont.interner_mut().intern_role("worksIn");
+    let part_of = ont.interner_mut().intern_role("partOf");
+    let member_of = ont.interner_mut().intern_role("memberOf");
+    let has_member = ont.interner_mut().intern_role("hasMember");
+
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(worker),
+        Concept::named(employee),
+    ));
+    ont.add_axiom(Axiom::ObjectPropertyDomain(
+        Role::Atomic(works_in),
+        Concept::named(worker),
+    ));
+    ont.add_axiom(Axiom::ObjectPropertyRange(
+        Role::Atomic(works_in),
+        Concept::named(dept),
+    ));
+    ont.add_axiom(Axiom::SubObjectPropertyOf(
+        SubRoleExpression::Chain(vec![Role::Atomic(works_in), Role::Atomic(part_of)]),
+        Role::Atomic(member_of),
+    ));
+    ont.add_axiom(Axiom::InverseObjectProperties(
+        Role::Atomic(member_of),
+        Role::Atomic(has_member),
+    ));
+    ont.add_axiom(Axiom::TransitiveObjectProperty(Role::Atomic(part_of)));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(worker),
+        Concept::forall(Role::Atomic(works_in), Concept::named(active)),
+    ));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::exists(Role::Atomic(works_in), Concept::named(dept)),
+        Concept::named(senior),
+    ));
+    ont.add_axiom(Axiom::ObjectPropertyRange(
+        Role::Atomic(part_of),
+        Concept::named(org),
+    ));
+
+    let hub = ont.interner_mut().intern_individual("univ0");
+    let mut depts = Vec::with_capacity(20);
+    for d in 0..20 {
+        let ind = ont.interner_mut().intern_individual(&format!("dept_{d}"));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(part_of),
+            ind,
+            hub,
+        ));
+        depts.push(ind);
+    }
+    let mut edges = Vec::with_capacity(6000);
+    for i in 0..6000 {
+        let u = ont.interner_mut().intern_individual(&format!("u_{i}"));
+        let d = depts[i % depts.len()];
+        let ax = Axiom::ObjectPropertyAssertion(Role::Atomic(works_in), u, d);
+        ont.add_axiom(ax.clone());
+        edges.push(ax);
+    }
+
+    let del_batch: Vec<Axiom> = edges.iter().take(2500).cloned().collect();
+    let add_batch: Vec<Axiom> = edges.iter().take(1000).cloned().collect();
+
+    let run_with_threads = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut prog = RlProgram::from_ontology(&ont).unwrap();
+            prog.saturate();
+            let cold_cls = prog.class_membership_btree();
+            let cold_role = prog.role_assertions_btree();
+            let del_out = prog.apply_delta(&[], &del_batch);
+            let post_del_cls = prog.class_membership_btree();
+            let post_del_role = prog.role_assertions_btree();
+            let add_out = prog.apply_delta(&add_batch, &[]);
+            let post_add_cls = prog.class_membership_btree();
+            let post_add_role = prog.role_assertions_btree();
+            (
+                cold_cls,
+                cold_role,
+                del_out.net_removed_class.len(),
+                post_del_cls,
+                post_del_role,
+                add_out.net_added_class.len(),
+                post_add_cls,
+                post_add_role,
+            )
+        })
+    };
+
+    let baseline = run_with_threads(1);
+    for threads in [2, 4, 8] {
+        let got = run_with_threads(threads);
+        assert_eq!(
+            got, baseline,
+            "parallel BSP FBF diverged between 1 thread and {threads} threads"
+        );
+    }
+}

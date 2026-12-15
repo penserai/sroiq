@@ -67,7 +67,12 @@ pub mod imports;
 pub mod ofn;
 pub mod parallel;
 pub mod rdf;
+pub mod stream_rl;
 pub mod xml;
 
 pub use imports::{ImportError, load_with_imports, merge_ontology_into};
+pub use stream_rl::{
+    StreamOptions, StreamingAboxSink, StreamingLoadStats, stream_nquads_abox,
+    stream_ntriples_abox, stream_turtle_abox,
+};
 pub use xml::{XmlParseError, emit_owlxml, parse_owlxml};

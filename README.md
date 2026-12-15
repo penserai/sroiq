@@ -1,6 +1,6 @@
 # SROIQ
 
-**SROIQ** *(pronounced "shroyk")* is a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
+**SROIQ**[^1] is a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
 
 **[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 44 Lean 4 Proofs](./paper/README.md)**
 
@@ -97,3 +97,5 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 Copyright (c) 2026 Renzo Sanchez-Silva. All rights reserved.
 
 Licensed under the Apache License, Version 2.0 (Apache-2.0) - see [LICENSE](LICENSE) for details.
+
+[^1]: **SROIQ** *(pronounced "shroyk")* is named after $\mathcal{SROIQ}(\mathcal{D})$, the decidable Description Logic underpinning W3C OWL 2 DL: **$\mathcal{S}$** ($\mathcal{ALC}$ with transitive roles), **$\mathcal{R}$** (complex role inclusions / property chains, reflexivity, asymmetry, disjoint roles, and the universal role), **$\mathcal{O}$** (nominals / enumerated classes), **$\mathcal{I}$** (inverse roles), **$\mathcal{Q}$** (qualified cardinality restrictions), and **$(\mathcal{D})$** (concrete datatypes).

@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/inverse-functional-assertion-merge#>)
+Ontology(<http://owl2-tests/inverse-functional-assertion-merge>
+Declaration(ObjectProperty(:hasFather))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:fred))
+InverseFunctionalObjectProperty(:hasFather)
+ObjectPropertyAssertion(:hasFather :alice :fred)
+ObjectPropertyAssertion(:hasFather :bob :fred)
+)

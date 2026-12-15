@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/data-property-range-via-equiv#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-range-via-equiv>
+Declaration(DataProperty(:age))
+Declaration(DataProperty(:yearsAlive))
+Declaration(NamedIndividual(:alice))
+EquivalentDataProperties(:age :yearsAlive)
+DataPropertyRange(:age xsd:nonNegativeInteger)
+DataPropertyAssertion(:yearsAlive :alice "-1"^^xsd:integer)
+)

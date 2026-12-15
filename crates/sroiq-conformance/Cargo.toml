@@ -1,0 +1,21 @@
+[package]
+name = "sroiq-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Differential conformance tests for the SROIQ reasoner. Loads canonical fixtures generated from HermiT and compares them to live reasoner output."
+
+[dependencies]
+sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-normalize = { path = "../sroiq-normalize" }
+sroiq-tableau = { path = "../sroiq-tableau" }
+sroiq-io = { path = "../sroiq-io" }
+rayon = "1"
+
+[dev-dependencies]
+
+[lints]
+workspace = true

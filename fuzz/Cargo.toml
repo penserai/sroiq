@@ -1,0 +1,35 @@
+[package]
+name = "sroiq-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["Renzo Sanchez-Silva <renzo@tesserai.io>"]
+
+# Excluded from the workspace because cargo-fuzz expects its
+# `fuzz/` crate to live outside the parent workspace by default,
+# and because `libfuzzer-sys` requires nightly toolchain features.
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sroiq-syntax = { path = "../crates/sroiq-syntax" }
+sroiq-tableau = { path = "../crates/sroiq-tableau" }
+sroiq-io = { path = "../crates/sroiq-io" }
+
+[[bin]]
+name = "ofn_parser"
+path = "fuzz_targets/ofn_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "random_axiom_reasoner"
+path = "fuzz_targets/random_axiom_reasoner.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/inverse-role-functional#>)
+Ontology(<http://owl2-tests/inverse-role-functional>
+Declaration(ObjectProperty(:hasFather))
+Declaration(ObjectProperty(:fatherOf))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:dad))
+InverseObjectProperties(:hasFather :fatherOf)
+FunctionalObjectProperty(:fatherOf)
+ObjectPropertyAssertion(:hasFather :alice :dad)
+ObjectPropertyAssertion(:hasFather :bob :dad)
+)

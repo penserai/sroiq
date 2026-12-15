@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/transitive-three-hops#>)
+Ontology(<http://owl2-tests/transitive-three-hops-conclusion>
+ObjectPropertyAssertion(:ancestorOf :adam :joseph)
+)

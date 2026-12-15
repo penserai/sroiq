@@ -1,0 +1,12 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:integer-witness-realization:Keyed urn:integer-witness-realization:a
+urn:integer-witness-realization:Keyed urn:integer-witness-realization:b
+urn:integer-witness-realization:Left urn:integer-witness-realization:a
+urn:integer-witness-realization:Right urn:integer-witness-realization:b

@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/symmetric-asymmetric-clash#>)
+Ontology(<http://owl2-tests/symmetric-asymmetric-clash>
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+DifferentIndividuals(:a :b)
+SymmetricObjectProperty(:R)
+AsymmetricObjectProperty(:R)
+ObjectPropertyAssertion(:R :a :b)
+)

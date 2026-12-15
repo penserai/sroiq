@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/inverse-functional-via-inverse-axiom#>)
+Ontology(<http://owl2-tests/inverse-functional-via-inverse-axiom>
+Declaration(ObjectProperty(:hasParent))
+Declaration(ObjectProperty(:hasChild))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:dad))
+InverseObjectProperties(:hasParent :hasChild)
+FunctionalObjectProperty(:hasChild)
+ObjectPropertyAssertion(:hasParent :alice :dad)
+ObjectPropertyAssertion(:hasParent :bob :dad)
+DifferentIndividuals(:alice :bob)
+)

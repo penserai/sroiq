@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/range-via-subclass#>)
+Ontology(<http://owl2-tests/range-via-subclass>
+Declaration(Class(:Citizen))
+Declaration(Class(:Person))
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+ObjectPropertyDomain(:hasParent :Citizen)
+SubClassOf(:Citizen :Person)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+)

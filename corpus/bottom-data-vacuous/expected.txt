@@ -1,0 +1,10 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+urn:builtins:bottom-vacuous:Impossible
+
+[subsumptions]
+
+[realization]
+urn:builtins:bottom-vacuous:Always urn:builtins:bottom-vacuous:a

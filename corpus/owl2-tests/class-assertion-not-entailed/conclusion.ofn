@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/class-assertion-not-entailed#>)
+Ontology(<http://owl2-tests/class-assertion-not-entailed>
+ClassAssertion(:Cat :rex)
+)

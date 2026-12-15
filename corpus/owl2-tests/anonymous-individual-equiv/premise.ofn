@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/anonymous-individual-equiv#>)
+Ontology(<http://owl2-tests/anonymous-individual-equiv>
+Declaration(Class(:Person))
+Declaration(NamedIndividual(:alice))
+ClassAssertion(:Person :alice)
+ClassAssertion(ObjectOneOf(:alice) :alice)
+)

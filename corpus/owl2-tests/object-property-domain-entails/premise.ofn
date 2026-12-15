@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/object-property-domain-entails#>)
+Ontology(<http://owl2-tests/object-property-domain-entails>
+Declaration(Class(:Person))
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+ObjectPropertyDomain(:hasParent :Person)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+)

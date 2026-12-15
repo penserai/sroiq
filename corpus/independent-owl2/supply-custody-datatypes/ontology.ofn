@@ -1,0 +1,69 @@
+Prefix(:=<urn:independent-owl2:supply-custody:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+
+Ontology(
+ Declaration(Class(:Shipment))
+ Declaration(Class(:ColdChainShipment))
+ Declaration(Class(:FrozenShipment))
+ Declaration(Class(:ChilledShipment))
+ Declaration(Class(:OutOfSpecShipment))
+ Declaration(Class(:BilingualLabeledShipment))
+ Declaration(DataProperty(:recordedTempC))
+ Declaration(DataProperty(:handlingTag))
+ Declaration(NamedIndividual(:pkg_frozen))
+ Declaration(NamedIndividual(:pkg_chilled))
+
+ FunctionalDataProperty(:recordedTempC)
+ DataPropertyDomain(:recordedTempC :Shipment)
+
+ EquivalentClasses(
+  :ColdChainShipment
+  ObjectIntersectionOf(
+   :Shipment
+   DataSomeValuesFrom(
+    :recordedTempC
+    DatatypeRestriction(xsd:integer xsd:minInclusive "-25"^^xsd:integer xsd:maxInclusive "8"^^xsd:integer)
+   )
+  )
+ )
+ EquivalentClasses(
+  :FrozenShipment
+  ObjectIntersectionOf(
+   :Shipment
+   DataSomeValuesFrom(
+    :recordedTempC
+    DatatypeRestriction(xsd:integer xsd:minInclusive "-25"^^xsd:integer xsd:maxInclusive "-10"^^xsd:integer)
+   )
+  )
+ )
+ EquivalentClasses(
+  :ChilledShipment
+  ObjectIntersectionOf(
+   :Shipment
+   DataSomeValuesFrom(
+    :recordedTempC
+    DatatypeRestriction(xsd:integer xsd:minInclusive "2"^^xsd:integer xsd:maxInclusive "8"^^xsd:integer)
+   )
+  )
+ )
+ SubClassOf(
+  :OutOfSpecShipment
+  ObjectIntersectionOf(:FrozenShipment :ChilledShipment)
+ )
+ EquivalentClasses(
+  :BilingualLabeledShipment
+  ObjectIntersectionOf(
+   :Shipment
+   DataMinCardinality(2 :handlingTag rdf:langString)
+  )
+ )
+
+ DataPropertyAssertion(:recordedTempC :pkg_frozen "-18"^^xsd:integer)
+ DataPropertyAssertion(:handlingTag :pkg_frozen "Keep frozen"@en)
+ DataPropertyAssertion(:handlingTag :pkg_frozen "Garder congele"@fr)
+
+ DataPropertyAssertion(:recordedTempC :pkg_chilled "4"^^xsd:integer)
+ NegativeDataPropertyAssertion(:recordedTempC :pkg_chilled "-18"^^xsd:integer)
+)

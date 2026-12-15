@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/transitive-subproperty-chain#>)
+Ontology(<http://owl2-tests/transitive-subproperty-chain>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(ObjectProperty(:T))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubObjectPropertyOf(:R :S)
+SubObjectPropertyOf(:S :T)
+ObjectPropertyAssertion(:R :alice :bob)
+)

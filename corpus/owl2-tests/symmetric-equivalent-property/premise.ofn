@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/symmetric-equivalent-property#>)
+Ontology(<http://owl2-tests/symmetric-equivalent-property>
+Declaration(ObjectProperty(:knows))
+Declaration(ObjectProperty(:isFriendOf))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+EquivalentObjectProperties(:knows :isFriendOf)
+SymmetricObjectProperty(:knows)
+ObjectPropertyAssertion(:isFriendOf :a :b)
+)

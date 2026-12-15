@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/reflexive-self-entails#>)
+Ontology(<http://owl2-tests/reflexive-self-entails>
+Declaration(ObjectProperty(:knows))
+Declaration(NamedIndividual(:alice))
+ReflexiveObjectProperty(:knows)
+)

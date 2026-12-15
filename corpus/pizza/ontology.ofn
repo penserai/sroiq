@@ -1,0 +1,162 @@
+Prefix(:=<http://sroiq-corpus/pizza#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+# Manchester-shape Pizza ontology (transcribed; datatypes omitted).
+# This fixture exercises full SROIQ: ∀, ⊔, ⊓, ∃, role hierarchies,
+# disjointness, n-ary equivalence with intersection.
+
+Ontology(<http://sroiq-corpus/pizza>
+
+# ---- Top-level food ----
+Declaration(Class(:Food))
+Declaration(Class(:Pizza))
+Declaration(Class(:PizzaBase))
+Declaration(Class(:PizzaTopping))
+Declaration(Class(:IceCream))
+
+# ---- Pizza bases ----
+Declaration(Class(:ThinAndCrispyBase))
+Declaration(Class(:DeepPanBase))
+
+# ---- Topping families ----
+Declaration(Class(:CheeseTopping))
+Declaration(Class(:VegetableTopping))
+Declaration(Class(:MeatTopping))
+Declaration(Class(:FishTopping))
+Declaration(Class(:HerbSpiceTopping))
+
+# ---- Specific toppings ----
+Declaration(Class(:MozzarellaTopping))
+Declaration(Class(:ParmesanTopping))
+Declaration(Class(:TomatoTopping))
+Declaration(Class(:OnionTopping))
+Declaration(Class(:MushroomTopping))
+Declaration(Class(:JalapenoPepperTopping))
+Declaration(Class(:PepperoniTopping))
+Declaration(Class(:HotSpicedBeefTopping))
+Declaration(Class(:TunaTopping))
+Declaration(Class(:AnchoviesTopping))
+
+# ---- Pizza categories ----
+Declaration(Class(:NamedPizza))
+Declaration(Class(:Margherita))
+Declaration(Class(:AmericanHot))
+Declaration(Class(:Fiorentina))
+Declaration(Class(:VegetarianPizza))
+Declaration(Class(:MeatyPizza))
+Declaration(Class(:CheesyPizza))
+
+# ---- Roles ----
+Declaration(ObjectProperty(:hasIngredient))
+Declaration(ObjectProperty(:hasTopping))
+Declaration(ObjectProperty(:hasBase))
+
+# ---------- Food taxonomy ----------
+SubClassOf(:Pizza :Food)
+SubClassOf(:PizzaBase :Food)
+SubClassOf(:PizzaTopping :Food)
+SubClassOf(:IceCream :Food)
+
+# Pizza, base, topping, ice cream are pairwise disjoint.
+DisjointClasses(:Pizza :PizzaBase :PizzaTopping :IceCream)
+
+# ---------- Bases ----------
+SubClassOf(:ThinAndCrispyBase :PizzaBase)
+SubClassOf(:DeepPanBase :PizzaBase)
+DisjointClasses(:ThinAndCrispyBase :DeepPanBase)
+
+# ---------- Topping families ----------
+SubClassOf(:CheeseTopping :PizzaTopping)
+SubClassOf(:VegetableTopping :PizzaTopping)
+SubClassOf(:MeatTopping :PizzaTopping)
+SubClassOf(:FishTopping :PizzaTopping)
+SubClassOf(:HerbSpiceTopping :PizzaTopping)
+
+DisjointClasses(:CheeseTopping :VegetableTopping :MeatTopping :FishTopping :HerbSpiceTopping)
+
+# ---------- Specific toppings ----------
+SubClassOf(:MozzarellaTopping :CheeseTopping)
+SubClassOf(:ParmesanTopping :CheeseTopping)
+SubClassOf(:TomatoTopping :VegetableTopping)
+SubClassOf(:OnionTopping :VegetableTopping)
+SubClassOf(:MushroomTopping :VegetableTopping)
+SubClassOf(:JalapenoPepperTopping :VegetableTopping)
+SubClassOf(:PepperoniTopping :MeatTopping)
+SubClassOf(:HotSpicedBeefTopping :MeatTopping)
+SubClassOf(:TunaTopping :FishTopping)
+SubClassOf(:AnchoviesTopping :FishTopping)
+
+# ---------- Role hierarchy ----------
+SubObjectPropertyOf(:hasTopping :hasIngredient)
+SubObjectPropertyOf(:hasBase :hasIngredient)
+
+# ---------- Pizza definitions ----------
+SubClassOf(:NamedPizza :Pizza)
+SubClassOf(:Pizza ObjectSomeValuesFrom(:hasBase :PizzaBase))
+
+# Margherita: NamedPizza with mozzarella + tomato, nothing else.
+EquivalentClasses(
+  :Margherita
+  ObjectIntersectionOf(
+    :NamedPizza
+    ObjectSomeValuesFrom(:hasTopping :MozzarellaTopping)
+    ObjectSomeValuesFrom(:hasTopping :TomatoTopping)
+    ObjectAllValuesFrom(:hasTopping ObjectUnionOf(:MozzarellaTopping :TomatoTopping))
+  )
+)
+
+# AmericanHot: NamedPizza with mozzarella + tomato + pepperoni + jalapeno, nothing else.
+EquivalentClasses(
+  :AmericanHot
+  ObjectIntersectionOf(
+    :NamedPizza
+    ObjectSomeValuesFrom(:hasTopping :MozzarellaTopping)
+    ObjectSomeValuesFrom(:hasTopping :TomatoTopping)
+    ObjectSomeValuesFrom(:hasTopping :PepperoniTopping)
+    ObjectSomeValuesFrom(:hasTopping :JalapenoPepperTopping)
+    ObjectAllValuesFrom(:hasTopping ObjectUnionOf(:MozzarellaTopping :TomatoTopping :PepperoniTopping :JalapenoPepperTopping))
+  )
+)
+
+# Fiorentina: NamedPizza with mozzarella + tomato + parmesan, nothing else.
+EquivalentClasses(
+  :Fiorentina
+  ObjectIntersectionOf(
+    :NamedPizza
+    ObjectSomeValuesFrom(:hasTopping :MozzarellaTopping)
+    ObjectSomeValuesFrom(:hasTopping :TomatoTopping)
+    ObjectSomeValuesFrom(:hasTopping :ParmesanTopping)
+    ObjectAllValuesFrom(:hasTopping ObjectUnionOf(:MozzarellaTopping :TomatoTopping :ParmesanTopping))
+  )
+)
+
+# Vegetarian: every topping is vegetable or cheese (no meat / fish).
+EquivalentClasses(
+  :VegetarianPizza
+  ObjectIntersectionOf(
+    :Pizza
+    ObjectAllValuesFrom(:hasTopping ObjectUnionOf(:VegetableTopping :CheeseTopping))
+  )
+)
+
+# Meaty: at least one meat topping.
+EquivalentClasses(
+  :MeatyPizza
+  ObjectIntersectionOf(
+    :Pizza
+    ObjectSomeValuesFrom(:hasTopping :MeatTopping)
+  )
+)
+
+# Cheesy: at least one cheese topping.
+EquivalentClasses(
+  :CheesyPizza
+  ObjectIntersectionOf(
+    :Pizza
+    ObjectSomeValuesFrom(:hasTopping :CheeseTopping)
+  )
+)
+)

@@ -1,0 +1,8 @@
+Prefix(:=<urn:integer:singleton-exhaustion:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataSomeValuesFrom(:p DataOneOf("100000000000000000000000000000000000000000000000000"^^xsd:integer)) :a)
+ NegativeDataPropertyAssertion(:p :a "100000000000000000000000000000000000000000000000000.0"^^xsd:decimal)
+)

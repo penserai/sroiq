@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/disjoint-class-via-equiv#>)
+Ontology(<http://owl2-tests/disjoint-class-via-equiv>
+Declaration(Class(:Cat))
+Declaration(Class(:Feline))
+Declaration(Class(:Dog))
+Declaration(NamedIndividual(:rex))
+EquivalentClasses(:Cat :Feline)
+DisjointClasses(:Feline :Dog)
+ClassAssertion(:Cat :rex)
+ClassAssertion(:Dog :rex)
+)

@@ -1,0 +1,51 @@
+==> Lean toolchain:
+Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
+==> Checking source files for forbidden sorry/axiom declarations...
+==> Building SroiqProofs library (pure core Init, zero external deps)...
+Build completed successfully (20 jobs).
+==> Running #print axioms kernel audit on all paper theorems...
+'SroiqProofs.countermodel_certifies_consistency' depends on axioms: [propext]
+'SroiqProofs.countermodel_refutes_subsumption' depends on axioms: [propext]
+'SroiqProofs.countermodel_refutes_class_assertion' depends on axioms: [propext]
+'SroiqProofs.countermodel_refutes_role_assertion' depends on axioms: [propext]
+'SroiqProofs.evalConceptBool_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.checkAxiomBool_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.finite_countermodel_refutes_subsumption' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.fin_pigeonhole' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.finite_inj_surj' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.population_cancellation_empty' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.injection_of_inv_functional' depends on axioms: [Classical.choice]
+'SroiqProofs.finite_embed_of_nominals' depends on axioms: [Classical.choice]
+'SroiqProofs.fibre_divisibility_inconsistent' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.evalConcept_disjointUnion' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.models_disjointUnion' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.disjoint_union_isolation' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.evalConcept_topExt' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.models_topExt_tbox' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.directed_cone_rest_invariant' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.directed_cone_leaf_exact' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.directed_cone_isolation' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.protected_subset_lfp' does not depend on any axioms
+'SroiqProofs.bounded_protected_subset_lfp' does not depend on any axioms
+'SroiqProofs.surviving_subset_lfp' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.bstep_subset_lfp' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.fbf_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.fbf_rollback_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.rollbackCounts_exact' depends on axioms: [propext]
+'SroiqProofs.fbf_clash_delta_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.base_model_role_upper_bound' depends on axioms: [propext]
+'SroiqProofs.role_sandwich_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.seek_mem_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.leapfrog2_mem_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.leapfrog2_strictlySorted' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.leapfrogIntersect_mem_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.leapfrogIntersect_strictlySorted' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.wcoj_triangle_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqModel_b_not_sub_a.ax_3_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqModel_b_not_sub_a.b_not_sub_a_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqConstructive_a_sub_c.a_sub_c' does not depend on any axioms
+'SroiqProofs.sample_b_not_sub_a_semantically_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
+==> PASS: 44 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).

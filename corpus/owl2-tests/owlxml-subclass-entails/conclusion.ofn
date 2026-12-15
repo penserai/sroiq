@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/owlxml-subclass-entails#>)
+Ontology(<http://owl2-tests/owlxml-subclass-entails-conclusion>
+ClassAssertion(:Mortal :alice)
+)

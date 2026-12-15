@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/functional-data-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/functional-data-clash>
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+FunctionalDataProperty(:age)
+DataPropertyAssertion(:age :alice "30"^^xsd:integer)
+DataPropertyAssertion(:age :alice "40"^^xsd:integer)
+)

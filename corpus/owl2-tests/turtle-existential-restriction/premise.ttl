@@ -1,0 +1,17 @@
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix : <http://owl2-tests/turtle-existential-restriction#> .
+
+:hasChild a owl:ObjectProperty .
+:Parent a owl:Class .
+:Person a owl:Class .
+
+:Parent owl:equivalentClass [
+  a owl:Restriction ;
+  owl:onProperty :hasChild ;
+  owl:someValuesFrom :Person
+] .
+
+:alice a :Person ;
+       :hasChild :bob .
+:bob a :Person .

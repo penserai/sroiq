@@ -1,0 +1,12 @@
+Prefix(:=<urn:fixed-mixed:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Ontology(
+ Declaration(DataProperty(:p)) Declaration(DataProperty(:extra)) Declaration(DataProperty(:r))
+ Declaration(NamedIndividual(:a))
+ SubDataPropertyOf(:p :r) SubDataPropertyOf(:extra :r)
+ DataPropertyAssertion(:extra :a "true"^^xsd:boolean)
+ DataPropertyAssertion(:r :a "1"^^xsd:boolean)
+ ClassAssertion(DataMinCardinality(2 :p xsd:integer) :a)
+ ClassAssertion(DataMaxCardinality(2 :r rdfs:Literal) :a)
+)

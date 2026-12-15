@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/hierarchy-cycle-equivalent#>)
+Ontology(<http://owl2-tests/hierarchy-cycle-equivalent-conclusion>
+EquivalentClasses(:A :C)
+)

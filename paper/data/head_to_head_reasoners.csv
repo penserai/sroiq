@@ -1,0 +1,8 @@
+workload,profile,sroiq_median_ms,konclude_median_ms,hermit_median_ms,speedup_vs_konclude,speedup_vs_hermit,timing_scope
+LUBM-1,Horn-SHI+,9.9,70.9,424.4,7.16,42.87,cold-process CLI 3-run median
+UOBM-DL-1,SHOIN(D),274.8,81.8,683.3,0.30,2.49,cold-process CLI 3-run median
+NPD-Industrial,SROIQ(D),71.4,67.1,355.8,0.94,4.98,cold-process CLI 3-run median
+Bio-OBDA,SR+,16.2,60.6,350.0,3.74,21.60,cold-process CLI 3-run median
+FIBO-Finance,SROIF,11.8,60.0,331.1,5.08,28.06,cold-process CLI 3-run median
+Brick/SOSA-IoT,SR+,8.9,57.2,335.8,6.43,37.73,cold-process CLI 3-run median
+GALEN (real),ALEHIF+,675.1,158.2,3433.5,0.23,5.09,cold-process CLI 3-run median (SROIQ internal classify=328.4ms)

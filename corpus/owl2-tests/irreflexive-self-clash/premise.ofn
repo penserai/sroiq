@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/irreflexive-self-clash#>)
+Ontology(<http://owl2-tests/irreflexive-self-clash>
+Declaration(ObjectProperty(:strictlyEarlier))
+Declaration(NamedIndividual(:event_x))
+IrreflexiveObjectProperty(:strictlyEarlier)
+ObjectPropertyAssertion(:strictlyEarlier :event_x :event_x)
+)

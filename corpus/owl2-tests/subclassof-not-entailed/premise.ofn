@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/subclassof-not-entailed#>)
+Ontology(<http://owl2-tests/subclassof-not-entailed>
+SubClassOf(:Cat :Mammal)
+)

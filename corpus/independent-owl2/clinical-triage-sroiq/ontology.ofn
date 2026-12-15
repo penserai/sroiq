@@ -1,0 +1,72 @@
+Prefix(:=<urn:independent-owl2:clinical-triage:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+Ontology(
+ Declaration(Class(:Order))
+ Declaration(Class(:VerifiedOrder))
+ Declaration(Class(:HighRiskOrder))
+ Declaration(Class(:StandardProtocol))
+ Declaration(Class(:EscalatedProtocol))
+ Declaration(Class(:ContraindicatedOrder))
+ Declaration(Class(:ImpossibleOrder))
+ Declaration(Class(:RenalImpairment))
+ Declaration(Class(:NephrotoxicAgent))
+ Declaration(Class(:SelfAuditedOrder))
+ Declaration(Class(:AutoVerifiedOrder))
+ Declaration(ObjectProperty(:prescribedFor))
+ Declaration(ObjectProperty(:hasOrders))
+ Declaration(ObjectProperty(:hasCondition))
+ Declaration(ObjectProperty(:containsAgent))
+ Declaration(ObjectProperty(:triggersRiskFor))
+ Declaration(ObjectProperty(:auditedBy))
+ Declaration(DataProperty(:orderCode))
+ Declaration(NamedIndividual(:ord_alpha))
+ Declaration(NamedIndividual(:ord_alpha_alias))
+ Declaration(NamedIndividual(:pat_1))
+ Declaration(NamedIndividual(:cond_renal))
+ Declaration(NamedIndividual(:drug_nx))
+
+ InverseObjectProperties(:prescribedFor :hasOrders)
+ FunctionalObjectProperty(:prescribedFor)
+ FunctionalObjectProperty(:hasOrders)
+ FunctionalDataProperty(:orderCode)
+
+ SubObjectPropertyOf(
+  ObjectPropertyChain(:prescribedFor :hasCondition)
+  :triggersRiskFor
+ )
+
+ SubClassOf(
+  ObjectIntersectionOf(
+   :Order
+   ObjectSomeValuesFrom(:containsAgent :NephrotoxicAgent)
+   ObjectSomeValuesFrom(:triggersRiskFor :RenalImpairment)
+  )
+  :ContraindicatedOrder
+ )
+ SubClassOf(:ContraindicatedOrder :HighRiskOrder)
+ SubClassOf(
+  :HighRiskOrder
+  ObjectUnionOf(:StandardProtocol :EscalatedProtocol)
+ )
+ DisjointClasses(:ContraindicatedOrder :StandardProtocol)
+ EquivalentClasses(:SelfAuditedOrder ObjectHasSelf(:auditedBy))
+ SubClassOf(:AutoVerifiedOrder ObjectHasSelf(:auditedBy))
+ SubClassOf(:SelfAuditedOrder :VerifiedOrder)
+ SubClassOf(
+  :ImpossibleOrder
+  ObjectIntersectionOf(:ContraindicatedOrder :StandardProtocol)
+ )
+
+ ClassAssertion(:Order :ord_alpha)
+ ClassAssertion(:Order :ord_alpha_alias)
+ DataPropertyAssertion(:orderCode :ord_alpha "ORD-9001"^^xsd:string)
+ DataPropertyAssertion(:orderCode :ord_alpha_alias "ORD-9001"^^xsd:string)
+ ObjectPropertyAssertion(:prescribedFor :ord_alpha :pat_1)
+ ObjectPropertyAssertion(:hasOrders :pat_1 :ord_alpha_alias)
+ ObjectPropertyAssertion(:hasCondition :pat_1 :cond_renal)
+ ClassAssertion(:RenalImpairment :cond_renal)
+ ObjectPropertyAssertion(:containsAgent :ord_alpha_alias :drug_nx)
+ ClassAssertion(:NephrotoxicAgent :drug_nx)
+)

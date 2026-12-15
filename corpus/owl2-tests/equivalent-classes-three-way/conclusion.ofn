@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/equivalent-classes-three-way#>)
+Ontology(<http://owl2-tests/equivalent-classes-three-way-conclusion>
+ClassAssertion(:HomoSapiens :alice)
+)

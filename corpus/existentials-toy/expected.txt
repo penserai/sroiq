@@ -1,0 +1,12 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+http://sroiq-corpus/existentials-toy#HasFriend http://sroiq-corpus/existentials-toy#Person
+
+[realization]
+http://sroiq-corpus/existentials-toy#HasFriend http://sroiq-corpus/existentials-toy#alice
+http://sroiq-corpus/existentials-toy#Person http://sroiq-corpus/existentials-toy#bob
+http://sroiq-corpus/existentials-toy#Person http://sroiq-corpus/existentials-toy#carol

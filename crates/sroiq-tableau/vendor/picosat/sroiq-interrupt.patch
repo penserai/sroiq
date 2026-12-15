@@ -1,0 +1,101 @@
+--- a/picosat.c
++++ b/picosat.c
+@@ -30,6 +30,10 @@
+ #include <stdint.h>
+ 
+ #include "picosat.h"
++
++/* SROIQ: cooperative aborts confined to the C allocation arena. */
++extern void sroiq_candidate_poll (void *);
++extern void sroiq_candidate_stop (void *);
+ 
+ /* By default code for 'all different constraints' is disabled, since 'NADC'
+  * is defined.
+@@ -118,9 +122,9 @@
+ 
+ #define ENLARGE(start,head,end) \
+   do { \
+-    unsigned old_num = (ptrdiff_t)((end) - (start)); \
++    unsigned old_num = (start) ? (ptrdiff_t)((end) - (start)) : 0; \
+     size_t new_num = old_num ? (2 * old_num) : 1; \
+-    unsigned count = (head) - (start); \
++    unsigned count = (start) ? (head) - (start) : 0; \
+     assert ((start) <= (end)); \
+     RESIZEN((start),old_num,new_num); \
+     (head) = (start) + count; \
+@@ -2386,7 +2390,7 @@
+                 {
+                   litlevel = LIT2VAR (lit)->level;
+                   assert (litlevel <= ps->LEVEL);
+-                  while (ps->levels + litlevel >= ps->levelshead)
++                  while (!ps->levels || ps->levels + litlevel >= ps->levelshead)
+                     {
+                       if (ps->levelshead >= ps->eolevels)
+                         ENLARGE (ps->levels, ps->levelshead, ps->eolevels);
+@@ -3904,6 +3908,7 @@
+   l = start + lstk->count;
+   while (l != start)
+     {
++      sroiq_candidate_poll (ps->emgr);
+       /* The counter 'visits' is the number of clauses that are
+        * visited during propagations of assignments.
+        */
+@@ -3942,6 +3947,7 @@
+   p = LIT2IMPLS (this);
+   for (c = *p; c; c = next)
+     {
++      sroiq_candidate_poll (ps->emgr);
+       ps->visits++;
+ #ifdef STATS
+       ps->bvisits++;
+@@ -4024,6 +4030,7 @@
+    */
+   for (c = *htp_ptr; c; c = next)
+     {
++      sroiq_candidate_poll (ps->emgr);
+       ps->visits++;
+ #ifdef STATS
+       size = c->size;
+@@ -4101,6 +4108,7 @@
+ 
+       while (++l != eol)
+         {
++          sroiq_candidate_poll (ps->emgr);
+ #ifdef STATS
+           if (size >= 3)
+             {
+@@ -4119,6 +4127,7 @@
+         {
+           while (l > c->lits + 2)
+             {
++              sroiq_candidate_poll (ps->emgr);
+               new_lit = *--l;
+               *l = prev;
+               prev = new_lit;
+@@ -4330,6 +4339,9 @@
+     {
+       if (ps->ttail2 < ps->thead)       /* prioritize implications */
+         {
++          sroiq_candidate_poll (ps->emgr);
++          if (ps->propagations + (unsigned) props >= ps->lpropagations)
++            sroiq_candidate_stop (ps->emgr);
+           props++;
+           prop2 (ps, NOTLIT (*ps->ttail2++));
+         }
+@@ -5080,6 +5092,7 @@
+ 
+   while (ps->propagations < limit)
+     {
++      sroiq_candidate_poll (ps->emgr);
+       if (ps->heap + i == ps->hhead)
+         {
+           if (ps->ladded == oldladded)
+@@ -5932,6 +5945,8 @@
+     {
+       if (!ps->conflict)
+         bcp (ps);
++
++      sroiq_candidate_poll (ps->emgr);
+ 
+       if (ps->conflict)
+         {

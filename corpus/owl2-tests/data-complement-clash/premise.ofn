@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/data-complement-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-complement-clash>
+Declaration(DataProperty(:tag))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:tag DataComplementOf(DataOneOf("forbidden"^^xsd:string)))
+DataPropertyAssertion(:tag :alice "forbidden"^^xsd:string)
+)

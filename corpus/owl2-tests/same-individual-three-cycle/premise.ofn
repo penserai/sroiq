@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/same-individual-three-cycle#>)
+Ontology(<http://owl2-tests/same-individual-three-cycle>
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:charlie))
+SameIndividual(:alice :bob)
+SameIndividual(:bob :charlie)
+DifferentIndividuals(:alice :charlie)
+)

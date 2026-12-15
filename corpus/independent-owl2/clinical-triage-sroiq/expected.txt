@@ -1,0 +1,19 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+urn:independent-owl2:clinical-triage:ImpossibleOrder
+
+[subsumptions]
+urn:independent-owl2:clinical-triage:AutoVerifiedOrder urn:independent-owl2:clinical-triage:SelfAuditedOrder
+urn:independent-owl2:clinical-triage:ContraindicatedOrder urn:independent-owl2:clinical-triage:EscalatedProtocol
+urn:independent-owl2:clinical-triage:ContraindicatedOrder urn:independent-owl2:clinical-triage:HighRiskOrder
+urn:independent-owl2:clinical-triage:SelfAuditedOrder urn:independent-owl2:clinical-triage:VerifiedOrder
+
+[realization]
+urn:independent-owl2:clinical-triage:ContraindicatedOrder urn:independent-owl2:clinical-triage:ord_alpha
+urn:independent-owl2:clinical-triage:ContraindicatedOrder urn:independent-owl2:clinical-triage:ord_alpha_alias
+urn:independent-owl2:clinical-triage:NephrotoxicAgent urn:independent-owl2:clinical-triage:drug_nx
+urn:independent-owl2:clinical-triage:Order urn:independent-owl2:clinical-triage:ord_alpha
+urn:independent-owl2:clinical-triage:Order urn:independent-owl2:clinical-triage:ord_alpha_alias
+urn:independent-owl2:clinical-triage:RenalImpairment urn:independent-owl2:clinical-triage:cond_renal

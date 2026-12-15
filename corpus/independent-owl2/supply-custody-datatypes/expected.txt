@@ -1,0 +1,16 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+urn:independent-owl2:supply-custody:OutOfSpecShipment
+
+[subsumptions]
+urn:independent-owl2:supply-custody:BilingualLabeledShipment urn:independent-owl2:supply-custody:Shipment
+urn:independent-owl2:supply-custody:ChilledShipment urn:independent-owl2:supply-custody:ColdChainShipment
+urn:independent-owl2:supply-custody:ColdChainShipment urn:independent-owl2:supply-custody:Shipment
+urn:independent-owl2:supply-custody:FrozenShipment urn:independent-owl2:supply-custody:ColdChainShipment
+
+[realization]
+urn:independent-owl2:supply-custody:BilingualLabeledShipment urn:independent-owl2:supply-custody:pkg_frozen
+urn:independent-owl2:supply-custody:ChilledShipment urn:independent-owl2:supply-custody:pkg_chilled
+urn:independent-owl2:supply-custody:FrozenShipment urn:independent-owl2:supply-custody:pkg_frozen

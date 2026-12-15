@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/transitive-forall-propagation#>)
+Ontology(<http://owl2-tests/transitive-forall-propagation>
+ClassAssertion(:Mammal :charlie)
+)

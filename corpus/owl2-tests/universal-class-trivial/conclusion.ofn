@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/universal-class-trivial#>)
+Ontology(<http://owl2-tests/universal-class-trivial-conclusion>
+ClassAssertion(:Mortal :alice)
+)

@@ -1,0 +1,145 @@
+[package]
+name = "sroiq-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Criterion-based microbenchmarks for the SROIQ reasoner. Exercises ReasonerSession compile, classify, realize, and per-pair sat queries over the workspace's small fixtures (alc-toy, existentials-toy, pizza-toy, pizza). Per PLAN §15 Phase 15 chunk 1."
+
+[lib]
+# Shared fixture loaders re-used across the bench binaries. Not
+# published; the crate exists purely as a benchmark harness.
+path = "src/lib.rs"
+
+[dependencies]
+sroiq-conformance = { path = "../sroiq-conformance" }
+sroiq-io = { path = "../sroiq-io" }
+sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-tableau = { path = "../sroiq-tableau" }
+tracing = "0.1"
+tracing-subscriber = { workspace = true }
+libc = "0.2"
+serde_json = "1"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "compile"
+harness = false
+
+[[bench]]
+name = "classify"
+harness = false
+
+[[bench]]
+name = "realize"
+harness = false
+
+[[bench]]
+name = "sat"
+harness = false
+
+[[bench]]
+name = "precondition"
+harness = false
+
+# Phase 15 chunk 2: subprocess-driven head-to-head comparison
+# against HermiT. NOT a criterion harness — JVM startup overhead
+# would drown the per-iteration signal. One run per fixture per
+# side; emit a markdown table.
+[[bin]]
+name = "bench-vs-hermit"
+path = "src/bin/bench_vs_hermit.rs"
+
+[[bin]]
+name = "bench-vs-elk"
+path = "src/bin/bench_vs_elk.rs"
+
+# The credible head-to-head: Konclude is the ORE OWL 2 DL champion and a
+# native binary (no JVM cold-start), so its wall-clock is a fair
+# warm-process number. Same shape as bench-vs-hermit; adds --workers
+# (Konclude -w) and --threads (our classify_with_threads) so the
+# single-threaded and parallel bars are both expressible.
+[[bin]]
+name = "bench-vs-konclude"
+path = "src/bin/bench_vs_konclude.rs"
+
+# Correctness (not timing): classify each fixture with every installed
+# reasoner via their classify_facts taxonomy extractors + our in-process
+# reasoner, then compare against external reference consensus. --check
+# fails on unresolved evidence; --require-reference pins required engines.
+[[bin]]
+name = "reasoner-agreement"
+path = "src/bin/reasoner_agreement.rs"
+
+# GALEN correctness gate: classify GALEN with ET + incremental ∀ and compare the
+# closed taxonomy against Konclude's via the oracle (full-BFS can't cross-check
+# GALEN — it doesn't finish).
+[[bin]]
+name = "galen-oracle"
+path = "src/bin/galen_oracle.rs"
+
+[[bin]]
+name = "gen-snomed-ofn"
+path = "src/bin/gen_snomed_ofn.rs"
+
+[[bin]]
+name = "time-classify"
+path = "src/bin/time_classify.rs"
+
+# v2 acceptance §9 concurrency criterion: sweep classify_with_threads
+# across thread counts on a synthetic SNOMED-shaped fixture and
+# report speedup vs T=1.
+[[bin]]
+name = "bench-threads"
+path = "src/bin/bench_threads.rs"
+
+[[bin]]
+name = "official-owl2"
+path = "src/bin/official_owl2.rs"
+
+[[bin]]
+name = "finite-model"
+path = "src/bin/finite_model.rs"
+
+[[bin]]
+name = "frontier-atlas"
+path = "src/bin/frontier_atlas.rs"
+
+[[bin]]
+name = "discover-closures"
+path = "src/bin/discover_closures.rs"
+
+[[bin]]
+name = "tableau-probe"
+path = "src/bin/tableau_probe.rs"
+
+[[bin]]
+name = "query-reuse"
+path = "src/bin/query_reuse.rs"
+
+[[bin]]
+name = "conditioned-query"
+path = "src/bin/conditioned_query.rs"
+
+[[bin]]
+name = "named-query"
+path = "src/bin/named_query.rs"
+
+[[bin]]
+name = "implication-query"
+path = "src/bin/implication_query.rs"
+
+[[bin]]
+name = "definition-graph"
+path = "src/bin/definition_graph.rs"
+
+[[bin]]
+name = "discover-expressions"
+path = "src/bin/discover_expressions.rs"

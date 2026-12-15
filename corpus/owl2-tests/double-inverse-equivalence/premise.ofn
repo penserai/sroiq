@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/double-inverse-equivalence#>)
+Ontology(<http://owl2-tests/double-inverse-equivalence>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+InverseObjectProperties(:R :S)
+InverseObjectProperties(:S :R)
+ObjectPropertyAssertion(:R :alice :bob)
+)

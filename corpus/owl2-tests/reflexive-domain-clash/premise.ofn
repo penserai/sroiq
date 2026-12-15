@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/reflexive-domain-clash#>)
+Ontology(<http://owl2-tests/reflexive-domain-clash>
+Declaration(Class(:Person))
+Declaration(Class(:Building))
+Declaration(ObjectProperty(:knows))
+Declaration(NamedIndividual(:tower))
+ReflexiveObjectProperty(:knows)
+ObjectPropertyDomain(:knows :Person)
+DisjointClasses(:Person :Building)
+ClassAssertion(:Building :tower)
+)

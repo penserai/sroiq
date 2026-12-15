@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/range-via-subclass#>)
+Ontology(<http://owl2-tests/range-via-subclass-conclusion>
+ClassAssertion(:Person :alice)
+)

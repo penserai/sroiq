@@ -1,0 +1,8 @@
+[consistency]
+inconsistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]

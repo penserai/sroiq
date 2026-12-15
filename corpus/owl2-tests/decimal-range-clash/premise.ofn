@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/decimal-range-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/decimal-range-clash>
+Declaration(DataProperty(:weight))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:weight DatatypeRestriction(xsd:decimal xsd:minInclusive "0.0"^^xsd:decimal xsd:maxInclusive "500.0"^^xsd:decimal))
+DataPropertyAssertion(:weight :alice "1000.5"^^xsd:decimal)
+)

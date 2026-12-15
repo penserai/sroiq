@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/inverse-property-chain#>)
+Ontology(<http://owl2-tests/inverse-property-chain>
+Declaration(ObjectProperty(:hasParent))
+Declaration(ObjectProperty(:hasGrandparent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:dad))
+Declaration(NamedIndividual(:granddad))
+SubObjectPropertyOf(ObjectPropertyChain(:hasParent :hasParent) :hasGrandparent)
+ObjectPropertyAssertion(:hasParent :alice :dad)
+ObjectPropertyAssertion(:hasParent :dad :granddad)
+)

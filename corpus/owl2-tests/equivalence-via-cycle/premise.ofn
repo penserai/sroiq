@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/equivalence-via-cycle#>)
+Ontology(<http://owl2-tests/equivalence-via-cycle>
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(Class(:C))
+Declaration(NamedIndividual(:x))
+SubClassOf(:A :B)
+SubClassOf(:B :C)
+SubClassOf(:C :A)
+ClassAssertion(:C :x)
+)

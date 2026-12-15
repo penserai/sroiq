@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/multi-arg-equivalent-individuals#>)
+Ontology(<http://owl2-tests/multi-arg-equivalent-individuals>
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:charlie))
+Declaration(NamedIndividual(:dora))
+SameIndividual(:alice :bob :charlie :dora)
+DifferentIndividuals(:alice :dora)
+)

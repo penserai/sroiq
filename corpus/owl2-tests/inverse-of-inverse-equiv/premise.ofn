@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/inverse-of-inverse-equiv#>)
+Ontology(<http://owl2-tests/inverse-of-inverse-equiv>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(ObjectProperty(:T))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+InverseObjectProperties(:R :S)
+InverseObjectProperties(:S :T)
+ObjectPropertyAssertion(:R :a :b)
+)

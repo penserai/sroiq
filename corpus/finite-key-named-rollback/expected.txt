@@ -1,0 +1,12 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:finite-key-named-rollback:Keyed urn:finite-key-named-rollback:a
+urn:finite-key-named-rollback:Keyed urn:finite-key-named-rollback:b
+urn:finite-key-named-rollback:Left urn:finite-key-named-rollback:a
+urn:finite-key-named-rollback:Right urn:finite-key-named-rollback:b

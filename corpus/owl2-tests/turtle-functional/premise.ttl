@@ -1,0 +1,13 @@
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix : <http://owl2-tests/turtle-functional#> .
+
+:hasFather a owl:ObjectProperty , owl:FunctionalProperty .
+
+:Male a owl:Class .
+:Female a owl:Class .
+:Male owl:disjointWith :Female .
+
+:alice :hasFather :bob , :charlie .
+:bob a :Male .
+:charlie a :Female .

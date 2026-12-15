@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/multiple-property-chains#>)
+Ontology(<http://owl2-tests/multiple-property-chains>
+ObjectPropertyAssertion(:hasUncle :alice :uncle)
+)

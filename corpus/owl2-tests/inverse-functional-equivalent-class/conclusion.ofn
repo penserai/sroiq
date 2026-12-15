@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-functional-equivalent-class#>)
+Ontology(<http://owl2-tests/inverse-functional-equivalent-class>
+ClassAssertion(:Class2 :b)
+)

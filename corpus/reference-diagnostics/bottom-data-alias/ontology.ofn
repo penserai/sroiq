@@ -1,0 +1,11 @@
+Prefix(:=<urn:builtins:bottom-alias:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(NamedIndividual(:a))
+ Declaration(DataProperty(:p))
+ Declaration(DataProperty(:q))
+ SubDataPropertyOf(:p :q)
+ EquivalentDataProperties(:q owl:bottomDataProperty)
+ ClassAssertion(DataSomeValuesFrom(:p xsd:integer) :a)
+)

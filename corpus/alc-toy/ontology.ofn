@@ -1,0 +1,24 @@
+Prefix(:=<http://sroiq-corpus/alc-toy#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+Ontology(<http://sroiq-corpus/alc-toy>
+
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(Class(:C))
+Declaration(Class(:D))
+Declaration(Class(:E))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+
+SubClassOf(:A :B)
+SubClassOf(:B :C)
+SubClassOf(:D :E)
+DisjointClasses(:A :D)
+
+ClassAssertion(:A :alice)
+ClassAssertion(:E :bob)
+)

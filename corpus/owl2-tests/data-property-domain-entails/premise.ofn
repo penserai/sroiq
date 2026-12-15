@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/data-property-domain-entails#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-domain-entails>
+Declaration(Class(:Person))
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+DataPropertyDomain(:age :Person)
+DataPropertyAssertion(:age :alice "42"^^xsd:integer)
+)

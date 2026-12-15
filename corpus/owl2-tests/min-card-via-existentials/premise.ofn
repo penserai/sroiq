@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/min-card-via-existentials#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/min-card-via-existentials>
+Declaration(Class(:Childed))
+Declaration(Class(:Singleton))
+Declaration(ObjectProperty(:hasChild))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Childed ObjectMinCardinality(2 :hasChild owl:Thing))
+SubClassOf(:Singleton ObjectMaxCardinality(1 :hasChild owl:Thing))
+ClassAssertion(:Childed :alice)
+ClassAssertion(:Singleton :alice)
+)

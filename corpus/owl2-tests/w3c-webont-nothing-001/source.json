@@ -1,0 +1,14 @@
+{
+  "test_iri": "http://owl.semanticweb.org/id/TestCase-3AWebOnt-2DNothing-2D001",
+  "identifier": "WebOnt-Nothing-001",
+  "official_type": "http://www.w3.org/2007/OWL/testOntology#InconsistencyTest",
+  "expected": "inconsistent",
+  "source_url": "https://www.w3.org/2009/11/owl-test/approved/all.rdf",
+  "archive_sha256": "6236dab71c2264903131042808e79e4aa41afab528f7cf6e633d2e3926b89b04",
+  "premise_sha256": "1fc56e4db4e8e149047d622f172e9676a721d9f1c73311d2dc0e8e087febb40d",
+  "status": "Approved",
+  "semantics": "DIRECT",
+  "species": "DL",
+  "encoding": "RDFXML",
+  "extraction": "Original rdfXmlPremiseOntology literal, unchanged; not an OFN translation."
+}

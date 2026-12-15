@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/functional-merge#>)
+Ontology(<http://owl2-tests/functional-merge>
+FunctionalObjectProperty(:hasFather)
+ObjectPropertyAssertion(:hasFather :alice :bob)
+ObjectPropertyAssertion(:hasFather :alice :charlie)
+ClassAssertion(:Male :bob)
+ClassAssertion(:Female :charlie)
+DisjointClasses(:Male :Female)
+)

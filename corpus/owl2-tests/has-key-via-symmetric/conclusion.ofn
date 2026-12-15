@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/has-key-via-symmetric#>)
+Ontology(<http://owl2-tests/has-key-via-symmetric>
+SameIndividual(:alice :alicia)
+)

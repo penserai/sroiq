@@ -1,0 +1,19 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use sroiq_syntax::FxMap (deterministic iteration)" },
+    { path = "std::collections::HashSet", reason = "use sroiq_syntax::FxSet (deterministic iteration)" },
+    { path = "std::collections::hash_map::HashMap", reason = "use sroiq_syntax::FxMap (deterministic iteration)" },
+    { path = "std::collections::hash_set::HashSet", reason = "use sroiq_syntax::FxSet (deterministic iteration)" },
+]
+
+# Tableau rule firers (fire_data_at_least, fire_data_forall,
+# fire_data_atmost) take 8 args by design — node, k, datatype,
+# property, ranges, source axiom, etc. Bundling them into a struct
+# adds indirection without clarifying call sites that thread the
+# args straight from the matcher.
+too-many-arguments-threshold = 8
+
+# El::ElError carries an Axiom variant for diagnostic purposes
+# (AxiomOutsideEl). The Axiom enum is ~160 bytes; boxing it would
+# move every error path to the heap to pay back a stylistic lint
+# that fires once per call site.
+large-error-threshold = 256

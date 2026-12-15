@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/disjoint-property-symmetric#>)
+Ontology(<http://owl2-tests/disjoint-property-symmetric>
+Declaration(ObjectProperty(:knows))
+Declaration(ObjectProperty(:hates))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+SymmetricObjectProperty(:knows)
+DisjointObjectProperties(:knows :hates)
+ObjectPropertyAssertion(:knows :a :b)
+ObjectPropertyAssertion(:hates :b :a)
+)

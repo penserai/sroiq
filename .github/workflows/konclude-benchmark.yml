@@ -1,0 +1,93 @@
+# sroiq vs Konclude — native x86_64 head-to-head (emulation-free).
+#
+# Manual-trigger only (workflow_dispatch) — Konclude classification of large
+# fixtures takes minutes, so it does not run on every push.
+
+name: Konclude head-to-head (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: "Synthetic SNOMED-shape sizes (comma-separated concept counts)"
+        default: "10000,50000,100000"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: konclude-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  konclude-bench:
+    name: sroiq vs Konclude (native x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Install Java 17 (HermiT + ELK oracle voters)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cache cargo registry / build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: konclude-bench-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            konclude-bench-${{ runner.os }}-
+
+      - name: Build sroiq-bench (release)
+        run: cargo build --locked --release -p sroiq-bench --bins
+
+      - name: Install Konclude runtime libs
+        run: sudo apt-get update && sudo apt-get install -y libpcre3
+
+      - name: Install Konclude (native Linux x64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh corpus/scripts/download-konclude.sh
+
+      - name: Install HermiT + ELK (best-effort, for correctness oracle)
+        continue-on-error: true
+        run: sh corpus/scripts/download-hermit.sh
+
+      - name: Benchmark — sroiq vs Konclude on synthetic SNOMED-shape (native x86_64)
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          bin=target/release
+          for n in $(echo "${{ inputs.sizes }}" | tr ',' ' '); do
+            echo "::group::generate + bench snomed-$n"
+            "$bin/gen-snomed-ofn" --size "$n" --output "/tmp/snomed-$n.ofn"
+            "$bin/bench-vs-konclude" --workers AUTO --repeats 3 \
+              --label "snomed-$n" --ontology "/tmp/snomed-$n.ofn" \
+              --output "reports/konclude-snomed-$n.md"
+            cat "reports/konclude-snomed-$n.md"
+            echo "::endgroup::"
+          done
+
+      - name: "Correctness oracle (4-voter: sroiq + HermiT + ELK + Konclude)"
+        continue-on-error: true
+        run: |
+          target/release/reasoner-agreement --workers 1 --output reports/oracle.md || true
+          cat reports/oracle.md || true
+
+      - name: Upload benchmark reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: konclude-benchmark-${{ github.run_id }}
+          path: reports/
+          retention-days: 30

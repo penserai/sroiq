@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/datatype-def-resolves-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-def-resolves-clash>
+Declaration(Datatype(:AdultAge))
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+DatatypeDefinition(:AdultAge DatatypeRestriction(xsd:integer xsd:minInclusive "18"^^xsd:integer))
+DataPropertyRange(:age :AdultAge)
+DataPropertyAssertion(:age :alice "10"^^xsd:integer)
+)

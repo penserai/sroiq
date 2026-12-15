@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/symmetric-functional-clash#>)
+Ontology(<http://owl2-tests/symmetric-functional-clash>
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+SymmetricObjectProperty(:R)
+FunctionalObjectProperty(:R)
+ObjectPropertyAssertion(:R :a :b)
+ObjectPropertyAssertion(:R :a :c)
+DifferentIndividuals(:b :c)
+)

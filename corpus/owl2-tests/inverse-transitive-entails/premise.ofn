@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/inverse-transitive-entails#>)
+Ontology(<http://owl2-tests/inverse-transitive-entails>
+Declaration(ObjectProperty(:ancestorOf))
+Declaration(ObjectProperty(:descendantOf))
+Declaration(NamedIndividual(:adam))
+Declaration(NamedIndividual(:isaac))
+Declaration(NamedIndividual(:jacob))
+InverseObjectProperties(:ancestorOf :descendantOf)
+TransitiveObjectProperty(:ancestorOf)
+ObjectPropertyAssertion(:ancestorOf :adam :isaac)
+ObjectPropertyAssertion(:ancestorOf :isaac :jacob)
+)

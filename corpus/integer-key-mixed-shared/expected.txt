@@ -1,0 +1,10 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:integer-key-mixed-shared:Keyed urn:integer-key-mixed-shared:a
+urn:integer-key-mixed-shared:Keyed urn:integer-key-mixed-shared:b

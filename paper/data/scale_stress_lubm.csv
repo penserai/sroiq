@@ -1,0 +1,6 @@
+scale,universities,individuals,axioms,realized_assertions,compile_ms,classify_ms,realize_ms,q1_ms_incl_index_build,q6_ms,q9_wcoj_ms,q12_ms,peak_rss_mib,notes
+LUBM-1,1,451,1443,481,3.3,0.3,102.4,1.8,0.1,0.2,0.0,68.2,SAT countermodel pre-warmer active (N <= 2048)
+LUBM-10,10,4510,14142,4810,1.9,0.3,27.3,16.7,0.7,1.3,0.1,101.2,Class-grouped tableau batch denial fast path (N > 2048)
+LUBM-50,50,22550,70582,24050,9.5,1.3,132.6,90.5,3.6,7.0,0.2,324.4,Class-grouped tableau batch denial fast path
+LUBM-100,100,45100,141132,48100,22.5,3.2,268.4,188.8,15.1,14.3,0.4,683.2,Q9 WCOJ 158.0x faster than naive backtracking (2259.3ms) and 2.01x faster than optimized backtracking (28.8ms)
+LUBM-200,200,90200,282232,96200,48.5,10.8,554.1,392.6,30.7,30.4,0.7,1365.4,Linear O(N) scaling across 90.2k individuals

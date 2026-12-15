@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  RUST_TEST_THREADS: "1"
+
+jobs:
+  rust-core-debug:
+    name: Rust 1.88 core debug tests & clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Clippy (all workspace targets)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run core debug test suite
+        run: |
+          cargo test --locked \
+            -p sroiq-syntax -p sroiq-normalize -p sroiq-rbox -p sroiq-tableau --tests
+
+  rust-conformance-debug:
+    name: Rust 1.88 I/O, conformance, planning & determinism
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Run I/O, conformance, planning, and bench tests
+        run: |
+          cargo test --locked \
+            -p sroiq-io -p sroiq-conformance -p sroiq-planning -p sroiq-bench --tests
+
+      - name: Determinism enforcer (100x cold check)
+        run: |
+          cargo test --locked --package sroiq-conformance --test conformance \
+            -- --test-threads=1 \
+            alc_toy_classifies_byte_identically_100_times \
+            existentials_toy_classifies_byte_identically_100_times \
+            pizza_toy_classifies_byte_identically_100_times \
+            ofn_load_is_byte_identical_across_runs
+
+  rust-release-conformance:
+    name: Rust 1.88 release core & conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Run release core and conformance tests
+        run: |
+          cargo test --locked --release \
+            -p sroiq-syntax -p sroiq-normalize -p sroiq-rbox \
+            -p sroiq-tableau -p sroiq-io -p sroiq-conformance --tests
+
+  lean-proofs:
+    name: Lean 4 v4.36.0 proofs & checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lean 4 v4.36.0
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          LEAN_VERSION="4.36.0"
+          curl -fsSL "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst" \
+            | tar --use-compress-program=unzstd -xf - -C /tmp
+          echo "/tmp/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Lean 4 proof suite (0 sorry, 0 custom axioms)
+        run: |
+          cd paper/lean
+          ./verify.sh
+
+      - name: Verify paper artifact SHA-256 checksums
+        run: |
+          cd paper
+          sha256sum -c SHA256SUMS.txt

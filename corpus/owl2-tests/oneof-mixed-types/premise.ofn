@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/oneof-mixed-types#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/oneof-mixed-types>
+Declaration(DataProperty(:label))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:label DataOneOf("active"^^xsd:string "30"^^xsd:integer))
+DataPropertyAssertion(:label :alice "inactive"^^xsd:string)
+)

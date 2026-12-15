@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/hierarchy-five-deep#>)
+Ontology(<http://owl2-tests/hierarchy-five-deep-conclusion>
+ClassAssertion(:E :x)
+)

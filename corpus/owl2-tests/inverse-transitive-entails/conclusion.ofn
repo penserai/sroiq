@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-transitive-entails#>)
+Ontology(<http://owl2-tests/inverse-transitive-entails-conclusion>
+ObjectPropertyAssertion(:descendantOf :jacob :adam)
+)

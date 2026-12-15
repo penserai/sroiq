@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/qualified-cardinality-trivial#>)
+Ontology(<http://owl2-tests/qualified-cardinality-trivial>
+Declaration(Class(:Pet))
+Declaration(Class(:Dog))
+Declaration(ObjectProperty(:owns))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:fido))
+SubClassOf(:Pet ObjectExactCardinality(1 :owns :Dog))
+ClassAssertion(:Pet :alice)
+ClassAssertion(:Dog :fido)
+ObjectPropertyAssertion(:owns :alice :fido)
+)

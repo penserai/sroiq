@@ -1,0 +1,42 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+http://sroiq-corpus/pizza#AmericanHot http://sroiq-corpus/pizza#CheesyPizza
+http://sroiq-corpus/pizza#AmericanHot http://sroiq-corpus/pizza#MeatyPizza
+http://sroiq-corpus/pizza#AmericanHot http://sroiq-corpus/pizza#NamedPizza
+http://sroiq-corpus/pizza#AnchoviesTopping http://sroiq-corpus/pizza#FishTopping
+http://sroiq-corpus/pizza#CheeseTopping http://sroiq-corpus/pizza#PizzaTopping
+http://sroiq-corpus/pizza#CheesyPizza http://sroiq-corpus/pizza#Pizza
+http://sroiq-corpus/pizza#DeepPanBase http://sroiq-corpus/pizza#PizzaBase
+http://sroiq-corpus/pizza#Fiorentina http://sroiq-corpus/pizza#CheesyPizza
+http://sroiq-corpus/pizza#Fiorentina http://sroiq-corpus/pizza#NamedPizza
+http://sroiq-corpus/pizza#Fiorentina http://sroiq-corpus/pizza#VegetarianPizza
+http://sroiq-corpus/pizza#FishTopping http://sroiq-corpus/pizza#PizzaTopping
+http://sroiq-corpus/pizza#HerbSpiceTopping http://sroiq-corpus/pizza#PizzaTopping
+http://sroiq-corpus/pizza#HotSpicedBeefTopping http://sroiq-corpus/pizza#MeatTopping
+http://sroiq-corpus/pizza#IceCream http://sroiq-corpus/pizza#Food
+http://sroiq-corpus/pizza#JalapenoPepperTopping http://sroiq-corpus/pizza#VegetableTopping
+http://sroiq-corpus/pizza#Margherita http://sroiq-corpus/pizza#CheesyPizza
+http://sroiq-corpus/pizza#Margherita http://sroiq-corpus/pizza#NamedPizza
+http://sroiq-corpus/pizza#Margherita http://sroiq-corpus/pizza#VegetarianPizza
+http://sroiq-corpus/pizza#MeatTopping http://sroiq-corpus/pizza#PizzaTopping
+http://sroiq-corpus/pizza#MeatyPizza http://sroiq-corpus/pizza#Pizza
+http://sroiq-corpus/pizza#MozzarellaTopping http://sroiq-corpus/pizza#CheeseTopping
+http://sroiq-corpus/pizza#MushroomTopping http://sroiq-corpus/pizza#VegetableTopping
+http://sroiq-corpus/pizza#NamedPizza http://sroiq-corpus/pizza#Pizza
+http://sroiq-corpus/pizza#OnionTopping http://sroiq-corpus/pizza#VegetableTopping
+http://sroiq-corpus/pizza#ParmesanTopping http://sroiq-corpus/pizza#CheeseTopping
+http://sroiq-corpus/pizza#PepperoniTopping http://sroiq-corpus/pizza#MeatTopping
+http://sroiq-corpus/pizza#Pizza http://sroiq-corpus/pizza#Food
+http://sroiq-corpus/pizza#PizzaBase http://sroiq-corpus/pizza#Food
+http://sroiq-corpus/pizza#PizzaTopping http://sroiq-corpus/pizza#Food
+http://sroiq-corpus/pizza#ThinAndCrispyBase http://sroiq-corpus/pizza#PizzaBase
+http://sroiq-corpus/pizza#TomatoTopping http://sroiq-corpus/pizza#VegetableTopping
+http://sroiq-corpus/pizza#TunaTopping http://sroiq-corpus/pizza#FishTopping
+http://sroiq-corpus/pizza#VegetableTopping http://sroiq-corpus/pizza#PizzaTopping
+http://sroiq-corpus/pizza#VegetarianPizza http://sroiq-corpus/pizza#Pizza
+
+[realization]

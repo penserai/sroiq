@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/datatype-pattern-and-min#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-pattern-and-min>
+Declaration(DataProperty(:zip))
+Declaration(NamedIndividual(:place))
+DataPropertyRange(:zip DatatypeRestriction(xsd:string xsd:pattern "[A-Z]+"^^xsd:string xsd:minLength "3"^^xsd:integer))
+DataPropertyAssertion(:zip :place "AB"^^xsd:string)
+)

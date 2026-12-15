@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/some-values-from-clash#>)
+Ontology(<http://owl2-tests/some-values-from-clash>
+Declaration(Class(:HappyOwner))
+Declaration(Class(:Dog))
+Declaration(ObjectProperty(:owns))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:HappyOwner ObjectSomeValuesFrom(:owns :Dog))
+SubClassOf(:HappyOwner ObjectAllValuesFrom(:owns ObjectComplementOf(:Dog)))
+ClassAssertion(:HappyOwner :alice)
+)

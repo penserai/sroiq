@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/exact-cardinality-zero-clash#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/exact-cardinality-zero-clash>
+Declaration(Class(:Childless))
+Declaration(ObjectProperty(:hasChild))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubClassOf(:Childless ObjectExactCardinality(0 :hasChild owl:Thing))
+ClassAssertion(:Childless :alice)
+ObjectPropertyAssertion(:hasChild :alice :bob)
+)

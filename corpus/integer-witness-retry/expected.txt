@@ -1,0 +1,10 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:integer-witness-retry:Keyed urn:integer-witness-retry:a
+urn:integer-witness-retry:Keyed urn:integer-witness-retry:b

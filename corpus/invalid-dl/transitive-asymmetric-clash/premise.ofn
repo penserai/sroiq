@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/transitive-asymmetric-clash#>)
+Ontology(<http://owl2-tests/transitive-asymmetric-clash>
+Declaration(ObjectProperty(:before))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+TransitiveObjectProperty(:before)
+AsymmetricObjectProperty(:before)
+ObjectPropertyAssertion(:before :a :b)
+ObjectPropertyAssertion(:before :b :c)
+ObjectPropertyAssertion(:before :c :a)
+)

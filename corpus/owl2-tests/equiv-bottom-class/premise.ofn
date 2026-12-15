@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/equiv-bottom-class#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/equiv-bottom-class>
+Declaration(Class(:Empty))
+Declaration(NamedIndividual(:alice))
+EquivalentClasses(:Empty owl:Nothing)
+ClassAssertion(:Empty :alice)
+)

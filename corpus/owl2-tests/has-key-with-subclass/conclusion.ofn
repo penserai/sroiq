@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/has-key-with-subclass#>)
+Ontology(<http://owl2-tests/has-key-with-subclass>
+SameIndividual(:alice :alicia)
+)

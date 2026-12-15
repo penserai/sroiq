@@ -1,0 +1,4584 @@
+//! OWL 2 RL fast-path classifier, realiser, and incremental DRed/FBF engine.
+//!
+//! When [`crate::profile::is_in_rl`] holds and the ontology stays within
+//! the supported OWL 2 RL fragment this module covers, classification,
+//! realisation, and incremental ABox maintenance run a deterministic,
+//! delta-driven semi-naive Datalog engine with exact
+//! Delete-and-Rederive / Forward-Backward-Forward (DRed/FBF) retraction.
+//!
+//! # Coverage
+//!
+//! | Rule         | Datalog form                                                       |
+//! |--------------|--------------------------------------------------------------------|
+//! | `cax-sco`    | `(C ⊑ D) ∧ C(a) → D(a)`                                            |
+//! | `cax-eqc1/2` | `C ≡ D ↦ C ⊑ D, D ⊑ C`, then `cax-sco`                             |
+//! | `prp-dom`    | `(R domain C) ∧ R(a, b) → C(a)`                                    |
+//! | `prp-rng`    | `(R range D) ∧ R(a, b) → D(b)`                                     |
+//! | `prp-spo1`   | `(P ⊑ Q) ∧ P(a, b) → Q(a, b)`                                      |
+//! | `prp-spo2`   | `(R₁ ◦ … ◦ Rₖ ⊑ S) ∧ R₁(x₀,x₁) ∧ … ∧ Rₖ(xₖ₋₁,xₖ) → S(x₀,xₖ)`       |
+//! | `prp-trp`    | `Trans(R) ∧ R(a, b) ∧ R(b, c) → R(a, c)`                           |
+//! | `prp-symp`   | `Sym(R) ∧ R(a, b) → R(b, a)`                                       |
+//! | `prp-inv1/2` | `Inv(P, Q) ∧ P(a, b) → Q(b, a)` (and the reverse)                  |
+//! | `prp-asyp`   | `Asym(R) ∧ R(a, b) ∧ R(b, a) → ⊥`                                  |
+//! | `prp-irp`    | `Irr(R) ∧ R(a, a) → ⊥`                                             |
+//! | `prp-pdw`    | `Disj(P, Q) ∧ P(a, b) ∧ Q(a, b) → ⊥`                               |
+//! | `cls-avf`    | `(C ⊑ ∀R.D) ∧ C(x) ∧ R(x, y) → D(y)`                               |
+//! | `cls-svf1/2` | `(∃R.D ⊑ E) ∧ R(x, y) ∧ D(y) → E(x)`, `(∃R.⊤ ⊑ E) ∧ R(x, y) → E(x)` |
+//! | `cls-hv1`    | `(C ⊑ ∃R.{a}) ∧ C(x) → R(x, a)`                                    |
+//! | `cls-hv2`    | `(∃R.{a} ⊑ C) ∧ R(x, a) → C(x)`                                    |
+//! | `cls-maxc0`  | `(C ⊑ ≤0 R.D) ∧ C(x) ∧ R(x, y) ∧ D(y) → ⊥`                         |
+//! | `cls-int1`   | `Inter(C, [D₁, D₂, …]) ∧ ∀i. Dᵢ(a) → C(a)`                         |
+//! | `cls-int2`   | `Inter(C, [D₁, …]) ∧ C(a) → ∀i. Dᵢ(a)`                             |
+//! | `cls-uni`    | `(A ⊔ B ⊑ C) ↦ A ⊑ C, B ⊑ C`                                       |
+//! | `cls-nothing`| `⊥(a)` flags inconsistency (no realisation)                        |
+//! | `scm-sco`    | `(A ⊑ B) ∧ (B ⊑ C) → (A ⊑ C)` + intersection closure               |
+//! | `scm-spo`    | `(P ⊑ Q) ∧ (Q ⊑ R) → (P ⊑ R)`                                      |
+//!
+//! # Saturation & Incremental Maintenance (Semi-Naive + DRed/FBF)
+//!
+//! 1. **Stage 1 (Static TBox/RBox compilation)**: computes single-pass
+//!    transitive + propositional-intersection closure for `subclass_supers`,
+//!    transitive closure for `subprop_supers`, and builds forward/backward
+//!    rule trigger indexes once per program.
+//! 2. **Stage 2 (True semi-naive delta fixpoint)**: pushes newly derived
+//!    class/role tuples onto FIFO delta queues (`pending_class`,
+//!    `pending_role`) and fires only rules triggered by the popped delta
+//!    tuple.
+//! 3. **Incremental ABox Maintenance ([`RlProgram::apply_delta_with_cancel`])**:
+//!    - Pure additions run semi-naive forward saturation over only the
+//!      new ground facts and check clashes in `O(|net_added|)`.
+//!    - Deletions and mixed batches execute exact DRed/FBF:
+//!      - **D-step (Over-deletion)**: propagates removals forward against
+//!        the full pre-delta store `M` so multi-premise deletions and
+//!        cyclic derivations (`prp-symp`, `prp-inv`, `prp-trp`) are
+//!        completely cleared before re-derivation.
+//!      - **B-step (One-step re-derivation)**: tests every over-deleted
+//!        fact against surviving explicit counts and 1-step proofs over
+//!        `M \ D`.
+//!      - **F-step (Forward re-saturation)**: seeds restored B-step facts
+//!        and batch additions into the semi-naive delta queues to fixpoint.
+//!    - Cancellation journals live-store changes and rolls back atomically
+//!      in `O(|touched|)` without cloning the materialized graph.
+//!
+//! # Determinism
+//!
+//! Internal indexed storage uses [`FxMap`] / [`FxSet`] (insertion
+//! ordered, seedless hash). Public outputs go through [`BTreeSet`] /
+//! [`BTreeMap`] or raw-ID sorting; rule dispatch order is fixed. Output
+//! is byte-identical across runs and thread counts.
+
+use crate::services::{ClassHierarchy, Realization};
+use sroiq_syntax::{
+    Axiom, Concept, ConceptName, FxMap, FxSet, IndividualName, Ontology, Role, RoleName,
+    SubRoleExpression,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// High bit reserved for program-internal synthetic concepts (e.g., auxiliary
+/// heads for nested LHS existentials or multi-way conjunctions to `⊥`).
+/// Synthetic IDs never escape through `classify_now`, `realize_now`, or
+/// diagnostic BTree accessors.
+const SYNTH_CONCEPT_BIT: u32 = 0x8000_0000;
+
+/// High bit reserved for program-internal synthetic roles created when
+/// binarizing `prp-spo2` property chains of length `k >= 3`.
+const SYNTH_ROLE_BIT: u32 = 0x8000_0000;
+
+/// Fresh synthetic individual used transiently during TBox witness probing
+/// for `ObjectHasValue` (`C ⊑ ∃R.{a}`) closure. Disjoint from all ontology
+/// individuals and retracted before `saturate_with_cancel` returns.
+const SYNTH_WITNESS_IND: IndividualName = IndividualName::from_raw(0x8000_0000);
+
+#[inline]
+const fn is_synth_concept(c: ConceptName) -> bool {
+    (c.as_u32() & SYNTH_CONCEPT_BIT) != 0
+}
+
+#[inline]
+const fn is_synth_role(r: RoleName) -> bool {
+    (r.as_u32() & SYNTH_ROLE_BIT) != 0
+}
+
+// ---------------------------------------------------------------- counters
+
+/// Process-wide counter incremented every time [`classify`] runs.
+/// Phase 11 chunk 3 audit hook.
+static RL_CLASSIFY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counter incremented every time [`realize`] runs.
+/// Phase 11 chunk 3 audit hook.
+static RL_REALIZE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counter incremented every time [`RlProgram::apply_delta_with_cancel`]
+/// commits an incremental FBF/DRed update.
+static RL_FBF_DELTA_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Read the process-wide RL fast-path classification counter.
+#[must_use]
+pub fn rl_classify_count() -> u64 {
+    RL_CLASSIFY_COUNT.load(Ordering::Relaxed)
+}
+
+/// Reset the RL classification counter to zero. Test-only helper —
+/// production code should never observe a reset because the counter
+/// is monotonic by design.
+#[doc(hidden)]
+pub fn reset_rl_classify_count() {
+    RL_CLASSIFY_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// Read the process-wide RL fast-path realisation counter.
+#[must_use]
+pub fn rl_realize_count() -> u64 {
+    RL_REALIZE_COUNT.load(Ordering::Relaxed)
+}
+
+/// Reset the RL realisation counter to zero. Test-only helper —
+/// production code should never observe a reset because the counter
+/// is monotonic by design.
+#[doc(hidden)]
+pub fn reset_rl_realize_count() {
+    RL_REALIZE_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// Read the process-wide RL FBF incremental delta counter.
+#[must_use]
+pub fn rl_fbf_delta_count() -> u64 {
+    RL_FBF_DELTA_COUNT.load(Ordering::Relaxed)
+}
+
+/// Reset the RL FBF incremental delta counter to zero. Test-only helper.
+#[doc(hidden)]
+pub fn reset_rl_fbf_delta_count() {
+    RL_FBF_DELTA_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// Bump the RL classification counter. Used by session-level cached
+/// fast-path entry points so the audit-hook count reflects every
+/// `session.classify()` call even when the saturation itself was
+/// reused from a prior run.
+#[doc(hidden)]
+pub fn bump_classify_count() {
+    RL_CLASSIFY_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Bump the RL realisation counter. Same rationale as
+/// [`bump_classify_count`]: the saturation is shared across calls
+/// but each session-level realise entry point still bumps the
+/// counter exactly once.
+#[doc(hidden)]
+pub fn bump_realize_count() {
+    RL_REALIZE_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------- support
+
+/// `true` iff this fast path can handle `ontology` for classification.
+///
+/// Stricter than [`crate::profile::is_in_rl`] — constructs requiring
+/// `owl:sameAs` equivalence rewriting (`FunctionalObjectProperty`,
+/// `InverseFunctionalObjectProperty`, `≤1 R.C`, `SameIndividual`,
+/// `DifferentIndividuals`, `HasKey`) or negative/data assertions fall
+/// through to the QL or full SROIQ tableau engines.
+#[must_use]
+pub fn classify_supported(ontology: &Ontology) -> bool {
+    crate::input_validation::validate_ontology_references(ontology).is_ok()
+        && classify_supported_validated(ontology)
+}
+
+pub(crate) fn classify_supported_validated(ontology: &Ontology) -> bool {
+    if crate::builtins::present(ontology) {
+        return false;
+    }
+    if !crate::profile::is_in_rl(ontology) {
+        return false;
+    }
+    ontology.axioms().all(|(_, ax)| is_axiom_supported(ax))
+}
+
+/// `true` iff `ontology` contains any right-hand-side `ObjectHasValue`
+/// (`C ⊑ ∃R.{a}` or `EquivalentClasses(..., ∃R.{a}, ...)`), where ABox changes
+/// on nominal `a` can affect TBox subsumptions via witness probing.
+pub(crate) fn ontology_has_value_rhs(ontology: &Ontology) -> bool {
+    ontology.axioms().any(|(_, ax)| match ax {
+        Axiom::SubClassOf(_, rhs) => concept_contains_has_value(rhs),
+        Axiom::EquivalentClasses(parts) => {
+            parts.len() >= 2 && parts.iter().any(concept_contains_has_value)
+        }
+        _ => false,
+    })
+}
+
+/// `true` iff [`realize`] can handle `ontology`. Same predicate as
+/// [`classify_supported`] — the realiser reuses the classifier's
+/// program and saturation.
+#[inline]
+#[must_use]
+pub fn realize_supported(ontology: &Ontology) -> bool {
+    crate::input_validation::validate_ontology_references(ontology).is_ok()
+        && realize_supported_validated(ontology)
+}
+
+pub(crate) fn realize_supported_validated(ontology: &Ontology) -> bool {
+    classify_supported_validated(ontology)
+}
+
+/// `true` iff `axiom` is an ABox assertion handled directly by
+/// [`RlProgram::apply_delta_with_cancel`].
+#[inline]
+#[must_use]
+pub fn is_rl_delta_axiom(axiom: &Axiom) -> bool {
+    matches!(
+        axiom,
+        Axiom::ClassAssertion(Concept::Named(_), _)
+            | Axiom::ObjectPropertyAssertion(Role::Atomic(_), _, _)
+    )
+}
+
+/// Per-axiom RL-fast-path support predicate.
+fn is_axiom_supported(axiom: &Axiom) -> bool {
+    if !crate::profile::is_axiom_in_rl(axiom) {
+        return false;
+    }
+    match axiom {
+        Axiom::SubClassOf(lhs, rhs) => {
+            is_concept_supported_sub(lhs) && is_concept_supported_sup(rhs)
+        }
+        Axiom::EquivalentClasses(parts) => parts.iter().all(is_concept_supported_eq),
+        Axiom::DisjointClasses(parts) => parts.iter().all(is_named),
+        Axiom::SubObjectPropertyOf(SubRoleExpression::Role(Role::Atomic(_)), Role::Atomic(_)) => {
+            true
+        }
+        Axiom::SubObjectPropertyOf(SubRoleExpression::Chain(rs), Role::Atomic(_)) => {
+            !rs.is_empty() && rs.iter().all(|r| matches!(r, Role::Atomic(_)))
+        }
+        Axiom::SubObjectPropertyOf(_, _) => false,
+        Axiom::EquivalentObjectProperties(rs) => {
+            rs.len() >= 2 && rs.iter().all(|r| matches!(r, Role::Atomic(_)))
+        }
+        Axiom::InverseObjectProperties(Role::Atomic(_), Role::Atomic(_)) => true,
+        Axiom::InverseObjectProperties(_, _) => false,
+        Axiom::ObjectPropertyDomain(Role::Atomic(_), c) => is_named(c),
+        Axiom::ObjectPropertyRange(Role::Atomic(_), c) => is_named(c),
+        Axiom::ObjectPropertyDomain(_, _) | Axiom::ObjectPropertyRange(_, _) => false,
+        Axiom::TransitiveObjectProperty(Role::Atomic(_))
+        | Axiom::SymmetricObjectProperty(Role::Atomic(_)) => true,
+        Axiom::TransitiveObjectProperty(_) | Axiom::SymmetricObjectProperty(_) => false,
+        Axiom::ClassAssertion(c, _) => is_named(c),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(_), _, _) => true,
+        Axiom::ObjectPropertyAssertion(_, _, _) => false,
+        Axiom::AsymmetricObjectProperty(Role::Atomic(_))
+        | Axiom::IrreflexiveObjectProperty(Role::Atomic(_)) => true,
+        Axiom::AsymmetricObjectProperty(_) | Axiom::IrreflexiveObjectProperty(_) => false,
+        Axiom::DisjointObjectProperties(rs) => {
+            rs.len() >= 2 && rs.iter().all(|r| matches!(r, Role::Atomic(_)))
+        }
+        // Characteristics + assertions requiring sameAs union-find or data
+        // reasoning fall through to QL / SROIQ.
+        Axiom::FunctionalObjectProperty(_)
+        | Axiom::InverseFunctionalObjectProperty(_)
+        | Axiom::ReflexiveObjectProperty(_)
+        | Axiom::NegativeObjectPropertyAssertion(_, _, _)
+        | Axiom::SameIndividual(_)
+        | Axiom::DifferentIndividuals(_)
+        | Axiom::DataPropertyAssertion(..)
+        | Axiom::NegativeDataPropertyAssertion(..)
+        | Axiom::DataPropertyDomain(..)
+        | Axiom::DataPropertyRange(..)
+        | Axiom::FunctionalDataProperty(..)
+        | Axiom::SubDataPropertyOf(..)
+        | Axiom::EquivalentDataProperties(..)
+        | Axiom::DisjointDataProperties(..)
+        | Axiom::DatatypeDefinition(..)
+        | Axiom::HasKey(..)
+        | Axiom::DlSafeRule(..) => false,
+    }
+}
+
+fn is_named(c: &Concept) -> bool {
+    matches!(c, Concept::Named(_))
+}
+
+fn concept_contains_has_value(c: &Concept) -> bool {
+    match c {
+        Concept::Exists(_, inner) => matches!(inner.as_ref(), Concept::Nominal(_)),
+        Concept::And(parts) => parts.iter().any(concept_contains_has_value),
+        _ => false,
+    }
+}
+
+/// SubClassOf LHS — named class, `⊥`, conjunction (`And`), disjunction
+/// (`Or`), `∃R.{a}` (`cls-hv2`), or atomic existential (`∃R.C` / `∃R.⊤`)
+/// built recursively from supported LHS shapes.
+fn is_concept_supported_sub(c: &Concept) -> bool {
+    match c {
+        Concept::Bottom | Concept::Named(_) => true,
+        Concept::And(parts) | Concept::Or(parts) => {
+            !parts.is_empty() && parts.iter().all(is_concept_supported_sub)
+        }
+        Concept::Exists(Role::Atomic(_), inner) => {
+            matches!(inner.as_ref(), Concept::Top | Concept::Nominal(_))
+                || is_concept_supported_sub(inner)
+        }
+        _ => false,
+    }
+}
+
+/// Inner filler of `∀R.<inner>` on the RHS.
+fn is_concept_supported_forall_inner(c: &Concept) -> bool {
+    match c {
+        Concept::Top | Concept::Bottom | Concept::Named(_) => true,
+        Concept::And(parts) => !parts.is_empty() && parts.iter().all(is_concept_supported_forall_inner),
+        Concept::Forall(Role::Atomic(_), inner) => is_concept_supported_forall_inner(inner),
+        _ => false,
+    }
+}
+
+/// SubClassOf RHS — named class, `⊤`, `⊥`, `And`, `∀R.D` (`cls-avf`),
+/// `¬sub` (complement), `∃R.{a}` (`cls-hv1`), or `≤0 R.D` / `≤0 R.⊤`
+/// (`cls-maxc0`).
+fn is_concept_supported_sup(c: &Concept) -> bool {
+    match c {
+        Concept::Top | Concept::Bottom | Concept::Named(_) => true,
+        Concept::And(parts) => !parts.is_empty() && parts.iter().all(is_concept_supported_sup),
+        Concept::Forall(Role::Atomic(_), inner) => is_concept_supported_forall_inner(inner),
+        Concept::Not(inner) => is_concept_supported_sub(inner),
+        Concept::Exists(Role::Atomic(_), inner) => matches!(inner.as_ref(), Concept::Nominal(_)),
+        Concept::AtMost(0, Role::Atomic(_), inner) => {
+            matches!(inner.as_ref(), Concept::Top | Concept::Named(_))
+        }
+        _ => false,
+    }
+}
+
+/// EquivalentClasses bidirectional position — named class, `⊤`, `And` of
+/// named classes, or `∃R.{a}` (emitting both `cls-hv1` and `cls-hv2`).
+fn is_concept_supported_eq(c: &Concept) -> bool {
+    match c {
+        Concept::Named(_) | Concept::Top => true,
+        Concept::And(parts) => !parts.is_empty() && parts.iter().all(is_named),
+        Concept::Exists(Role::Atomic(_), inner) => matches!(inner.as_ref(), Concept::Nominal(_)),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- rules
+
+/// Binary role composition rule: `left(x, y) ∧ right(y, z) → head(x, z)`.
+/// Covers both `prp-trp` (`(R, R) → R`) and binarized `prp-spo2` chains.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct BinaryChainRule {
+    left: RoleName,
+    right: RoleName,
+    head: RoleName,
+}
+
+/// Conjunctive class inclusion rule (`cls-int1`): `∀d ∈ conjuncts. d(x) → head(x)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct IntersectionRule {
+    head: ConceptName,
+    conjuncts: Vec<ConceptName>,
+}
+
+/// Universal restriction rule (`cls-avf`): `class(x) ∧ role(x, y) → target(y)`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct ForallRule {
+    class: ConceptName,
+    role: RoleName,
+    target: ConceptName,
+}
+
+/// Existential LHS rule (`cls-svf1` / `cls-svf2`):
+/// `role(x, y) [∧ filler(y)] → head(x)`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+struct ExistsRule {
+    role: RoleName,
+    filler: Option<ConceptName>,
+    head: ConceptName,
+}
+
+/// Diagnostics and exact public class diffs returned by
+/// [`RlProgram::apply_delta`] / [`RlProgram::apply_delta_with_cancel`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RlDeltaOutcome {
+    /// Live class assertions removed during the D-step (over-deletion).
+    pub overdeleted_class: usize,
+    /// Live role assertions removed during the D-step (over-deletion).
+    pub overdeleted_role: usize,
+    /// Over-deleted class assertions restored during the B-step (1-step re-derivation).
+    pub rederived_class: usize,
+    /// Over-deleted role assertions restored during the B-step (1-step re-derivation).
+    pub rederived_role: usize,
+    /// Net non-synthetic `(class, individual)` memberships gained by this delta.
+    pub net_added_class: Vec<(ConceptName, IndividualName)>,
+    /// Net non-synthetic `(class, individual)` memberships lost by this delta.
+    pub net_removed_class: Vec<(ConceptName, IndividualName)>,
+    /// Inconsistency flag before this delta.
+    pub was_inconsistent: bool,
+    /// Inconsistency flag after this delta.
+    pub now_inconsistent: bool,
+}
+
+// ---------------------------------------------------------------- program
+
+/// Forward-chaining datalog program built from an OWL 2 RL ontology.
+///
+/// Holds the materialised triple / atom store, the asserted
+/// axiom-derived rule data (subClassOf chain, role hierarchy,
+/// transitive / symmetric / inverse roles, intersectionOf
+/// definitions, domain / range), and a saturation flag.
+///
+/// # Layout
+///
+/// - `class_membership: BTreeSet<(ConceptName, IndividualName)>` —
+///   `(C, a)` ⇔ `a` is provably typed `C`. Materialised after
+///   saturation from the indexed hot-path store.
+/// - `role_assertions: BTreeMap<RoleName, BTreeSet<(IndividualName, IndividualName)>>` —
+///   forward index: per-role, the set of `(a, b)` such that `R(a, b)`.
+///   Materialised after saturation from the indexed hot-path store.
+/// - `role_assertions_inverse: BTreeMap<RoleName, BTreeSet<(IndividualName, IndividualName)>>` —
+///   inverse index: per-role, the set of `(b, a)` for the same
+///   underlying assertions.
+/// - `subclass: BTreeSet<(ConceptName, ConceptName)>` — derived
+///   subClassOf hierarchy (transitively closed by `scm-sco`'s
+///   single-pass closure).
+/// - `subprop: BTreeSet<(RoleName, RoleName)>` — derived
+///   subPropertyOf hierarchy (transitively closed by `scm-spo`'s
+///   single-pass closure).
+///
+/// Plus the input rule data (`intersection_def`, `domain`, `range`,
+/// `transitive`, `symmetric`, `inverse`) which seed the saturation
+/// loop.
+///
+/// # Example
+///
+/// ```
+/// use sroiq_tableau::rl::RlProgram;
+/// use sroiq_syntax::{Axiom, Concept, Ontology};
+///
+/// let mut o = Ontology::new();
+/// let a = o.interner_mut().intern_concept("A");
+/// let b = o.interner_mut().intern_concept("B");
+/// let alice = o.interner_mut().intern_individual("alice");
+/// o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+/// o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+///
+/// let mut prog = RlProgram::from_ontology(&o).unwrap();
+/// prog.saturate();
+/// // After saturation, alice is provably typed both A and B.
+/// assert!(prog.has_class_membership(b, alice));
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct RlProgram {
+    /// Public source concepts. Private normalization slots participate in
+    /// saturation but must never escape through hierarchy or realization
+    /// results. Keeping the vocabulary on the program also makes cached
+    /// session projections independent of raw-ID density.
+    public_concept_slots: Vec<bool>,
+
+    /// Named source individuals. Anonymous source individuals remain in every
+    /// saturation index because their facts can derive named consequences or
+    /// inconsistency, but realization projects them out at the public boundary.
+    named_individual_slots: Vec<bool>,
+
+    /// Monotonic counters for program-internal synthetic concepts and roles
+    /// (tagged with `SYNTH_CONCEPT_BIT` / `SYNTH_ROLE_BIT`).
+    next_synth_concept: u32,
+    next_synth_role: u32,
+
+    /// Whether `saturate_with_cancel` has run to fixpoint.
+    saturated: bool,
+
+    // ---- explicit ABox multiplicities (source of truth for DRed/FBF) ----
+    /// Exact multiplicity of explicit `ClassAssertion(C, a)` assertions
+    /// currently live in this program (zero entries are removed).
+    explicit_class: FxMap<(ConceptName, IndividualName), usize>,
+    /// Exact multiplicity of explicit `ObjectPropertyAssertion(R, a, b)`
+    /// assertions currently live in this program (zero entries are removed).
+    explicit_role: FxMap<(RoleName, IndividualName, IndividualName), usize>,
+
+    // ---- materialized (saturated) fact indexes ----
+    /// `saturated_class[C]` = set of individuals provably typed `C`.
+    saturated_class: FxMap<ConceptName, FxSet<IndividualName>>,
+    /// `saturated_class_by_individual[a]` = set of classes `a` belongs to.
+    saturated_class_by_individual: FxMap<IndividualName, FxSet<ConceptName>>,
+    /// Per-role forward adjacency: `saturated_role[R][a] = {b | R(a, b)}`.
+    saturated_role: FxMap<RoleName, RoleAdjacency>,
+    /// Per-role reverse adjacency: `saturated_role_inverse[R][b] = {a | R(a, b)}`.
+    saturated_role_inverse: FxMap<RoleName, RoleAdjacency>,
+
+    // ---- compiled static TBox/RBox rule tables & trigger/reverse indexes ----
+    /// Closed sub → supers adjacency for the subClassOf hierarchy (including
+    /// propositional intersection closure).
+    subclass_supers: FxMap<ConceptName, FxSet<ConceptName>>,
+    /// Reverse index: sup → [sub] (for B-step 1-step re-derivation).
+    subclass_subs: FxMap<ConceptName, Vec<ConceptName>>,
+    /// Closed sub → supers adjacency for the subPropertyOf hierarchy.
+    subprop_supers: FxMap<RoleName, FxSet<RoleName>>,
+    /// Reverse index: sup → [sub] (for B-step 1-step re-derivation).
+    subprop_subs: FxMap<RoleName, Vec<RoleName>>,
+
+    /// Compiled `cls-int1` rules (unified `intersection_def` + `one_way_intersections`).
+    intersection_rules: Vec<IntersectionRule>,
+    intersections_by_conjunct: FxMap<ConceptName, Vec<usize>>,
+    intersections_by_head: FxMap<ConceptName, Vec<usize>>,
+
+    /// Compiled binary role composition rules (`prp-trp` + binarized `prp-spo2`).
+    binary_chain_rules: Vec<BinaryChainRule>,
+    chains_by_left: FxMap<RoleName, Vec<usize>>,
+    chains_by_right: FxMap<RoleName, Vec<usize>>,
+    chains_by_head: FxMap<RoleName, Vec<usize>>,
+
+    /// Compiled `cls-avf` rules (`C ⊑ ∀R.D`).
+    forall_rules: Vec<ForallRule>,
+    forall_by_class: FxMap<ConceptName, Vec<usize>>,
+    forall_by_role: FxMap<RoleName, Vec<usize>>,
+    forall_by_target: FxMap<ConceptName, Vec<usize>>,
+
+    /// Compiled `cls-svf1/2` rules (`∃R.D ⊑ E` / `∃R.⊤ ⊑ E`).
+    exists_rules: Vec<ExistsRule>,
+    exists_by_role: FxMap<RoleName, Vec<usize>>,
+    exists_by_filler: FxMap<ConceptName, Vec<usize>>,
+    exists_by_head: FxMap<ConceptName, Vec<usize>>,
+
+    /// Compiled `prp-inv1/2` symmetric partner map (`P → [Q]`, `Q → [P]`).
+    inverse_partners: FxMap<RoleName, Vec<RoleName>>,
+    /// Reverse domain/range indexes (`C → [R]`) for B-step re-derivation.
+    domain_by_class: FxMap<ConceptName, Vec<RoleName>>,
+    range_by_class: FxMap<ConceptName, Vec<RoleName>>,
+    /// Compiled `cls-hv1` (`C ⊑ ∃R.{a}`) trigger & B-step reverse indexes.
+    hv_rhs_by_class: FxMap<ConceptName, Vec<usize>>,
+    hv_rhs_by_role: FxMap<RoleName, Vec<usize>>,
+    /// Compiled `cls-hv2` (`∃R.{a} ⊑ C`) trigger & B-step reverse indexes.
+    hv_lhs_by_role: FxMap<RoleName, Vec<usize>>,
+    hv_lhs_by_class: FxMap<ConceptName, Vec<usize>>,
+    /// Compiled clash partner indexes for `O(|net_added|)` incremental clash checks.
+    disjoint_partners: FxMap<ConceptName, Vec<ConceptName>>,
+    disjoint_role_partners: FxMap<RoleName, Vec<RoleName>>,
+    maxc0_by_class: FxMap<ConceptName, Vec<usize>>,
+    maxc0_by_role: FxMap<RoleName, Vec<usize>>,
+    maxc0_by_filler: FxMap<ConceptName, Vec<usize>>,
+
+    // ---- input rule data (populated by `from_ontology_validated`) ----
+    /// `(C, [D₁, …, Dₙ])`: `C ≡ D₁ ⊓ … ⊓ Dₙ`.
+    intersection_def: BTreeMap<ConceptName, Vec<ConceptName>>,
+    /// `(R, C)`: `R domain C`.
+    domain: BTreeMap<RoleName, BTreeSet<ConceptName>>,
+    /// `(R, D)`: `R range D`.
+    range: BTreeMap<RoleName, BTreeSet<ConceptName>>,
+    /// Transitive roles.
+    transitive: BTreeSet<RoleName>,
+    /// Symmetric roles.
+    symmetric: BTreeSet<RoleName>,
+    /// `(P, Q)`: `Inv(P, Q)`.
+    inverse: BTreeSet<(RoleName, RoleName)>,
+    /// Concept names asserted `⊑ ⊥`.
+    bottom_classes: BTreeSet<ConceptName>,
+    /// Canonical pairs `(A, B)` (`A < B`) asserted disjoint.
+    disjoint_pairs: BTreeSet<(ConceptName, ConceptName)>,
+    /// One-way intersection inclusions: `D₁ ⊓ … ⊓ Dₙ ⊑ C`.
+    one_way_intersections: BTreeMap<ConceptName, Vec<Vec<ConceptName>>>,
+    /// Raw binarized `prp-spo2` chain rules accumulated during absorption.
+    raw_chain_rules: Vec<BinaryChainRule>,
+    /// Raw `cls-avf` rules accumulated during absorption.
+    raw_forall_rules: Vec<ForallRule>,
+    /// Raw `cls-svf1/2` rules accumulated during absorption.
+    raw_exists_rules: Vec<ExistsRule>,
+    /// Asymmetric roles.
+    asymmetric_roles: BTreeSet<RoleName>,
+    /// Irreflexive roles.
+    irreflexive_roles: BTreeSet<RoleName>,
+    /// Disjoint role pairs `(P, Q)` (`P ≤ Q`).
+    disjoint_role_pairs: BTreeSet<(RoleName, RoleName)>,
+    /// `(C, R, a)`: `C ⊑ ∃R.{a}` (`cls-hv1` ONLY: `C(x) → R(x, a)`).
+    has_value_rhs: Vec<(ConceptName, RoleName, IndividualName)>,
+    /// `(C, R, a)`: `∃R.{a} ⊑ C` (`cls-hv2` ONLY: `R(x, a) → C(x)`).
+    has_value_lhs: Vec<(ConceptName, RoleName, IndividualName)>,
+    /// Public concepts proven unsatisfiable by Stage 3 `ObjectHasValue` witness probing.
+    has_value_unsat: BTreeSet<ConceptName>,
+    /// `(C, R, D)`: `C ⊑ ≤0 R.D` (with `D = None` for `≤0 R.⊤` / `∀R.⊥`).
+    max_cardinality_zero: Vec<(ConceptName, RoleName, Option<ConceptName>)>,
+
+    /// Set after `saturate()` / `apply_delta*()`. `inconsistent` ⇔ a clash holds.
+    inconsistent: bool,
+
+    /// Initial subclass seed (sub → immediate supers).
+    subclass_seed: FxMap<ConceptName, FxSet<ConceptName>>,
+    /// Initial subprop seed (sub → immediate supers).
+    subprop_seed: FxMap<RoleName, FxSet<RoleName>>,
+}
+
+impl RlProgram {
+    /// Build an [`RlProgram`] from `ontology`.
+    ///
+    /// Malformed source references and ontologies outside the supported RL
+    /// classification fragment return
+    /// [`crate::reasoner::ReasonerError::InvalidArgument`].
+    pub fn from_ontology(ontology: &Ontology) -> Result<Self, crate::reasoner::ReasonerError> {
+        crate::input_validation::validate_ontology_references(ontology)?;
+        if !classify_supported_validated(ontology) {
+            return Err(crate::reasoner::ReasonerError::InvalidArgument(
+                "ontology is outside the supported RL program fragment".to_owned(),
+            ));
+        }
+        Ok(Self::from_ontology_validated(ontology))
+    }
+
+    pub(crate) fn from_ontology_validated(ontology: &Ontology) -> Self {
+        let interner = ontology.interner();
+        let public_concept_slots = (0..interner.concept_count())
+            .map(|raw| interner.is_public_concept(ConceptName::from_raw(raw as u32)))
+            .collect();
+        let named_individual_slots = (0..interner.individual_count())
+            .map(|raw| interner.is_named_individual(IndividualName::from_raw(raw as u32)))
+            .collect();
+        let mut prog = Self {
+            public_concept_slots,
+            named_individual_slots,
+            ..Self::default()
+        };
+        for (_, axiom) in ontology.axioms() {
+            match axiom {
+                Axiom::SubClassOf(lhs, rhs) => prog.absorb_subclass(lhs, rhs),
+                Axiom::EquivalentClasses(parts) => {
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    for window in parts.windows(2) {
+                        prog.absorb_subclass(&window[0], &window[1]);
+                    }
+                    if let (Some(first), Some(last)) = (parts.first(), parts.last()) {
+                        prog.absorb_subclass(last, first);
+                    }
+                    prog.absorb_intersection_def(parts);
+                }
+                Axiom::DisjointClasses(parts) => {
+                    for i in 0..parts.len() {
+                        for j in (i + 1)..parts.len() {
+                            if let (Concept::Named(a), Concept::Named(b)) = (&parts[i], &parts[j]) {
+                                prog.add_disjoint_pair(*a, *b);
+                            }
+                        }
+                    }
+                }
+                Axiom::SubObjectPropertyOf(
+                    SubRoleExpression::Role(Role::Atomic(p)),
+                    Role::Atomic(q),
+                ) if p != q => {
+                    prog.add_subprop_seed(*p, *q);
+                }
+                Axiom::SubObjectPropertyOf(SubRoleExpression::Chain(chain), Role::Atomic(q)) => {
+                    prog.absorb_property_chain(chain, *q);
+                }
+                Axiom::EquivalentObjectProperties(rs) => {
+                    if rs.len() < 2 {
+                        continue;
+                    }
+                    let names: Vec<RoleName> = rs
+                        .iter()
+                        .filter_map(|r| match r {
+                            Role::Atomic(n) => Some(*n),
+                            _ => None,
+                        })
+                        .collect();
+                    if names.len() < 2 {
+                        continue;
+                    }
+                    for i in 0..names.len() {
+                        for j in 0..names.len() {
+                            if i == j {
+                                continue;
+                            }
+                            prog.add_subprop_seed(names[i], names[j]);
+                        }
+                    }
+                }
+                Axiom::InverseObjectProperties(Role::Atomic(p), Role::Atomic(q)) => {
+                    let pair = if p <= q { (*p, *q) } else { (*q, *p) };
+                    prog.inverse.insert(pair);
+                }
+                Axiom::ObjectPropertyDomain(Role::Atomic(r), Concept::Named(c)) => {
+                    prog.domain.entry(*r).or_default().insert(*c);
+                }
+                Axiom::ObjectPropertyRange(Role::Atomic(r), Concept::Named(c)) => {
+                    prog.range.entry(*r).or_default().insert(*c);
+                }
+                Axiom::TransitiveObjectProperty(Role::Atomic(r)) => {
+                    prog.transitive.insert(*r);
+                }
+                Axiom::SymmetricObjectProperty(Role::Atomic(r)) => {
+                    prog.symmetric.insert(*r);
+                }
+                Axiom::AsymmetricObjectProperty(Role::Atomic(r)) => {
+                    prog.asymmetric_roles.insert(*r);
+                }
+                Axiom::IrreflexiveObjectProperty(Role::Atomic(r)) => {
+                    prog.irreflexive_roles.insert(*r);
+                }
+                Axiom::DisjointObjectProperties(rs) => {
+                    let names: Vec<RoleName> = rs
+                        .iter()
+                        .filter_map(|r| match r {
+                            Role::Atomic(n) => Some(*n),
+                            _ => None,
+                        })
+                        .collect();
+                    for i in 0..names.len() {
+                        for j in (i + 1)..names.len() {
+                            let pair = if names[i] <= names[j] {
+                                (names[i], names[j])
+                            } else {
+                                (names[j], names[i])
+                            };
+                            prog.disjoint_role_pairs.insert(pair);
+                        }
+                    }
+                }
+                Axiom::ClassAssertion(Concept::Named(c), ind) => {
+                    *prog.explicit_class.entry((*c, *ind)).or_default() += 1;
+                }
+                Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
+                    *prog.explicit_role.entry((*r, *a, *b)).or_default() += 1;
+                }
+                _ => {
+                    // Unsupported shapes — gated upstream by `classify_supported`.
+                }
+            }
+        }
+        prog
+    }
+
+    fn mint_synth_concept(&mut self) -> ConceptName {
+        let id = self.next_synth_concept;
+        self.next_synth_concept = self
+            .next_synth_concept
+            .checked_add(1)
+            .expect("synthetic concept counter overflow");
+        ConceptName::from_raw(SYNTH_CONCEPT_BIT | id)
+    }
+
+    fn mint_synth_role(&mut self) -> RoleName {
+        let id = self.next_synth_role;
+        self.next_synth_role = self
+            .next_synth_role
+            .checked_add(1)
+            .expect("synthetic role counter overflow");
+        RoleName::from_raw(SYNTH_ROLE_BIT | id)
+    }
+
+    fn add_disjoint_pair(&mut self, a: ConceptName, b: ConceptName) {
+        if a == b {
+            self.bottom_classes.insert(a);
+        } else {
+            let pair = if a < b { (a, b) } else { (b, a) };
+            self.disjoint_pairs.insert(pair);
+        }
+    }
+
+    /// Binarize an atomic property chain `R₁ ◦ … ◦ Rₖ ⊑ head` (`prp-spo2`).
+    fn absorb_property_chain(&mut self, chain: &[Role], head: RoleName) {
+        let roles: Vec<RoleName> = chain
+            .iter()
+            .filter_map(|r| match r {
+                Role::Atomic(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        if roles.len() != chain.len() || roles.is_empty() {
+            return;
+        }
+        if roles.len() == 1 {
+            self.add_subprop_seed(roles[0], head);
+            return;
+        }
+        let mut acc = roles[0];
+        for &next in &roles[1..roles.len() - 1] {
+            let aux = self.mint_synth_role();
+            self.raw_chain_rules.push(BinaryChainRule {
+                left: acc,
+                right: next,
+                head: aux,
+            });
+            acc = aux;
+        }
+        self.raw_chain_rules.push(BinaryChainRule {
+            left: acc,
+            right: roles[roles.len() - 1],
+            head,
+        });
+    }
+
+    /// Materialize an arbitrary supported LHS concept expression into a single
+    /// `ConceptName`, minting internal synthetic concepts for compound sub-parts
+    /// (`And`, `Or`, `Exists`). Returns `None` iff `lhs` simplifies to `⊥`.
+    fn materialize_sub_concept(&mut self, lhs: &Concept) -> Option<ConceptName> {
+        match lhs {
+            Concept::Bottom => None,
+            Concept::Named(c) => Some(*c),
+            Concept::Or(parts) => {
+                let mut materialized = Vec::with_capacity(parts.len());
+                for p in parts {
+                    if let Some(name) = self.materialize_sub_concept(p) {
+                        materialized.push(name);
+                    }
+                }
+                materialized.sort_unstable();
+                materialized.dedup();
+                match materialized.len() {
+                    0 => None,
+                    1 => Some(materialized[0]),
+                    _ => {
+                        let u = self.mint_synth_concept();
+                        for name in materialized {
+                            self.subclass_seed.entry(name).or_default().insert(u);
+                        }
+                        Some(u)
+                    }
+                }
+            }
+            Concept::And(parts) => {
+                let mut conjuncts = Vec::with_capacity(parts.len());
+                for p in parts {
+                    let name = self.materialize_sub_concept(p)?;
+                    conjuncts.push(name);
+                }
+                conjuncts.sort_unstable();
+                conjuncts.dedup();
+                match conjuncts.len() {
+                    0 => None,
+                    1 => Some(conjuncts[0]),
+                    _ => {
+                        let u = self.mint_synth_concept();
+                        self.one_way_intersections
+                            .entry(u)
+                            .or_default()
+                            .push(conjuncts);
+                        Some(u)
+                    }
+                }
+            }
+            Concept::Exists(Role::Atomic(r), inner) => {
+                if let Concept::Nominal(a) = inner.as_ref() {
+                    let u = self.mint_synth_concept();
+                    self.has_value_lhs.push((u, *r, *a));
+                    return Some(u);
+                }
+                let filler = if matches!(inner.as_ref(), Concept::Top) {
+                    None
+                } else {
+                    Some(self.materialize_sub_concept(inner)?)
+                };
+                let u = self.mint_synth_concept();
+                self.raw_exists_rules.push(ExistsRule {
+                    role: *r,
+                    filler,
+                    head: u,
+                });
+                Some(u)
+            }
+            _ => None,
+        }
+    }
+
+    /// Absorb `lhs_name ⊑ ∀r.inner` (`cls-avf`), splitting nested `And` and
+    /// nested `Forall` cleanly.
+    fn absorb_forall(&mut self, lhs_name: ConceptName, r: RoleName, inner: &Concept) {
+        match inner {
+            Concept::Top => {}
+            Concept::Bottom => {
+                self.max_cardinality_zero.push((lhs_name, r, None));
+            }
+            Concept::Named(d) => {
+                self.raw_forall_rules.push(ForallRule {
+                    class: lhs_name,
+                    role: r,
+                    target: *d,
+                });
+            }
+            Concept::And(parts) => {
+                for part in parts {
+                    self.absorb_forall(lhs_name, r, part);
+                }
+            }
+            Concept::Forall(Role::Atomic(r2), inner2) => {
+                let aux = self.mint_synth_concept();
+                self.raw_forall_rules.push(ForallRule {
+                    class: lhs_name,
+                    role: r,
+                    target: aux,
+                });
+                self.absorb_forall(aux, *r2, inner2);
+            }
+            _ => {}
+        }
+    }
+
+    /// Absorb a `SubClassOf(lhs, rhs)` axiom into the program's rule tables.
+    fn absorb_subclass(&mut self, lhs: &Concept, rhs: &Concept) {
+        if matches!(lhs, Concept::Bottom) || matches!(rhs, Concept::Top) {
+            return;
+        }
+        // Split LHS disjunction: (A ⊔ B) ⊑ C ↦ A ⊑ C and B ⊑ C.
+        if let Concept::Or(lhs_parts) = lhs {
+            for part in lhs_parts {
+                self.absorb_subclass(part, rhs);
+            }
+            return;
+        }
+        // Split RHS conjunction: A ⊑ (B ⊓ C) ↦ A ⊑ B and A ⊑ C.
+        if let Concept::And(rhs_parts) = rhs {
+            for part in rhs_parts {
+                self.absorb_subclass(lhs, part);
+            }
+            return;
+        }
+        // RHS complement: A ⊑ ¬B ↦ (A ⊓ B) ⊑ ⊥.
+        if let Concept::Not(inner) = rhs {
+            let combined = Concept::and([lhs.clone(), (**inner).clone()]);
+            self.absorb_subclass(&combined, &Concept::Bottom);
+            return;
+        }
+        // Direct fast-path for `∃R.{a} ⊑ C` (`cls-hv2`), `∃R.D ⊑ C` (`cls-svf1`),
+        // and `∃R.⊤ ⊑ C` (`cls-svf2`) without minting an extra synthetic class.
+        if let (Concept::Exists(Role::Atomic(r), inner), Concept::Named(head)) = (lhs, rhs) {
+            if let Concept::Nominal(a) = inner.as_ref() {
+                self.has_value_lhs.push((*head, *r, *a));
+                return;
+            }
+            let filler = if matches!(inner.as_ref(), Concept::Top) {
+                None
+            } else {
+                let Some(f) = self.materialize_sub_concept(inner) else {
+                    return;
+                };
+                Some(f)
+            };
+            self.raw_exists_rules.push(ExistsRule {
+                role: *r,
+                filler,
+                head: *head,
+            });
+            return;
+        }
+        // Direct fast-path for `D₁ ⊓ … ⊓ Dₙ ⊑ C` where C is named.
+        if let (Concept::And(lhs_parts), Concept::Named(head)) = (lhs, rhs) {
+            let mut conjuncts = Vec::with_capacity(lhs_parts.len());
+            for p in lhs_parts {
+                let Some(name) = self.materialize_sub_concept(p) else {
+                    return;
+                };
+                conjuncts.push(name);
+            }
+            conjuncts.sort_unstable();
+            conjuncts.dedup();
+            match conjuncts.len() {
+                0 => {}
+                1 => {
+                    if conjuncts[0] != *head {
+                        self.subclass_seed
+                            .entry(conjuncts[0])
+                            .or_default()
+                            .insert(*head);
+                    }
+                }
+                _ => {
+                    self.one_way_intersections
+                        .entry(*head)
+                        .or_default()
+                        .push(conjuncts);
+                }
+            }
+            return;
+        }
+        // Special-case binary named conjunction to `⊥`: emit `disjoint_pairs`
+        // directly so TBox unsatisfiability checks stay O(1) without synthetics.
+        if matches!(rhs, Concept::Bottom)
+            && let Concept::And(parts) = lhs
+            && parts.len() == 2
+            && let (Concept::Named(a), Concept::Named(b)) = (&parts[0], &parts[1])
+        {
+            self.add_disjoint_pair(*a, *b);
+            return;
+        }
+
+        // General path: materialize LHS to a single ConceptName, then dispatch RHS.
+        let Some(lhs_name) = self.materialize_sub_concept(lhs) else {
+            return;
+        };
+        match rhs {
+            Concept::Bottom => {
+                self.bottom_classes.insert(lhs_name);
+            }
+            Concept::Named(b) => {
+                if lhs_name != *b {
+                    self.subclass_seed.entry(lhs_name).or_default().insert(*b);
+                }
+            }
+            Concept::Forall(Role::Atomic(r), inner) => {
+                self.absorb_forall(lhs_name, *r, inner);
+            }
+            Concept::Exists(Role::Atomic(r), inner) => {
+                if let Concept::Nominal(a) = inner.as_ref() {
+                    self.has_value_rhs.push((lhs_name, *r, *a));
+                }
+            }
+            Concept::AtMost(0, Role::Atomic(r), inner) => match inner.as_ref() {
+                Concept::Top => self.max_cardinality_zero.push((lhs_name, *r, None)),
+                Concept::Named(d) => self.max_cardinality_zero.push((lhs_name, *r, Some(*d))),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Record a `C ≡ D₁ ⊓ … ⊓ Dₙ` definition iff `parts` matches
+    /// that shape (one named class, one `And` of named classes).
+    fn absorb_intersection_def(&mut self, parts: &[Concept]) {
+        let mut name: Option<ConceptName> = None;
+        let mut and_parts: Option<Vec<ConceptName>> = None;
+        for part in parts {
+            match part {
+                Concept::Named(n) if name.is_none() => name = Some(*n),
+                Concept::And(items) if and_parts.is_none() => {
+                    let names: Vec<ConceptName> = items
+                        .iter()
+                        .filter_map(|p| match p {
+                            Concept::Named(n) => Some(*n),
+                            _ => None,
+                        })
+                        .collect();
+                    if names.len() == items.len() && !names.is_empty() {
+                        and_parts = Some(names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(n), Some(mut items)) = (name, and_parts) {
+            items.sort_unstable();
+            items.dedup();
+            self.intersection_def.entry(n).or_insert(items);
+        }
+    }
+
+    /// Insert one immediate-super edge into the subprop seed (sub → sup).
+    fn add_subprop_seed(&mut self, sub: RoleName, sup: RoleName) {
+        if sub == sup {
+            return;
+        }
+        self.subprop_seed.entry(sub).or_default().insert(sup);
+    }
+
+    /// `true` iff [`Self::saturate`] / [`Self::saturate_with_cancel`] has run.
+    #[must_use]
+    pub fn is_saturated(&self) -> bool {
+        self.saturated
+    }
+
+    /// Exact multiplicity of explicit `ClassAssertion(c, a)` currently live.
+    #[must_use]
+    pub fn explicit_class_count(&self, c: ConceptName, a: IndividualName) -> usize {
+        self.explicit_class.get(&(c, a)).copied().unwrap_or(0)
+    }
+
+    /// Exact multiplicity of explicit `ObjectPropertyAssertion(r, a, b)` currently live.
+    #[must_use]
+    pub fn explicit_role_count(
+        &self,
+        r: RoleName,
+        a: IndividualName,
+        b: IndividualName,
+    ) -> usize {
+        self.explicit_role.get(&(r, a, b)).copied().unwrap_or(0)
+    }
+
+    /// `true` iff `ind` is a named source individual (not an anonymous blank node).
+    #[inline]
+    #[must_use]
+    pub fn is_named_individual(&self, ind: IndividualName) -> bool {
+        self.named_individual_slots
+            .get(ind.as_u32() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Borrow the saturated class set for individual `ind`, if non-empty.
+    #[must_use]
+    pub fn saturated_classes_for(&self, ind: IndividualName) -> Option<&FxSet<ConceptName>> {
+        self.saturated_class_by_individual.get(&ind)
+    }
+
+    /// Run the rule saturation to fixpoint. Idempotent — calling
+    /// twice has no effect.
+    pub fn saturate(&mut self) {
+        self.saturate_with_cancel(None)
+            .expect("infallible without a cancel token");
+    }
+
+    /// Stage 1: compile static TBox / RBox hierarchies and forward/reverse
+    /// rule trigger indexes once per program.
+    fn compile_static_rules(&mut self) {
+        // 1. Collect & deduplicate `cls-int1` rules (`intersection_def` + `one_way_intersections`).
+        self.intersection_rules.clear();
+        self.intersections_by_conjunct.clear();
+        self.intersections_by_head.clear();
+        let mut seen_int: FxSet<(ConceptName, Vec<ConceptName>)> = FxSet::default();
+        for (&head, conjuncts) in &self.intersection_def {
+            if conjuncts.is_empty() {
+                continue;
+            }
+            let mut norm = conjuncts.clone();
+            norm.sort_unstable();
+            norm.dedup();
+            if seen_int.insert((head, norm.clone())) {
+                let idx = self.intersection_rules.len();
+                for &d in &norm {
+                    self.intersections_by_conjunct.entry(d).or_default().push(idx);
+                }
+                self.intersections_by_head.entry(head).or_default().push(idx);
+                self.intersection_rules.push(IntersectionRule {
+                    head,
+                    conjuncts: norm,
+                });
+            }
+        }
+        for (&head, defs) in &self.one_way_intersections {
+            for conjuncts in defs {
+                if conjuncts.is_empty() {
+                    continue;
+                }
+                let mut norm = conjuncts.clone();
+                norm.sort_unstable();
+                norm.dedup();
+                if seen_int.insert((head, norm.clone())) {
+                    let idx = self.intersection_rules.len();
+                    for &d in &norm {
+                        self.intersections_by_conjunct.entry(d).or_default().push(idx);
+                    }
+                    self.intersections_by_head.entry(head).or_default().push(idx);
+                    self.intersection_rules.push(IntersectionRule {
+                        head,
+                        conjuncts: norm,
+                    });
+                }
+            }
+        }
+
+        // 2. Single-pass transitive closure of subClassOf + propositional intersection closure.
+        let mut subclass_supers = transitive_closure(&self.subclass_seed);
+        if !self.intersection_rules.is_empty() {
+            let sources: Vec<ConceptName> = subclass_supers.keys().copied().collect();
+            for start in sources {
+                let mut closed: FxSet<ConceptName> = FxSet::default();
+                let mut queue: VecDeque<ConceptName> = VecDeque::new();
+                closed.insert(start);
+                queue.push_back(start);
+                if let Some(sups) = subclass_supers.get(&start) {
+                    for &s in sups {
+                        if closed.insert(s) {
+                            queue.push_back(s);
+                        }
+                    }
+                }
+                while let Some(c) = queue.pop_front() {
+                    if let Some(sups) = subclass_supers.get(&c) {
+                        for &s in sups {
+                            if closed.insert(s) {
+                                queue.push_back(s);
+                            }
+                        }
+                    }
+                    if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c) {
+                        for &idx in rule_idxs {
+                            let rule = &self.intersection_rules[idx];
+                            if !closed.contains(&rule.head)
+                                && rule.conjuncts.iter().all(|d| closed.contains(d))
+                            {
+                                closed.insert(rule.head);
+                                queue.push_back(rule.head);
+                            }
+                        }
+                    }
+                }
+                closed.swap_remove(&start);
+                if !closed.is_empty() {
+                    subclass_supers.insert(start, closed);
+                }
+            }
+        }
+        self.subclass_subs.clear();
+        for (&sub, sups) in &subclass_supers {
+            for &sup in sups {
+                self.subclass_subs.entry(sup).or_default().push(sub);
+            }
+        }
+        self.subclass_supers = subclass_supers;
+
+        // 3. Single-pass transitive closure of subPropertyOf + reverse index.
+        let subprop_supers = transitive_closure(&self.subprop_seed);
+        self.subprop_subs.clear();
+        for (&sub, sups) in &subprop_supers {
+            for &sup in sups {
+                self.subprop_subs.entry(sup).or_default().push(sub);
+            }
+        }
+        self.subprop_supers = subprop_supers;
+
+        // 4. Unified binary chain rules (`prp-trp` + binarized `prp-spo2`).
+        self.binary_chain_rules.clear();
+        self.chains_by_left.clear();
+        self.chains_by_right.clear();
+        self.chains_by_head.clear();
+        let mut seen_chains: FxSet<BinaryChainRule> = FxSet::default();
+        for &r in &self.transitive {
+            let rule = BinaryChainRule {
+                left: r,
+                right: r,
+                head: r,
+            };
+            if seen_chains.insert(rule) {
+                let idx = self.binary_chain_rules.len();
+                self.chains_by_left.entry(rule.left).or_default().push(idx);
+                self.chains_by_right.entry(rule.right).or_default().push(idx);
+                self.chains_by_head.entry(rule.head).or_default().push(idx);
+                self.binary_chain_rules.push(rule);
+            }
+        }
+        for &rule in &self.raw_chain_rules {
+            if seen_chains.insert(rule) {
+                let idx = self.binary_chain_rules.len();
+                self.chains_by_left.entry(rule.left).or_default().push(idx);
+                self.chains_by_right.entry(rule.right).or_default().push(idx);
+                self.chains_by_head.entry(rule.head).or_default().push(idx);
+                self.binary_chain_rules.push(rule);
+            }
+        }
+
+        // 5. `cls-avf` trigger indexes.
+        self.forall_rules.clear();
+        self.forall_by_class.clear();
+        self.forall_by_role.clear();
+        self.forall_by_target.clear();
+        let mut seen_forall: FxSet<ForallRule> = FxSet::default();
+        for &rule in &self.raw_forall_rules {
+            if seen_forall.insert(rule) {
+                let idx = self.forall_rules.len();
+                self.forall_by_class.entry(rule.class).or_default().push(idx);
+                self.forall_by_role.entry(rule.role).or_default().push(idx);
+                self.forall_by_target.entry(rule.target).or_default().push(idx);
+                self.forall_rules.push(rule);
+            }
+        }
+
+        // 6. `cls-svf1/2` trigger indexes.
+        self.exists_rules.clear();
+        self.exists_by_role.clear();
+        self.exists_by_filler.clear();
+        self.exists_by_head.clear();
+        let mut seen_exists: FxSet<ExistsRule> = FxSet::default();
+        for &rule in &self.raw_exists_rules {
+            if seen_exists.insert(rule) {
+                let idx = self.exists_rules.len();
+                self.exists_by_role.entry(rule.role).or_default().push(idx);
+                if let Some(f) = rule.filler {
+                    self.exists_by_filler.entry(f).or_default().push(idx);
+                }
+                self.exists_by_head.entry(rule.head).or_default().push(idx);
+                self.exists_rules.push(rule);
+            }
+        }
+
+        // 7. Inverse partner map, reverse domain/range, hasValue, and clash partner indexes.
+        self.inverse_partners.clear();
+        for &(p, q) in &self.inverse {
+            let p_list = self.inverse_partners.entry(p).or_default();
+            if !p_list.contains(&q) {
+                p_list.push(q);
+            }
+            let q_list = self.inverse_partners.entry(q).or_default();
+            if !q_list.contains(&p) {
+                q_list.push(p);
+            }
+        }
+        self.domain_by_class.clear();
+        for (&r, doms) in &self.domain {
+            for &c in doms {
+                self.domain_by_class.entry(c).or_default().push(r);
+            }
+        }
+        self.range_by_class.clear();
+        for (&r, rngs) in &self.range {
+            for &d in rngs {
+                self.range_by_class.entry(d).or_default().push(r);
+            }
+        }
+        self.hv_rhs_by_class.clear();
+        self.hv_rhs_by_role.clear();
+        for (idx, &(c, r, _)) in self.has_value_rhs.iter().enumerate() {
+            self.hv_rhs_by_class.entry(c).or_default().push(idx);
+            self.hv_rhs_by_role.entry(r).or_default().push(idx);
+        }
+        self.hv_lhs_by_role.clear();
+        self.hv_lhs_by_class.clear();
+        for (idx, &(c, r, _)) in self.has_value_lhs.iter().enumerate() {
+            self.hv_lhs_by_role.entry(r).or_default().push(idx);
+            self.hv_lhs_by_class.entry(c).or_default().push(idx);
+        }
+        self.disjoint_partners.clear();
+        for &(a, b) in &self.disjoint_pairs {
+            self.disjoint_partners.entry(a).or_default().push(b);
+            self.disjoint_partners.entry(b).or_default().push(a);
+        }
+        self.disjoint_role_partners.clear();
+        for &(p, q) in &self.disjoint_role_pairs {
+            self.disjoint_role_partners.entry(p).or_default().push(q);
+            if p != q {
+                self.disjoint_role_partners.entry(q).or_default().push(p);
+            }
+        }
+        self.maxc0_by_class.clear();
+        self.maxc0_by_role.clear();
+        self.maxc0_by_filler.clear();
+        for (idx, &(c, r, d)) in self.max_cardinality_zero.iter().enumerate() {
+            self.maxc0_by_class.entry(c).or_default().push(idx);
+            self.maxc0_by_role.entry(r).or_default().push(idx);
+            if let Some(d_name) = d {
+                self.maxc0_by_filler.entry(d_name).or_default().push(idx);
+            }
+        }
+    }
+
+    /// Insert `C(a)` into the live materialized store. Returns `true` iff novel.
+    #[inline]
+    fn insert_class_live(&mut self, c: ConceptName, a: IndividualName) -> bool {
+        let novel = self.saturated_class.entry(c).or_default().insert(a);
+        if novel {
+            self.saturated_class_by_individual
+                .entry(a)
+                .or_default()
+                .insert(c);
+        }
+        novel
+    }
+
+    /// Remove `C(a)` from the live materialized store. Returns `true` iff present.
+    #[inline]
+    fn remove_class_live(&mut self, c: ConceptName, a: IndividualName) -> bool {
+        let removed = if let Some(inds) = self.saturated_class.get_mut(&c) {
+            let r = inds.swap_remove(&a);
+            if inds.is_empty() {
+                self.saturated_class.swap_remove(&c);
+            }
+            r
+        } else {
+            false
+        };
+        if removed && let Some(classes) = self.saturated_class_by_individual.get_mut(&a) {
+            classes.swap_remove(&c);
+            if classes.is_empty() {
+                self.saturated_class_by_individual.swap_remove(&a);
+            }
+        }
+        removed
+    }
+
+    /// Insert `R(a, b)` into the live materialized store. Returns `true` iff novel.
+    #[inline]
+    fn insert_role_live(&mut self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
+        let novel = self.saturated_role.entry(r).or_default().insert(a, b);
+        if novel {
+            self.saturated_role_inverse
+                .entry(r)
+                .or_default()
+                .insert(b, a);
+        }
+        novel
+    }
+
+    /// Remove `R(a, b)` from the live materialized store. Returns `true` iff present.
+    #[inline]
+    fn remove_role_live(&mut self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
+        let removed = if let Some(adj) = self.saturated_role.get_mut(&r) {
+            let rem = adj.remove(a, b);
+            if adj.forward.is_empty() {
+                self.saturated_role.swap_remove(&r);
+            }
+            rem
+        } else {
+            false
+        };
+        if removed && let Some(inv) = self.saturated_role_inverse.get_mut(&r) {
+            inv.remove(b, a);
+            if inv.forward.is_empty() {
+                self.saturated_role_inverse.swap_remove(&r);
+            }
+        }
+        removed
+    }
+
+    /// True semi-naive forward saturation loop over pending delta queues.
+    /// Every tuple in `pending_class` / `pending_role` must already be present
+    /// in `self.saturated_*` before popping.
+    fn saturate_queues(
+        &mut self,
+        pending_class: &mut VecDeque<(ConceptName, IndividualName)>,
+        pending_role: &mut VecDeque<(RoleName, IndividualName, IndividualName)>,
+        mut record_class: Option<&mut FxSet<(ConceptName, IndividualName)>>,
+        mut record_role: Option<&mut FxSet<(RoleName, IndividualName, IndividualName)>>,
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<(), crate::cancel::Cancelled> {
+        let mut emit_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut emit_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut steps: u64 = 0;
+
+        while !pending_class.is_empty() || !pending_role.is_empty() {
+            while let Some((c, a)) = pending_class.pop_front() {
+                if steps & 255 == 0 {
+                    check_cancel(cancel)?;
+                }
+                steps += 1;
+
+                emit_class.clear();
+                emit_role.clear();
+                self.collect_class_forward_consequences(c, a, &mut emit_class, &mut emit_role);
+
+                for &(nc, na) in &emit_class {
+                    if self.insert_class_live(nc, na) {
+                        pending_class.push_back((nc, na));
+                        if let Some(rec) = record_class.as_deref_mut() {
+                            rec.insert((nc, na));
+                        }
+                    }
+                }
+                for &(nr, na, nb) in &emit_role {
+                    if self.insert_role_live(nr, na, nb) {
+                        pending_role.push_back((nr, na, nb));
+                        if let Some(rec) = record_role.as_deref_mut() {
+                            rec.insert((nr, na, nb));
+                        }
+                    }
+                }
+            }
+
+            while let Some((r, a, b)) = pending_role.pop_front() {
+                if steps & 255 == 0 {
+                    check_cancel(cancel)?;
+                }
+                steps += 1;
+
+                emit_class.clear();
+                emit_role.clear();
+                self.collect_role_forward_consequences(r, a, b, &mut emit_class, &mut emit_role);
+
+                for &(nc, na) in &emit_class {
+                    if self.insert_class_live(nc, na) {
+                        pending_class.push_back((nc, na));
+                        if let Some(rec) = record_class.as_deref_mut() {
+                            rec.insert((nc, na));
+                        }
+                    }
+                }
+                for &(nr, na, nb) in &emit_role {
+                    if self.insert_role_live(nr, na, nb) {
+                        pending_role.push_back((nr, na, nb));
+                        if let Some(rec) = record_role.as_deref_mut() {
+                            rec.insert((nr, na, nb));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect all immediate consequences of class fact `c(a)` against the live store.
+    fn collect_class_forward_consequences(
+        &self,
+        c: ConceptName,
+        a: IndividualName,
+        emit_class: &mut Vec<(ConceptName, IndividualName)>,
+        emit_role: &mut Vec<(RoleName, IndividualName, IndividualName)>,
+    ) {
+        // 1. `cax-sco`: (C ⊑ D) ∧ C(a) → D(a).
+        if let Some(sups) = self.subclass_supers.get(&c) {
+            for &d in sups {
+                emit_class.push((d, a));
+            }
+        }
+        // 2. `cls-int1`: Inter(H, [D₁, …, Dₙ]) ∧ ∀i. Dᵢ(a) → H(a).
+        if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c)
+            && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
+        {
+            for &idx in rule_idxs {
+                let rule = &self.intersection_rules[idx];
+                if !a_classes.contains(&rule.head)
+                    && rule.conjuncts.iter().all(|d| a_classes.contains(d))
+                {
+                    emit_class.push((rule.head, a));
+                }
+            }
+        }
+        // 3. `cls-hv1`: (C ⊑ ∃R.{val}) ∧ C(a) → R(a, val).
+        if let Some(hv_idxs) = self.hv_rhs_by_class.get(&c) {
+            for &idx in hv_idxs {
+                let (_, r, val) = self.has_value_rhs[idx];
+                emit_role.push((r, a, val));
+            }
+        }
+        // 4. `cls-avf`: (C ⊑ ∀R.D) ∧ C(a) ∧ R(a, y) → D(y).
+        if let Some(fa_idxs) = self.forall_by_class.get(&c) {
+            for &idx in fa_idxs {
+                let rule = self.forall_rules[idx];
+                if let Some(succs) = self
+                    .saturated_role
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                {
+                    for &y in succs {
+                        emit_class.push((rule.target, y));
+                    }
+                }
+            }
+        }
+        // 5. `cls-svf1`: (∃R.C ⊑ E) ∧ R(u, a) ∧ C(a) → E(u).
+        if let Some(ex_idxs) = self.exists_by_filler.get(&c) {
+            for &idx in ex_idxs {
+                let rule = self.exists_rules[idx];
+                if let Some(preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                {
+                    for &u in preds {
+                        emit_class.push((rule.head, u));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collect all immediate consequences of role fact `r(a, b)` against the live store.
+    fn collect_role_forward_consequences(
+        &self,
+        r: RoleName,
+        a: IndividualName,
+        b: IndividualName,
+        emit_class: &mut Vec<(ConceptName, IndividualName)>,
+        emit_role: &mut Vec<(RoleName, IndividualName, IndividualName)>,
+    ) {
+        // 1. `prp-dom`: (R domain C) ∧ R(a, b) → C(a).
+        if let Some(doms) = self.domain.get(&r) {
+            for &c in doms {
+                emit_class.push((c, a));
+            }
+        }
+        // 2. `prp-rng`: (R range D) ∧ R(a, b) → D(b).
+        if let Some(rngs) = self.range.get(&r) {
+            for &d in rngs {
+                emit_class.push((d, b));
+            }
+        }
+        // 3. `prp-spo1`: (R ⊑ Q) ∧ R(a, b) → Q(a, b).
+        if let Some(sups) = self.subprop_supers.get(&r) {
+            for &q in sups {
+                emit_role.push((q, a, b));
+            }
+        }
+        // 4. `prp-symp`: Sym(R) ∧ R(a, b) → R(b, a).
+        if self.symmetric.contains(&r) {
+            emit_role.push((r, b, a));
+        }
+        // 5. `prp-inv1/2`: Inv(R, Q) ∧ R(a, b) → Q(b, a).
+        if let Some(partners) = self.inverse_partners.get(&r) {
+            for &q in partners {
+                emit_role.push((q, b, a));
+            }
+        }
+        // 6. `prp-trp` + `prp-spo2`: binary role composition.
+        if let Some(chain_idxs) = self.chains_by_left.get(&r) {
+            for &idx in chain_idxs {
+                let rule = self.binary_chain_rules[idx];
+                if let Some(succs) = self
+                    .saturated_role
+                    .get(&rule.right)
+                    .and_then(|adj| adj.forward.get(&b))
+                {
+                    for &z in succs {
+                        emit_role.push((rule.head, a, z));
+                    }
+                }
+            }
+        }
+        if let Some(chain_idxs) = self.chains_by_right.get(&r) {
+            for &idx in chain_idxs {
+                let rule = self.binary_chain_rules[idx];
+                if let Some(preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.left)
+                    .and_then(|adj| adj.forward.get(&a))
+                {
+                    for &u in preds {
+                        emit_role.push((rule.head, u, b));
+                    }
+                }
+            }
+        }
+        // 7. `cls-hv2`: (∃R.{val} ⊑ C) ∧ R(a, val) → C(a).
+        if let Some(hv_idxs) = self.hv_lhs_by_role.get(&r) {
+            for &idx in hv_idxs {
+                let (c, _, val) = self.has_value_lhs[idx];
+                if b == val {
+                    emit_class.push((c, a));
+                }
+            }
+        }
+        // 8. `cls-avf`: (C ⊑ ∀R.D) ∧ C(a) ∧ R(a, b) → D(b).
+        if let Some(fa_idxs) = self.forall_by_role.get(&r)
+            && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
+        {
+            for &idx in fa_idxs {
+                let rule = self.forall_rules[idx];
+                if a_classes.contains(&rule.class) {
+                    emit_class.push((rule.target, b));
+                }
+            }
+        }
+        // 9. `cls-svf1/2`: (∃R.F ⊑ E) ∧ R(a, b) [∧ F(b)] → E(a).
+        if let Some(ex_idxs) = self.exists_by_role.get(&r) {
+            let b_classes = self.saturated_class_by_individual.get(&b);
+            for &idx in ex_idxs {
+                let rule = self.exists_rules[idx];
+                let filler_ok = match rule.filler {
+                    None => true,
+                    Some(f) => b_classes.is_some_and(|set| set.contains(&f)),
+                };
+                if filler_ok {
+                    emit_class.push((rule.head, a));
+                }
+            }
+        }
+    }
+
+    /// Cancellation-aware RL fixpoint.
+    ///
+    /// 1. **Stage 1**: Compiles closed `subClassOf` (including propositional
+    ///    intersection closure), closed `subPropertyOf`, and all forward /
+    ///    reverse rule trigger indexes.
+    /// 2. **Stage 2**: Seeds all explicit ABox facts into the live store and
+    ///    runs the true semi-naive delta loop to fixpoint, followed by clash
+    ///    detection.
+    pub fn saturate_with_cancel(
+        &mut self,
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<(), crate::cancel::Cancelled> {
+        check_cancel(cancel)?;
+        if self.saturated {
+            return Ok(());
+        }
+
+        // Stage 1: static TBox / RBox rule compilation.
+        self.compile_static_rules();
+        check_cancel(cancel)?;
+
+        // Stage 2: seed live store & pending queues from explicit ABox facts.
+        let mut pending_class: VecDeque<(ConceptName, IndividualName)> =
+            VecDeque::with_capacity(self.explicit_class.len());
+        let mut pending_role: VecDeque<(RoleName, IndividualName, IndividualName)> =
+            VecDeque::with_capacity(self.explicit_role.len());
+
+        let initial_class: Vec<(ConceptName, IndividualName)> =
+            self.explicit_class.keys().copied().collect();
+        for (c, a) in initial_class {
+            if self.insert_class_live(c, a) {
+                pending_class.push_back((c, a));
+            }
+        }
+        let initial_role: Vec<(RoleName, IndividualName, IndividualName)> =
+            self.explicit_role.keys().copied().collect();
+        for (r, a, b) in initial_role {
+            if self.insert_role_live(r, a, b) {
+                pending_role.push_back((r, a, b));
+            }
+        }
+
+        check_cancel(cancel)?;
+        if let Err(cancelled) =
+            self.saturate_queues(&mut pending_class, &mut pending_role, None, None, cancel)
+        {
+            // Keep program cleanly unsaturated so a retry starts fresh.
+            self.saturated_class.clear();
+            self.saturated_class_by_individual.clear();
+            self.saturated_role.clear();
+            self.saturated_role_inverse.clear();
+            self.inconsistent = false;
+            return Err(cancelled);
+        }
+
+        self.inconsistent = false;
+        self.has_value_unsat.clear();
+        self.recompute_inconsistent();
+        self.saturated = true;
+
+        // Stage 3: when `ObjectHasValue` appears on the RHS (`C ⊑ ∃R.{a}`),
+        // probe each candidate public concept with a fresh witness individual
+        // via internal FBF deltas to close all TBox subsumptions and
+        // unsatisfiability induced by edges to nominals. Zero cost when
+        // `has_value_rhs` is empty.
+        if !self.inconsistent
+            && !self.has_value_rhs.is_empty()
+            && let Err(cancelled) = self.probe_has_value_tbox_closure(cancel)
+        {
+            self.saturated_class.clear();
+            self.saturated_class_by_individual.clear();
+            self.saturated_role.clear();
+            self.saturated_role_inverse.clear();
+            self.has_value_unsat.clear();
+            self.inconsistent = false;
+            self.saturated = false;
+            return Err(cancelled);
+        }
+        Ok(())
+    }
+
+    /// Stage 3 exact TBox closure for RHS `ObjectHasValue` (`C ⊑ ∃R.{a}`).
+    ///
+    /// For every public concept `c` that (directly or via propositional
+    /// supertypes) triggers `cls-hv1`, asserts `c(SYNTH_WITNESS_IND)` against
+    /// the saturated store, reads all derived public concepts on the witness
+    /// (or records unsatisfiability on clash), and retracts the witness cleanly
+    /// via internal FBF without mutating `RL_FBF_DELTA_COUNT`.
+    fn probe_has_value_tbox_closure(
+        &mut self,
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<(), crate::cancel::Cancelled> {
+        let candidates: Vec<ConceptName> = self
+            .public_concept_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(raw, &is_pub)| {
+                if !is_pub {
+                    return None;
+                }
+                let c = ConceptName::from_raw(raw as u32);
+                let reaches_hv = self.hv_rhs_by_class.contains_key(&c)
+                    || self.subclass_supers.get(&c).is_some_and(|sups| {
+                        sups.iter().any(|s| self.hv_rhs_by_class.contains_key(s))
+                    });
+                reaches_hv.then_some(c)
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut discovered_supers: Vec<(ConceptName, ConceptName)> = Vec::new();
+        let mut discovered_unsat: Vec<ConceptName> = Vec::new();
+        let public_count = self.public_concept_slots.len();
+
+        for c in candidates {
+            check_cancel(cancel)?;
+            let witness_ax = Axiom::ClassAssertion(Concept::Named(c), SYNTH_WITNESS_IND);
+            self.apply_delta_internal(std::slice::from_ref(&witness_ax), &[], cancel, false)?;
+            if self.inconsistent {
+                discovered_unsat.push(c);
+            } else if let Some(derived) = self.saturated_class_by_individual.get(&SYNTH_WITNESS_IND)
+            {
+                for &d in derived {
+                    if d != c && self.is_public_concept_in_range(d, public_count) {
+                        discovered_supers.push((c, d));
+                    }
+                }
+            }
+            // Always complete the witness retraction atomically so `explicit_class`
+            // and the live store never retain `SYNTH_WITNESS_IND`.
+            self.apply_delta_internal(&[], std::slice::from_ref(&witness_ax), None, false)
+                .expect("infallible without a cancel token");
+            check_cancel(cancel)?;
+        }
+
+        for c in discovered_unsat {
+            self.has_value_unsat.insert(c);
+        }
+        for (c, d) in discovered_supers {
+            if self.subclass_supers.entry(c).or_default().insert(d) {
+                self.subclass_subs.entry(d).or_default().push(c);
+            }
+        }
+        Ok(())
+    }
+
+    // --------------------------------------------------- incremental DRed/FBF
+
+    /// Incrementally apply ABox additions and deletions via exact DRed/FBF
+    /// (Delete-and-Rederive / Forward-Backward-Forward).
+    ///
+    /// Guarantees byte-identical materialized state compared to building and
+    /// saturating a fresh [`RlProgram`] from scratch on the updated ontology.
+    pub fn apply_delta(&mut self, adds: &[Axiom], removes: &[Axiom]) -> RlDeltaOutcome {
+        self.apply_delta_with_cancel(adds, removes, None)
+            .expect("infallible without a cancel token")
+    }
+
+    /// Cancellation-aware exact DRed/FBF incremental update.
+    ///
+    /// If `cancel` fires at any point, every live-store and explicit-count
+    /// mutation is rolled back atomically in `O(|touched|)` without cloning
+    /// the materialized program.
+    pub fn apply_delta_with_cancel(
+        &mut self,
+        adds: &[Axiom],
+        removes: &[Axiom],
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<RlDeltaOutcome, crate::cancel::Cancelled> {
+        self.apply_delta_internal(adds, removes, cancel, true)
+    }
+
+    fn apply_delta_internal(
+        &mut self,
+        adds: &[Axiom],
+        removes: &[Axiom],
+        cancel: Option<&crate::cancel::CancellationToken>,
+        count_metric: bool,
+    ) -> Result<RlDeltaOutcome, crate::cancel::Cancelled> {
+        check_cancel(cancel)?;
+        if !self.saturated {
+            self.saturate_with_cancel(cancel)?;
+        }
+
+        // Step 1: Compute net explicit-count changes without mutating `self`.
+        let mut class_net: FxMap<(ConceptName, IndividualName), isize> = FxMap::default();
+        let mut role_net: FxMap<(RoleName, IndividualName, IndividualName), isize> =
+            FxMap::default();
+        for ax in adds {
+            match ax {
+                Axiom::ClassAssertion(Concept::Named(c), a) => {
+                    *class_net.entry((*c, *a)).or_default() += 1;
+                }
+                Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
+                    *role_net.entry((*r, *a, *b)).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+        for ax in removes {
+            match ax {
+                Axiom::ClassAssertion(Concept::Named(c), a) => {
+                    *class_net.entry((*c, *a)).or_default() -= 1;
+                }
+                Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
+                    *role_net.entry((*r, *a, *b)).or_default() -= 1;
+                }
+                _ => {}
+            }
+        }
+
+        let mut class_old_new: Vec<((ConceptName, IndividualName), usize, usize)> = Vec::new();
+        let mut role_old_new: Vec<((RoleName, IndividualName, IndividualName), usize, usize)> =
+            Vec::new();
+        let mut seed_del_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut seed_del_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut seed_add_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut seed_add_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+
+        for (key, delta) in class_net {
+            if delta == 0 {
+                continue;
+            }
+            let old = self.explicit_class.get(&key).copied().unwrap_or(0);
+            let new = old.saturating_add_signed(delta);
+            if old == new {
+                continue;
+            }
+            class_old_new.push((key, old, new));
+            if old > 0 && new == 0 {
+                if self.has_class_membership(key.0, key.1) {
+                    seed_del_class.push(key);
+                }
+            } else if old == 0 && new > 0 {
+                seed_add_class.push(key);
+            }
+        }
+        for (key, delta) in role_net {
+            if delta == 0 {
+                continue;
+            }
+            let old = self.explicit_role.get(&key).copied().unwrap_or(0);
+            let new = old.saturating_add_signed(delta);
+            if old == new {
+                continue;
+            }
+            role_old_new.push((key, old, new));
+            if old > 0 && new == 0 {
+                if self.has_role_assertion(key.0, key.1, key.2) {
+                    seed_del_role.push(key);
+                }
+            } else if old == 0 && new > 0 {
+                seed_add_role.push(key);
+            }
+        }
+
+        let prev_inconsistent = self.inconsistent;
+        if class_old_new.is_empty() && role_old_new.is_empty() {
+            return Ok(RlDeltaOutcome {
+                was_inconsistent: prev_inconsistent,
+                now_inconsistent: prev_inconsistent,
+                ..RlDeltaOutcome::default()
+            });
+        }
+
+        // Step 2 (D-step / FBF Backward-Pruned Over-deletion): read-only over
+        // full pre-delta store `M`, using post-delta explicit counts `E'`.
+        // Any fact proven to lie in `E' ∪ T_P(E') ⊆ M*` (explicitly asserted
+        // or derivable in 1 step from explicit leaves in `E'`) is pruned
+        // immediately, preventing hub facts (e.g. `Department(hub)`) from
+        // cascading over-deletion across 100k+ unrelated dependents while
+        // still clearing all derived cycles (`prp-symp`, `prp-inv`, `prp-trp`).
+        let mut overdeleted_class: FxSet<(ConceptName, IndividualName)> = FxSet::default();
+        let mut overdeleted_role: FxSet<(RoleName, IndividualName, IndividualName)> =
+            FxSet::default();
+        if !seed_del_class.is_empty() || !seed_del_role.is_empty() {
+            let class_after: FxMap<(ConceptName, IndividualName), usize> = class_old_new
+                .iter()
+                .map(|&(k, _, new)| (k, new))
+                .collect();
+            let role_after: FxMap<(RoleName, IndividualName, IndividualName), usize> = role_old_new
+                .iter()
+                .map(|&(k, _, new)| (k, new))
+                .collect();
+
+            let mut del_class_q: VecDeque<(ConceptName, IndividualName)> = VecDeque::new();
+            let mut del_role_q: VecDeque<(RoleName, IndividualName, IndividualName)> =
+                VecDeque::new();
+            for key in seed_del_class {
+                if !self.is_class_protected_in_post_explicit(
+                    key.0,
+                    key.1,
+                    &class_after,
+                    &role_after,
+                ) && overdeleted_class.insert(key)
+                {
+                    del_class_q.push_back(key);
+                }
+            }
+            for key in seed_del_role {
+                if !self.is_role_protected_in_post_explicit(
+                    key.0,
+                    key.1,
+                    key.2,
+                    &class_after,
+                    &role_after,
+                ) && overdeleted_role.insert(key)
+                {
+                    del_role_q.push_back(key);
+                }
+            }
+            self.compute_overdeletion_cone(
+                &mut del_class_q,
+                &mut del_role_q,
+                &mut overdeleted_class,
+                &mut overdeleted_role,
+                &class_after,
+                &role_after,
+                cancel,
+            )?;
+        }
+
+        check_cancel(cancel)?;
+
+        // Step 3: Commit explicit counts and strip `D` from the live store (`M -> M \ D`).
+        for &(key, _, new) in &class_old_new {
+            if new == 0 {
+                self.explicit_class.swap_remove(&key);
+            } else {
+                self.explicit_class.insert(key, new);
+            }
+        }
+        for &(key, _, new) in &role_old_new {
+            if new == 0 {
+                self.explicit_role.swap_remove(&key);
+            } else {
+                self.explicit_role.insert(key, new);
+            }
+        }
+        for &(c, a) in &overdeleted_class {
+            self.remove_class_live(c, a);
+        }
+        for &(r, a, b) in &overdeleted_role {
+            self.remove_role_live(r, a, b);
+        }
+
+        // Step 4 (B-step / One-step backward re-derivation from surviving `M \ D`).
+        let mut to_restore_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut to_restore_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut steps: u64 = 0;
+
+        for &(c, a) in &overdeleted_class {
+            if steps & 255 == 0
+                && check_cancel(cancel).is_err()
+            {
+                self.rollback_delta(
+                    &class_old_new,
+                    &role_old_new,
+                    &overdeleted_class,
+                    &overdeleted_role,
+                    &FxSet::default(),
+                    &FxSet::default(),
+                    prev_inconsistent,
+                );
+                return Err(crate::cancel::Cancelled);
+            }
+            steps += 1;
+            if self.can_rederive_class_one_step(c, a) {
+                to_restore_class.push((c, a));
+            }
+        }
+        for &(r, a, b) in &overdeleted_role {
+            if steps & 255 == 0
+                && check_cancel(cancel).is_err()
+            {
+                self.rollback_delta(
+                    &class_old_new,
+                    &role_old_new,
+                    &overdeleted_class,
+                    &overdeleted_role,
+                    &FxSet::default(),
+                    &FxSet::default(),
+                    prev_inconsistent,
+                );
+                return Err(crate::cancel::Cancelled);
+            }
+            steps += 1;
+            if self.can_rederive_role_one_step(r, a, b) {
+                to_restore_role.push((r, a, b));
+            }
+        }
+        let rederived_class = to_restore_class.len();
+        let rederived_role = to_restore_role.len();
+
+        // Step 5 (F-step / Semi-naive forward re-saturation).
+        let mut pending_class: VecDeque<(ConceptName, IndividualName)> =
+            VecDeque::with_capacity(to_restore_class.len() + seed_add_class.len());
+        let mut pending_role: VecDeque<(RoleName, IndividualName, IndividualName)> =
+            VecDeque::with_capacity(to_restore_role.len() + seed_add_role.len());
+        let mut inserted_class: FxSet<(ConceptName, IndividualName)> = FxSet::default();
+        let mut inserted_role: FxSet<(RoleName, IndividualName, IndividualName)> = FxSet::default();
+
+        for (c, a) in to_restore_class.into_iter().chain(seed_add_class) {
+            if self.insert_class_live(c, a) {
+                pending_class.push_back((c, a));
+                inserted_class.insert((c, a));
+            }
+        }
+        for (r, a, b) in to_restore_role.into_iter().chain(seed_add_role) {
+            if self.insert_role_live(r, a, b) {
+                pending_role.push_back((r, a, b));
+                inserted_role.insert((r, a, b));
+            }
+        }
+
+        if let Err(cancelled) = self.saturate_queues(
+            &mut pending_class,
+            &mut pending_role,
+            Some(&mut inserted_class),
+            Some(&mut inserted_role),
+            cancel,
+        ) {
+            self.rollback_delta(
+                &class_old_new,
+                &role_old_new,
+                &overdeleted_class,
+                &overdeleted_role,
+                &inserted_class,
+                &inserted_role,
+                prev_inconsistent,
+            );
+            return Err(cancelled);
+        }
+
+        // Step 6: Compute exact net diffs and update inconsistency flag.
+        let mut net_added_class_all: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut net_added_class_public: Vec<(ConceptName, IndividualName)> = Vec::new();
+        for &(c, a) in &inserted_class {
+            if !overdeleted_class.contains(&(c, a)) {
+                net_added_class_all.push((c, a));
+                if !is_synth_concept(c) {
+                    net_added_class_public.push((c, a));
+                }
+            }
+        }
+        let mut net_removed_class_public: Vec<(ConceptName, IndividualName)> = Vec::new();
+        for &(c, a) in &overdeleted_class {
+            if !inserted_class.contains(&(c, a)) && !is_synth_concept(c) {
+                net_removed_class_public.push((c, a));
+            }
+        }
+        let mut net_added_role_all: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        for &(r, a, b) in &inserted_role {
+            if !overdeleted_role.contains(&(r, a, b)) {
+                net_added_role_all.push((r, a, b));
+            }
+        }
+
+        if prev_inconsistent {
+            if !overdeleted_class.is_empty() || !overdeleted_role.is_empty() {
+                self.inconsistent = false;
+                self.recompute_inconsistent();
+            }
+        } else if !net_added_class_all.is_empty() || !net_added_role_all.is_empty() {
+            self.inconsistent =
+                self.detect_clash_for_added(&net_added_class_all, &net_added_role_all);
+        }
+
+        if count_metric {
+            RL_FBF_DELTA_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(RlDeltaOutcome {
+            overdeleted_class: overdeleted_class.len(),
+            overdeleted_role: overdeleted_role.len(),
+            rederived_class,
+            rederived_role,
+            net_added_class: net_added_class_public,
+            net_removed_class: net_removed_class_public,
+            was_inconsistent: prev_inconsistent,
+            now_inconsistent: self.inconsistent,
+        })
+    }
+
+    /// Atomic `O(|touched|)` rollback when cancellation fires after D-step.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_delta(
+        &mut self,
+        class_old_new: &[((ConceptName, IndividualName), usize, usize)],
+        role_old_new: &[((RoleName, IndividualName, IndividualName), usize, usize)],
+        overdeleted_class: &FxSet<(ConceptName, IndividualName)>,
+        overdeleted_role: &FxSet<(RoleName, IndividualName, IndividualName)>,
+        inserted_class: &FxSet<(ConceptName, IndividualName)>,
+        inserted_role: &FxSet<(RoleName, IndividualName, IndividualName)>,
+        prev_inconsistent: bool,
+    ) {
+        for &(c, a) in inserted_class {
+            self.remove_class_live(c, a);
+        }
+        for &(r, a, b) in inserted_role {
+            self.remove_role_live(r, a, b);
+        }
+        for &(c, a) in overdeleted_class {
+            self.insert_class_live(c, a);
+        }
+        for &(r, a, b) in overdeleted_role {
+            self.insert_role_live(r, a, b);
+        }
+        for &(key, old, _) in class_old_new {
+            if old == 0 {
+                self.explicit_class.swap_remove(&key);
+            } else {
+                self.explicit_class.insert(key, old);
+            }
+        }
+        for &(key, old, _) in role_old_new {
+            if old == 0 {
+                self.explicit_role.swap_remove(&key);
+            } else {
+                self.explicit_role.insert(key, old);
+            }
+        }
+        self.inconsistent = prev_inconsistent;
+    }
+
+    /// Check whether `(c, a)` belongs to post-delta explicit set `E'`.
+    #[inline]
+    fn has_explicit_class_after(
+        &self,
+        c: ConceptName,
+        a: IndividualName,
+        class_after: &FxMap<(ConceptName, IndividualName), usize>,
+    ) -> bool {
+        match class_after.get(&(c, a)) {
+            Some(&cnt) => cnt > 0,
+            None => self.explicit_class.contains_key(&(c, a)),
+        }
+    }
+
+    /// Check whether `(r, a, b)` belongs to post-delta explicit set `E'`.
+    #[inline]
+    fn has_explicit_role_after(
+        &self,
+        r: RoleName,
+        a: IndividualName,
+        b: IndividualName,
+        role_after: &FxMap<(RoleName, IndividualName, IndividualName), usize>,
+    ) -> bool {
+        match role_after.get(&(r, a, b)) {
+            Some(&cnt) => cnt > 0,
+            None => self.explicit_role.contains_key(&(r, a, b)),
+        }
+    }
+
+    /// FBF backward-pruning oracle: `true` iff `c(a) ∈ E' ∪ T_P(E') ⊆ M*`
+    /// (explicitly asserted in `E'`, or derivable in 1 step strictly from
+    /// explicit leaves in `E'`, so acyclic and unconditionally alive).
+    fn is_class_protected_in_post_explicit(
+        &self,
+        c: ConceptName,
+        a: IndividualName,
+        class_after: &FxMap<(ConceptName, IndividualName), usize>,
+        role_after: &FxMap<(RoleName, IndividualName, IndividualName), usize>,
+    ) -> bool {
+        const MAX_PROBE: usize = 16;
+        if self.has_explicit_class_after(c, a, class_after) {
+            return true;
+        }
+        if let Some(subs) = self.subclass_subs.get(&c)
+            && subs
+                .iter()
+                .any(|&sub| self.has_explicit_class_after(sub, a, class_after))
+        {
+            return true;
+        }
+        if let Some(dom_roles) = self.domain_by_class.get(&c) {
+            for &r in dom_roles {
+                if let Some(succs) = self
+                    .saturated_role
+                    .get(&r)
+                    .and_then(|adj| adj.forward.get(&a))
+                    && succs
+                        .iter()
+                        .take(MAX_PROBE)
+                        .any(|&y| self.has_explicit_role_after(r, a, y, role_after))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(rng_roles) = self.range_by_class.get(&c) {
+            for &r in rng_roles {
+                if let Some(preds) = self
+                    .saturated_role_inverse
+                    .get(&r)
+                    .and_then(|adj| adj.forward.get(&a))
+                    && preds
+                        .iter()
+                        .take(MAX_PROBE)
+                        .any(|&u| self.has_explicit_role_after(r, u, a, role_after))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(rule_idxs) = self.intersections_by_head.get(&c)
+            && rule_idxs.iter().any(|&idx| {
+                self.intersection_rules[idx]
+                    .conjuncts
+                    .iter()
+                    .all(|&d| self.has_explicit_class_after(d, a, class_after))
+            })
+        {
+            return true;
+        }
+        if let Some(hv_idxs) = self.hv_lhs_by_class.get(&c)
+            && hv_idxs.iter().any(|&idx| {
+                let (_, r, val) = self.has_value_lhs[idx];
+                self.has_explicit_role_after(r, a, val, role_after)
+            })
+        {
+            return true;
+        }
+        if let Some(fa_idxs) = self.forall_by_target.get(&c) {
+            for &idx in fa_idxs {
+                let rule = self.forall_rules[idx];
+                if let Some(preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                    && preds.iter().take(MAX_PROBE).any(|&u| {
+                        self.has_explicit_role_after(rule.role, u, a, role_after)
+                            && self.has_explicit_class_after(rule.class, u, class_after)
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(ex_idxs) = self.exists_by_head.get(&c) {
+            for &idx in ex_idxs {
+                let rule = self.exists_rules[idx];
+                if let Some(succs) = self
+                    .saturated_role
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                    && succs.iter().take(MAX_PROBE).any(|&y| {
+                        self.has_explicit_role_after(rule.role, a, y, role_after)
+                            && rule.filler.is_none_or(|f| {
+                                self.has_explicit_class_after(f, y, class_after)
+                            })
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// FBF backward-pruning oracle: `true` iff `r(a, b) ∈ E' ∪ T_P(E') ⊆ M*`.
+    fn is_role_protected_in_post_explicit(
+        &self,
+        r: RoleName,
+        a: IndividualName,
+        b: IndividualName,
+        class_after: &FxMap<(ConceptName, IndividualName), usize>,
+        role_after: &FxMap<(RoleName, IndividualName, IndividualName), usize>,
+    ) -> bool {
+        const MAX_PROBE: usize = 16;
+        if self.has_explicit_role_after(r, a, b, role_after) {
+            return true;
+        }
+        if let Some(subs) = self.subprop_subs.get(&r)
+            && subs
+                .iter()
+                .any(|&p| self.has_explicit_role_after(p, a, b, role_after))
+        {
+            return true;
+        }
+        if self.symmetric.contains(&r) && self.has_explicit_role_after(r, b, a, role_after) {
+            return true;
+        }
+        if let Some(partners) = self.inverse_partners.get(&r)
+            && partners
+                .iter()
+                .any(|&q| self.has_explicit_role_after(q, b, a, role_after))
+        {
+            return true;
+        }
+        if let Some(hv_idxs) = self.hv_rhs_by_role.get(&r)
+            && hv_idxs.iter().any(|&idx| {
+                let (c, _, val) = self.has_value_rhs[idx];
+                b == val && self.has_explicit_class_after(c, a, class_after)
+            })
+        {
+            return true;
+        }
+        if let Some(rule_idxs) = self.chains_by_head.get(&r) {
+            for &idx in rule_idxs {
+                let rule = self.binary_chain_rules[idx];
+                let Some(left_succs) = self
+                    .saturated_role
+                    .get(&rule.left)
+                    .and_then(|adj| adj.forward.get(&a))
+                else {
+                    continue;
+                };
+                let Some(right_preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.right)
+                    .and_then(|adj| adj.forward.get(&b))
+                else {
+                    continue;
+                };
+                if left_succs.len() <= right_preds.len() {
+                    if left_succs.iter().take(MAX_PROBE).any(|&mid| {
+                        right_preds.contains(&mid)
+                            && self.has_explicit_role_after(rule.left, a, mid, role_after)
+                            && self.has_explicit_role_after(rule.right, mid, b, role_after)
+                    }) {
+                        return true;
+                    }
+                } else if right_preds.iter().take(MAX_PROBE).any(|&mid| {
+                    left_succs.contains(&mid)
+                        && self.has_explicit_role_after(rule.left, a, mid, role_after)
+                        && self.has_explicit_role_after(rule.right, mid, b, role_after)
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// D-step: compute the exact backward-pruned forward-reachable over-deletion
+    /// cone against the unmodified pre-delta materialized store `M`.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_overdeletion_cone(
+        &self,
+        del_class_q: &mut VecDeque<(ConceptName, IndividualName)>,
+        del_role_q: &mut VecDeque<(RoleName, IndividualName, IndividualName)>,
+        overdeleted_class: &mut FxSet<(ConceptName, IndividualName)>,
+        overdeleted_role: &mut FxSet<(RoleName, IndividualName, IndividualName)>,
+        class_after: &FxMap<(ConceptName, IndividualName), usize>,
+        role_after: &FxMap<(RoleName, IndividualName, IndividualName), usize>,
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<(), crate::cancel::Cancelled> {
+        let mut emit_class: Vec<(ConceptName, IndividualName)> = Vec::new();
+        let mut emit_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut steps: u64 = 0;
+
+        while !del_class_q.is_empty() || !del_role_q.is_empty() {
+            while let Some((c, a)) = del_class_q.pop_front() {
+                if steps & 255 == 0 {
+                    check_cancel(cancel)?;
+                }
+                steps += 1;
+
+                emit_class.clear();
+                emit_role.clear();
+                self.collect_class_overdelete_targets(c, a, &mut emit_class, &mut emit_role);
+
+                for &(nc, na) in &emit_class {
+                    if self.has_class_membership(nc, na)
+                        && !overdeleted_class.contains(&(nc, na))
+                        && !self.is_class_protected_in_post_explicit(
+                            nc,
+                            na,
+                            class_after,
+                            role_after,
+                        )
+                        && overdeleted_class.insert((nc, na))
+                    {
+                        del_class_q.push_back((nc, na));
+                    }
+                }
+                for &(nr, na, nb) in &emit_role {
+                    if self.has_role_assertion(nr, na, nb)
+                        && !overdeleted_role.contains(&(nr, na, nb))
+                        && !self.is_role_protected_in_post_explicit(
+                            nr,
+                            na,
+                            nb,
+                            class_after,
+                            role_after,
+                        )
+                        && overdeleted_role.insert((nr, na, nb))
+                    {
+                        del_role_q.push_back((nr, na, nb));
+                    }
+                }
+            }
+
+            while let Some((r, a, b)) = del_role_q.pop_front() {
+                if steps & 255 == 0 {
+                    check_cancel(cancel)?;
+                }
+                steps += 1;
+
+                emit_class.clear();
+                emit_role.clear();
+                self.collect_role_forward_consequences(r, a, b, &mut emit_class, &mut emit_role);
+
+                for &(nc, na) in &emit_class {
+                    if self.has_class_membership(nc, na)
+                        && !overdeleted_class.contains(&(nc, na))
+                        && !self.is_class_protected_in_post_explicit(
+                            nc,
+                            na,
+                            class_after,
+                            role_after,
+                        )
+                        && overdeleted_class.insert((nc, na))
+                    {
+                        del_class_q.push_back((nc, na));
+                    }
+                }
+                for &(nr, na, nb) in &emit_role {
+                    if self.has_role_assertion(nr, na, nb)
+                        && !overdeleted_role.contains(&(nr, na, nb))
+                        && !self.is_role_protected_in_post_explicit(
+                            nr,
+                            na,
+                            nb,
+                            class_after,
+                            role_after,
+                        )
+                        && overdeleted_role.insert((nr, na, nb))
+                    {
+                        del_role_q.push_back((nr, na, nb));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect all live facts in pre-delta `M` that could have depended on `c(a)`.
+    /// Mirrors [`Self::collect_class_forward_consequences`] except `cls-int1`
+    /// emits `rule.head(a)` when it *is* currently present in `M`.
+    fn collect_class_overdelete_targets(
+        &self,
+        c: ConceptName,
+        a: IndividualName,
+        emit_class: &mut Vec<(ConceptName, IndividualName)>,
+        emit_role: &mut Vec<(RoleName, IndividualName, IndividualName)>,
+    ) {
+        if let Some(sups) = self.subclass_supers.get(&c) {
+            for &d in sups {
+                emit_class.push((d, a));
+            }
+        }
+        if let Some(rule_idxs) = self.intersections_by_conjunct.get(&c)
+            && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
+        {
+            for &idx in rule_idxs {
+                let rule = &self.intersection_rules[idx];
+                if a_classes.contains(&rule.head)
+                    && rule.conjuncts.iter().all(|d| a_classes.contains(d))
+                {
+                    emit_class.push((rule.head, a));
+                }
+            }
+        }
+        if let Some(hv_idxs) = self.hv_rhs_by_class.get(&c) {
+            for &idx in hv_idxs {
+                let (_, r, val) = self.has_value_rhs[idx];
+                emit_role.push((r, a, val));
+            }
+        }
+        if let Some(fa_idxs) = self.forall_by_class.get(&c) {
+            for &idx in fa_idxs {
+                let rule = self.forall_rules[idx];
+                if let Some(succs) = self
+                    .saturated_role
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                {
+                    for &y in succs {
+                        emit_class.push((rule.target, y));
+                    }
+                }
+            }
+        }
+        if let Some(ex_idxs) = self.exists_by_filler.get(&c) {
+            for &idx in ex_idxs {
+                let rule = self.exists_rules[idx];
+                if let Some(preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                {
+                    for &u in preds {
+                        emit_class.push((rule.head, u));
+                    }
+                }
+            }
+        }
+    }
+
+    /// B-step: `true` iff `c(a)` is explicitly asserted or derivable in 1 step
+    /// from surviving facts in `M \ D`.
+    fn can_rederive_class_one_step(&self, c: ConceptName, a: IndividualName) -> bool {
+        // 1. Still explicitly asserted.
+        if self.explicit_class.contains_key(&(c, a)) {
+            return true;
+        }
+        let a_classes = self.saturated_class_by_individual.get(&a);
+        // 2. `cax-sco`: ∃sub ∈ subclass_subs[c]. sub(a).
+        if let Some(a_cls) = a_classes
+            && let Some(subs) = self.subclass_subs.get(&c)
+            && subs.iter().any(|sub| a_cls.contains(sub))
+        {
+            return true;
+        }
+        // 3. `prp-dom`: ∃R with (R domain c) and ∃y. R(a, y).
+        if let Some(dom_roles) = self.domain_by_class.get(&c)
+            && dom_roles.iter().any(|r| {
+                self.saturated_role
+                    .get(r)
+                    .is_some_and(|adj| adj.has_source(a))
+            })
+        {
+            return true;
+        }
+        // 4. `prp-rng`: ∃R with (R range c) and ∃u. R(u, a).
+        if let Some(rng_roles) = self.range_by_class.get(&c)
+            && rng_roles.iter().any(|r| {
+                self.saturated_role_inverse
+                    .get(r)
+                    .is_some_and(|adj| adj.has_source(a))
+            })
+        {
+            return true;
+        }
+        // 5. `cls-int1`: ∃rule with head == c and ∀d ∈ conjuncts. d(a).
+        if let Some(a_cls) = a_classes
+            && let Some(rule_idxs) = self.intersections_by_head.get(&c)
+            && rule_idxs.iter().any(|&idx| {
+                self.intersection_rules[idx]
+                    .conjuncts
+                    .iter()
+                    .all(|d| a_cls.contains(d))
+            })
+        {
+            return true;
+        }
+        // 6. `cls-hv2`: (∃R.{val} ⊑ c) ∧ R(a, val).
+        if let Some(hv_idxs) = self.hv_lhs_by_class.get(&c)
+            && hv_idxs.iter().any(|&idx| {
+                let (_, r, val) = self.has_value_lhs[idx];
+                self.has_role_assertion(r, a, val)
+            })
+        {
+            return true;
+        }
+        // 7. `cls-avf`: (A ⊑ ∀R.c) ∧ ∃u. R(u, a) ∧ A(u).
+        if let Some(fa_idxs) = self.forall_by_target.get(&c) {
+            for &idx in fa_idxs {
+                let rule = self.forall_rules[idx];
+                if let Some(preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                    && preds
+                        .iter()
+                        .any(|&u| self.has_class_membership(rule.class, u))
+                {
+                    return true;
+                }
+            }
+        }
+        // 8. `cls-svf1/2`: (∃R.F ⊑ c) ∧ ∃y. R(a, y) [∧ F(y)].
+        if let Some(ex_idxs) = self.exists_by_head.get(&c) {
+            for &idx in ex_idxs {
+                let rule = self.exists_rules[idx];
+                if let Some(succs) = self
+                    .saturated_role
+                    .get(&rule.role)
+                    .and_then(|adj| adj.forward.get(&a))
+                {
+                    match rule.filler {
+                        None => {
+                            if !succs.is_empty() {
+                                return true;
+                            }
+                        }
+                        Some(f) => {
+                            if succs.iter().any(|&y| self.has_class_membership(f, y)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// B-step: `true` iff `r(a, b)` is explicitly asserted or derivable in
+    /// 1 step from surviving facts in `M \ D`.
+    fn can_rederive_role_one_step(
+        &self,
+        r: RoleName,
+        a: IndividualName,
+        b: IndividualName,
+    ) -> bool {
+        // 1. Still explicitly asserted.
+        if self.explicit_role.contains_key(&(r, a, b)) {
+            return true;
+        }
+        // 2. `prp-spo1`: ∃P ∈ subprop_subs[r]. P(a, b).
+        if let Some(subs) = self.subprop_subs.get(&r)
+            && subs.iter().any(|&p| self.has_role_assertion(p, a, b))
+        {
+            return true;
+        }
+        // 3. `prp-symp`: Sym(r) ∧ r(b, a).
+        if self.symmetric.contains(&r) && self.has_role_assertion(r, b, a) {
+            return true;
+        }
+        // 4. `prp-inv1/2`: Inv(r, q) ∧ q(b, a).
+        if let Some(partners) = self.inverse_partners.get(&r)
+            && partners.iter().any(|&q| self.has_role_assertion(q, b, a))
+        {
+            return true;
+        }
+        // 5. `prp-trp` + `prp-spo2`: ∃(R1, R2 -> r), ∃mid. R1(a, mid) ∧ R2(mid, b).
+        if let Some(rule_idxs) = self.chains_by_head.get(&r) {
+            for &idx in rule_idxs {
+                let rule = self.binary_chain_rules[idx];
+                let Some(left_succs) = self
+                    .saturated_role
+                    .get(&rule.left)
+                    .and_then(|adj| adj.forward.get(&a))
+                else {
+                    continue;
+                };
+                let Some(right_preds) = self
+                    .saturated_role_inverse
+                    .get(&rule.right)
+                    .and_then(|adj| adj.forward.get(&b))
+                else {
+                    continue;
+                };
+                if left_succs.len() <= right_preds.len() {
+                    if left_succs.iter().any(|mid| right_preds.contains(mid)) {
+                        return true;
+                    }
+                } else if right_preds.iter().any(|mid| left_succs.contains(mid)) {
+                    return true;
+                }
+            }
+        }
+        // 6. `cls-hv1`: (C ⊑ ∃r.{b}) ∧ C(a).
+        if let Some(hv_idxs) = self.hv_rhs_by_role.get(&r)
+            && hv_idxs.iter().any(|&idx| {
+                let (c, _, val) = self.has_value_rhs[idx];
+                b == val && self.has_class_membership(c, a)
+            })
+        {
+            return true;
+        }
+        false
+    }
+
+    // --------------------------------------------------- clash detectors
+
+    /// Full inconsistency recomputation (used after cold saturation and on
+    /// clash-recovery deletion batches).
+    fn recompute_inconsistent(&mut self) {
+        if !self.inconsistent {
+            self.detect_bottom_class_clash();
+        }
+        if !self.inconsistent {
+            self.detect_disjoint_class_clash();
+        }
+        if !self.inconsistent {
+            self.detect_irreflexive_clash();
+        }
+        if !self.inconsistent {
+            self.detect_asymmetric_clash();
+        }
+        if !self.inconsistent {
+            self.detect_disjoint_role_clash();
+        }
+        if !self.inconsistent {
+            self.detect_max_cardinality_zero_clash();
+        }
+    }
+
+    /// Incremental `O(|net_added|)` clash check when `self.inconsistent` was
+    /// previously `false`: any newly introduced clash must involve at least
+    /// one fact in `net_added_class ∪ net_added_role`.
+    fn detect_clash_for_added(
+        &self,
+        net_added_class: &[(ConceptName, IndividualName)],
+        net_added_role: &[(RoleName, IndividualName, IndividualName)],
+    ) -> bool {
+        for &(c, a) in net_added_class {
+            if self.bottom_classes.contains(&c) {
+                return true;
+            }
+            if let Some(partners) = self.disjoint_partners.get(&c)
+                && let Some(a_classes) = self.saturated_class_by_individual.get(&a)
+                && partners.iter().any(|p| a_classes.contains(p))
+            {
+                return true;
+            }
+            if let Some(idxs) = self.maxc0_by_class.get(&c) {
+                for &idx in idxs {
+                    let (_, r, d) = self.max_cardinality_zero[idx];
+                    if let Some(succs) = self
+                        .saturated_role
+                        .get(&r)
+                        .and_then(|adj| adj.forward.get(&a))
+                    {
+                        match d {
+                            None => {
+                                if !succs.is_empty() {
+                                    return true;
+                                }
+                            }
+                            Some(d_name) => {
+                                if succs.iter().any(|&y| self.has_class_membership(d_name, y)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(idxs) = self.maxc0_by_filler.get(&c) {
+                for &idx in idxs {
+                    let (src_cls, r, _) = self.max_cardinality_zero[idx];
+                    if let Some(preds) = self
+                        .saturated_role_inverse
+                        .get(&r)
+                        .and_then(|adj| adj.forward.get(&a))
+                        && preds.iter().any(|&u| self.has_class_membership(src_cls, u))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        for &(r, a, b) in net_added_role {
+            if is_synth_role(r) {
+                continue;
+            }
+            if a == b && self.irreflexive_roles.contains(&r) {
+                return true;
+            }
+            if self.asymmetric_roles.contains(&r) && (a == b || self.has_role_assertion(r, b, a)) {
+                return true;
+            }
+            if let Some(partners) = self.disjoint_role_partners.get(&r)
+                && partners.iter().any(|&q| self.has_role_assertion(q, a, b))
+            {
+                return true;
+            }
+            if let Some(idxs) = self.maxc0_by_role.get(&r) {
+                for &idx in idxs {
+                    let (c, _, d) = self.max_cardinality_zero[idx];
+                    if self.has_class_membership(c, a)
+                        && d.is_none_or(|d_name| self.has_class_membership(d_name, b))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Bottom-class clash: any individual in a class flagged `⊑ ⊥` makes the
+    /// ontology inconsistent.
+    fn detect_bottom_class_clash(&mut self) {
+        if self.bottom_classes.is_empty() {
+            return;
+        }
+        for c in &self.bottom_classes {
+            if let Some(inds) = self.saturated_class.get(c)
+                && !inds.is_empty()
+            {
+                self.inconsistent = true;
+                return;
+            }
+        }
+    }
+
+    /// Disjoint-class clash: any individual in two declared-disjoint classes.
+    fn detect_disjoint_class_clash(&mut self) {
+        if self.disjoint_pairs.is_empty() {
+            return;
+        }
+        for &(a, b) in &self.disjoint_pairs {
+            let Some(a_inds) = self.saturated_class.get(&a) else {
+                continue;
+            };
+            let Some(b_inds) = self.saturated_class.get(&b) else {
+                continue;
+            };
+            let (small, large) = if a_inds.len() <= b_inds.len() {
+                (a_inds, b_inds)
+            } else {
+                (b_inds, a_inds)
+            };
+            if small.iter().any(|ind| large.contains(ind)) {
+                self.inconsistent = true;
+                return;
+            }
+        }
+    }
+
+    /// `prp-irp`: `Irr(R) ∧ R(a, a) → ⊥`.
+    fn detect_irreflexive_clash(&mut self) {
+        for r in &self.irreflexive_roles {
+            let Some(adj) = self.saturated_role.get(r) else {
+                continue;
+            };
+            for (&a, succs) in &adj.forward {
+                if succs.contains(&a) {
+                    self.inconsistent = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `prp-asyp`: `Asym(R) ∧ R(a, b) ∧ R(b, a) → ⊥` (including `a == b`).
+    fn detect_asymmetric_clash(&mut self) {
+        for r in &self.asymmetric_roles {
+            let Some(adj) = self.saturated_role.get(r) else {
+                continue;
+            };
+            for (&a, succs) in &adj.forward {
+                for &b in succs {
+                    if a == b {
+                        self.inconsistent = true;
+                        return;
+                    }
+                    if let Some(b_succs) = adj.forward.get(&b)
+                        && b_succs.contains(&a)
+                    {
+                        self.inconsistent = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `prp-pdw`: `Disj(P, Q) ∧ P(a, b) ∧ Q(a, b) → ⊥`.
+    fn detect_disjoint_role_clash(&mut self) {
+        for &(p, q) in &self.disjoint_role_pairs {
+            let Some(p_adj) = self.saturated_role.get(&p) else {
+                continue;
+            };
+            let Some(q_adj) = self.saturated_role.get(&q) else {
+                continue;
+            };
+            let (small, large) = if p_adj.forward.len() <= q_adj.forward.len() {
+                (p_adj, q_adj)
+            } else {
+                (q_adj, p_adj)
+            };
+            for (&a, succs) in &small.forward {
+                let Some(other_succs) = large.forward.get(&a) else {
+                    continue;
+                };
+                for &b in succs {
+                    if other_succs.contains(&b) {
+                        self.inconsistent = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `cls-maxc0`: `(C ⊑ ≤0 R.D) ∧ C(x) ∧ R(x, y) [∧ D(y)] → ⊥`.
+    fn detect_max_cardinality_zero_clash(&mut self) {
+        if self.max_cardinality_zero.is_empty() {
+            return;
+        }
+        for &(c, r, d) in &self.max_cardinality_zero {
+            let Some(adj) = self.saturated_role.get(&r) else {
+                continue;
+            };
+            let Some(c_members) = self.saturated_class.get(&c) else {
+                continue;
+            };
+            let d_members = match d {
+                None => None,
+                Some(d_name) => {
+                    let Some(m) = self.saturated_class.get(&d_name) else {
+                        continue;
+                    };
+                    Some(m)
+                }
+            };
+            for (&x, succs) in &adj.forward {
+                if !c_members.contains(&x) {
+                    continue;
+                }
+                match d_members {
+                    None => {
+                        if !succs.is_empty() {
+                            self.inconsistent = true;
+                            return;
+                        }
+                    }
+                    Some(dm) => {
+                        if succs.iter().any(|y| dm.contains(y)) {
+                            self.inconsistent = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `true` iff the saturation derived `c(a)`.
+    #[must_use]
+    pub fn has_class_membership(&self, c: ConceptName, a: IndividualName) -> bool {
+        self.saturated_class
+            .get(&c)
+            .is_some_and(|inds| inds.contains(&a))
+    }
+
+    /// `true` iff the saturation derived `r(a, b)`.
+    #[must_use]
+    pub fn has_role_assertion(&self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
+        self.saturated_role
+            .get(&r)
+            .is_some_and(|adj| adj.contains(a, b))
+    }
+
+    /// Materialise the saturated public `(C, a)` set as a BTreeSet in
+    /// `(ConceptName, IndividualName)` raw-id order. Diagnostic-only helper.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn class_membership_btree(&self) -> BTreeSet<(ConceptName, IndividualName)> {
+        let mut out = BTreeSet::new();
+        for (&c, inds) in &self.saturated_class {
+            if is_synth_concept(c) {
+                continue;
+            }
+            for &a in inds {
+                out.insert((c, a));
+            }
+        }
+        out
+    }
+
+    /// Materialise the saturated public `R(a, b)` set as a per-role BTreeMap.
+    /// Diagnostic-only helper.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn role_assertions_btree(
+        &self,
+    ) -> BTreeMap<RoleName, BTreeSet<(IndividualName, IndividualName)>> {
+        let mut out: BTreeMap<RoleName, BTreeSet<(IndividualName, IndividualName)>> =
+            BTreeMap::new();
+        for (&r, adj) in &self.saturated_role {
+            if is_synth_role(r) {
+                continue;
+            }
+            let mut set = BTreeSet::new();
+            for (&a, bs) in &adj.forward {
+                for &b in bs {
+                    set.insert((a, b));
+                }
+            }
+            if !set.is_empty() {
+                out.insert(r, set);
+            }
+        }
+        out
+    }
+
+    /// `true` iff saturation discovered an inconsistency.
+    #[must_use]
+    pub fn is_inconsistent(&self) -> bool {
+        self.inconsistent
+    }
+
+    /// Build the [`ClassHierarchy`] view from the saturated program.
+    #[must_use]
+    pub fn classify_now(&self, original_concept_count: usize) -> ClassHierarchy {
+        let original_concepts = self.public_concepts_in_range(original_concept_count);
+        if self.inconsistent {
+            let all_unsat: BTreeSet<ConceptName> = original_concepts.iter().copied().collect();
+            return build_hierarchy_from_supers(&FxMap::default(), &all_unsat, &original_concepts);
+        }
+        let supers_of = self.subclass_supers_filtered(original_concept_count);
+        let unsatisfiable = self.compute_unsatisfiable(&original_concepts);
+        build_hierarchy_from_supers(&supers_of, &unsatisfiable, &original_concepts)
+    }
+
+    fn public_concepts_in_range(&self, original_concept_count: usize) -> Vec<ConceptName> {
+        self.public_concept_slots
+            .iter()
+            .take(original_concept_count)
+            .enumerate()
+            .filter(|(_, public)| **public)
+            .map(|(raw, _)| ConceptName::from_raw(raw as u32))
+            .collect()
+    }
+
+    #[inline]
+    pub(crate) fn is_public_concept_in_range(
+        &self,
+        concept: ConceptName,
+        original_concept_count: usize,
+    ) -> bool {
+        if is_synth_concept(concept) {
+            return false;
+        }
+        let raw = concept.as_u32() as usize;
+        raw < original_concept_count && self.public_concept_slots.get(raw).copied().unwrap_or(false)
+    }
+
+    /// Filtered view of the closed sub→supers adjacency, restricted to public
+    /// source concepts in range.
+    fn subclass_supers_filtered(
+        &self,
+        original_concept_count: usize,
+    ) -> std::borrow::Cow<'_, FxMap<ConceptName, FxSet<ConceptName>>> {
+        let all_in_range = self
+            .subclass_supers
+            .keys()
+            .all(|&c| self.is_public_concept_in_range(c, original_concept_count))
+            && self.subclass_supers.values().all(|sups| {
+                sups.iter()
+                    .all(|&s| self.is_public_concept_in_range(s, original_concept_count))
+            });
+        if all_in_range {
+            return std::borrow::Cow::Borrowed(&self.subclass_supers);
+        }
+        let mut filtered: FxMap<ConceptName, FxSet<ConceptName>> = FxMap::default();
+        for (&sub, sups) in &self.subclass_supers {
+            if !self.is_public_concept_in_range(sub, original_concept_count) {
+                continue;
+            }
+            for &sup in sups {
+                if !self.is_public_concept_in_range(sup, original_concept_count) {
+                    continue;
+                }
+                if sub == sup {
+                    continue;
+                }
+                filtered.entry(sub).or_default().insert(sup);
+            }
+        }
+        std::borrow::Cow::Owned(filtered)
+    }
+
+    /// Compute the unsatisfiable concept set: bottom classes, concepts
+    /// subsuming a bottom class (including synthetic intersection-bottom
+    /// witnesses), and concepts whose supers-set witnesses a disjointness pair.
+    fn compute_unsatisfiable(&self, original_concepts: &[ConceptName]) -> BTreeSet<ConceptName> {
+        let mut unsatisfiable = BTreeSet::new();
+        for &concept in original_concepts {
+            if self.bottom_classes.contains(&concept)
+                || self.has_value_unsat.contains(&concept)
+                || self.subclass_supers.get(&concept).is_some_and(|supers| {
+                    supers.iter().any(|sup| {
+                        self.bottom_classes.contains(sup) || self.has_value_unsat.contains(sup)
+                    })
+                })
+            {
+                unsatisfiable.insert(concept);
+            }
+        }
+        if !self.disjoint_pairs.is_empty() {
+            let empty: FxSet<ConceptName> = FxSet::default();
+            for &c in original_concepts {
+                let sups_set = self.subclass_supers.get(&c).unwrap_or(&empty);
+                let mut sups: Vec<ConceptName> = sups_set.iter().copied().collect();
+                sups.push(c);
+                sups.sort_unstable();
+                sups.dedup();
+                for i in 0..sups.len() {
+                    for j in (i + 1)..sups.len() {
+                        let pair = (sups[i], sups[j]);
+                        if self.disjoint_pairs.contains(&pair) {
+                            unsatisfiable.insert(c);
+                        }
+                    }
+                }
+            }
+        }
+        unsatisfiable
+    }
+
+    /// Compute the sorted list of most-specific public concepts from an
+    /// arbitrary candidate slice in `O(k²)` directly against `self.subclass_supers`
+    /// without allocating a filtered hierarchy map.
+    pub(crate) fn most_specific_public_types_from_iter<I>(
+        &self,
+        types: I,
+        original_concept_count: usize,
+    ) -> Vec<ConceptName>
+    where
+        I: IntoIterator<Item = ConceptName>,
+    {
+        let mut sorted: Vec<ConceptName> = types
+            .into_iter()
+            .filter(|&c| self.is_public_concept_in_range(c, original_concept_count))
+            .collect();
+        if sorted.is_empty() {
+            return sorted;
+        }
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut direct = Vec::with_capacity(sorted.len());
+        for &c in &sorted {
+            let mut more_specific_exists = false;
+            for &d in &sorted {
+                if d == c {
+                    continue;
+                }
+                let d_sub_c = self
+                    .subclass_supers
+                    .get(&d)
+                    .is_some_and(|set| set.contains(&c));
+                if d_sub_c {
+                    let c_sub_d = self
+                        .subclass_supers
+                        .get(&c)
+                        .is_some_and(|set| set.contains(&d));
+                    if !c_sub_d {
+                        more_specific_exists = true;
+                        break;
+                    }
+                }
+            }
+            if !more_specific_exists {
+                direct.push(c);
+            }
+        }
+        direct
+    }
+
+    /// Build the [`Realization`] view from the saturated program.
+    #[must_use]
+    pub fn realize_now(
+        &self,
+        _hierarchy: &ClassHierarchy,
+        original_concept_count: usize,
+    ) -> Realization {
+        if self.inconsistent {
+            return Realization::default();
+        }
+        let mut individuals: Vec<IndividualName> =
+            self.saturated_class_by_individual.keys().copied().collect();
+        individuals.sort_unstable();
+
+        let mut assertions: BTreeSet<(ConceptName, IndividualName)> = BTreeSet::new();
+        for ind in individuals {
+            if !self.is_named_individual(ind) {
+                continue;
+            }
+            let Some(types) = self.saturated_class_by_individual.get(&ind) else {
+                continue;
+            };
+            for c in self
+                .most_specific_public_types_from_iter(types.iter().copied(), original_concept_count)
+            {
+                assertions.insert((c, ind));
+            }
+        }
+        Realization { assertions }
+    }
+}
+
+// ----------------------------------------------------------------- engine
+
+/// Single-pass transitive closure over a sub→supers adjacency seed.
+///
+/// Returns a fresh [`FxMap`] mapping each source node to every node
+/// reachable via one or more steps of the seed adjacency. The output
+/// excludes self-edges (a node is **not** considered its own
+/// transitive successor).
+///
+/// # Algorithm
+///
+/// For each source `s` in the seed, BFS over the seed. The accumulated
+/// reachable set goes straight into `out[s]`. Per-source BFS has cost
+/// proportional to the closed reachable set; aggregate cost is
+/// `O(Σ_s |closure(s)|)`, which on a balanced 4-ary tree is `O(N log N)`
+/// rather than the `O(N²)` of a naive Floyd-Warshall or the `O(N³)` of
+/// the previous Cartesian-product fixpoint.
+///
+/// # Determinism
+///
+/// Iteration over the seed and over each per-step neighbour set is
+/// insertion-ordered (FxSet/FxMap). Output BFS order therefore
+/// depends only on the input axioms' insertion order.
+fn transitive_closure<K>(seed: &FxMap<K, FxSet<K>>) -> FxMap<K, FxSet<K>>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    let mut out: FxMap<K, FxSet<K>> = FxMap::default();
+    for (&start, _) in seed {
+        let mut reachable: FxSet<K> = FxSet::default();
+        let mut queue: VecDeque<K> = VecDeque::new();
+        if let Some(neighbours) = seed.get(&start) {
+            for &n in neighbours {
+                if n != start && reachable.insert(n) {
+                    queue.push_back(n);
+                }
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            if let Some(neighbours) = seed.get(&node) {
+                for &n in neighbours {
+                    if n != start && reachable.insert(n) {
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+        if !reachable.is_empty() {
+            out.insert(start, reachable);
+        }
+    }
+    out
+}
+
+/// Per-role indexed adjacency used for fast neighbour lookups during
+/// semi-naive saturation and DRed/FBF updates. `forward` keys on the
+/// source node; values are the destination set. Insertion order is
+/// preserved (`FxMap`/`FxSet`).
+#[derive(Clone, Debug, Default)]
+struct RoleAdjacency {
+    /// `forward[a]` = set of `b` such that `R(a, b)` is known.
+    forward: FxMap<IndividualName, FxSet<IndividualName>>,
+}
+
+impl RoleAdjacency {
+    /// Insert one `(a, b)` edge. Returns `true` iff this edge was novel.
+    #[inline]
+    fn insert(&mut self, a: IndividualName, b: IndividualName) -> bool {
+        self.forward.entry(a).or_default().insert(b)
+    }
+
+    /// Remove one `(a, b)` edge. Returns `true` iff this edge was present.
+    /// Removes empty source buckets so `has_source` and `forward.is_empty()`
+    /// remain exact.
+    #[inline]
+    fn remove(&mut self, a: IndividualName, b: IndividualName) -> bool {
+        let Some(targets) = self.forward.get_mut(&a) else {
+            return false;
+        };
+        let removed = targets.swap_remove(&b);
+        if targets.is_empty() {
+            self.forward.swap_remove(&a);
+        }
+        removed
+    }
+
+    /// `true` iff `(a, b)` is present.
+    #[inline]
+    fn contains(&self, a: IndividualName, b: IndividualName) -> bool {
+        self.forward.get(&a).is_some_and(|bs| bs.contains(&b))
+    }
+
+    /// `true` iff there is any `R(a, _)` edge.
+    #[inline]
+    fn has_source(&self, a: IndividualName) -> bool {
+        self.forward.get(&a).is_some_and(|s| !s.is_empty())
+    }
+}
+
+/// Cancellation-token check; returns `Ok(())` when the token is absent
+/// or unset.
+#[inline]
+fn check_cancel(
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<(), crate::cancel::Cancelled> {
+    if let Some(token) = cancel
+        && token.is_cancelled()
+    {
+        return Err(crate::cancel::Cancelled);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- public
+
+/// Run the OWL 2 RL fast-path classifier. Returns a
+/// [`ClassHierarchy`] in the same shape as
+/// [`crate::services::classify`].
+///
+/// # Preconditions
+///
+/// Malformed source references and ontologies outside the supported RL
+/// fragment return [`crate::reasoner::ReasonerError::InvalidArgument`].
+pub fn classify(ontology: &Ontology) -> Result<ClassHierarchy, crate::reasoner::ReasonerError> {
+    classify_with_cancel(ontology, None)
+}
+
+/// Cancellation-aware variant of [`classify`].
+pub fn classify_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<ClassHierarchy, crate::reasoner::ReasonerError> {
+    if cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled) {
+        return Err(crate::reasoner::ReasonerError::Cancelled);
+    }
+    crate::input_validation::validate_ontology_references(ontology)?;
+    if !classify_supported_validated(ontology) {
+        return Err(crate::reasoner::ReasonerError::InvalidArgument(
+            "ontology is outside the supported RL classification fragment".to_owned(),
+        ));
+    }
+    classify_validated_with_cancel(ontology, cancel)
+        .map_err(|_| crate::reasoner::ReasonerError::Cancelled)
+}
+
+pub(crate) fn classify_validated(ontology: &Ontology) -> ClassHierarchy {
+    classify_validated_with_cancel(ontology, None).expect("uncancellable validated RL input")
+}
+
+pub(crate) fn classify_validated_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<ClassHierarchy, crate::cancel::Cancelled> {
+    RL_CLASSIFY_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut prog = RlProgram::from_ontology_validated(ontology);
+    prog.saturate_with_cancel(cancel)?;
+    Ok(prog.classify_now(ontology.interner().concept_count()))
+}
+
+/// Run the OWL 2 RL fast-path realiser. Returns a
+/// [`Realization`] in the same shape as
+/// [`crate::services::realize`].
+///
+/// # Preconditions
+///
+/// Malformed source references and ontologies outside the supported RL
+/// realization fragment return
+/// [`crate::reasoner::ReasonerError::InvalidArgument`].
+///
+/// # Soundness on inconsistency
+///
+/// If the saturation derives `⊥(a)` for any individual `a` (or a
+/// disjointness violation), the realisation returns an empty
+/// assertion set — mirroring [`crate::services::compute_reasoning_summary`]'s
+/// convention for inconsistent ontologies.
+pub fn realize(ontology: &Ontology) -> Result<Realization, crate::reasoner::ReasonerError> {
+    realize_with_cancel(ontology, None)
+}
+
+/// Cancellation-aware variant of [`realize`].
+///
+/// Internally saturates the program **once** and reuses the saturated
+/// state for both the classify-derived hierarchy (needed by the
+/// most-specific filter) and the realisation. This halves the
+/// saturation cost compared to calling `classify_with_cancel` followed
+/// by an independent saturate. The classify counter is still
+/// incremented (callers that pin both counters expect it).
+pub fn realize_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Realization, crate::reasoner::ReasonerError> {
+    if cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled) {
+        return Err(crate::reasoner::ReasonerError::Cancelled);
+    }
+    crate::input_validation::validate_ontology_references(ontology)?;
+    if !realize_supported_validated(ontology) {
+        return Err(crate::reasoner::ReasonerError::InvalidArgument(
+            "ontology is outside the supported RL realization fragment".to_owned(),
+        ));
+    }
+    realize_validated_with_cancel(ontology, cancel)
+        .map_err(|_| crate::reasoner::ReasonerError::Cancelled)
+}
+
+pub(crate) fn realize_validated_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Realization, crate::cancel::Cancelled> {
+    RL_REALIZE_COUNT.fetch_add(1, Ordering::Relaxed);
+    RL_CLASSIFY_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut prog = RlProgram::from_ontology_validated(ontology);
+    prog.saturate_with_cancel(cancel)?;
+    let original_concept_count = ontology.interner().concept_count();
+    let hierarchy = prog.classify_now(original_concept_count);
+    Ok(prog.realize_now(&hierarchy, original_concept_count))
+}
+
+/// Derive a [`ClassHierarchy`] (equivalence classes + transitive
+/// reduction) directly from a per-concept closed-superset map.
+///
+/// # Why this exists
+///
+/// The naive transitive reduction over a flat closed pair set is
+/// `O(N³)`: for each of the `~N²` pairs `(c, d)` you walk every
+/// concept `e` testing whether it sits between them. SNOMED has
+/// `N ≈ 430k` and `~13M` closed pairs, which means `~5.5T` lookups —
+/// the algorithm doesn't terminate in practical time.
+///
+/// This helper avoids the global pair set entirely. For each concept
+/// `c`, `supers_of[c]` lists exactly `c`'s supertypes (transitively
+/// closed). A concept `d ∈ supers_of[c]` is a **direct** supertype
+/// of `c` iff there is no other `e ∈ supers_of[c]` with
+/// `d ∈ supers_of[e]` — i.e., no concept "between" `c` and `d` in
+/// `c`'s own superset list. Cost: `O(|supers_of[c]|² · 1)` per
+/// concept, not `O(N · |supers_of[c]|)`.
+///
+/// # Equivalence and unsatisfiability
+///
+/// - `c ~ d` iff `d ∈ supers_of[c]` AND `c ∈ supers_of[d]`. Local
+///   check.
+/// - Concepts in `unsatisfiable` emit no direct edges and are
+///   excluded from equivalence-class enumeration.
+///
+/// # Determinism
+///
+/// `original_concepts` is iterated in raw-id order; equivalence-class
+/// membership and the resulting [`BTreeSet`] of direct edges are
+/// byte-identical across runs.
+fn build_hierarchy_from_supers(
+    supers_of: &FxMap<ConceptName, FxSet<ConceptName>>,
+    unsatisfiable: &BTreeSet<ConceptName>,
+    original_concepts: &[ConceptName],
+) -> ClassHierarchy {
+    // Equivalence classes from mutual subsumption (excluding unsat).
+    let satisfiable: Vec<ConceptName> = original_concepts
+        .iter()
+        .copied()
+        .filter(|c| !unsatisfiable.contains(c))
+        .collect();
+    let equivalent = |a: ConceptName, b: ConceptName| -> bool {
+        if a == b {
+            return true;
+        }
+        let a_sees_b = supers_of.get(&a).is_some_and(|set| set.contains(&b));
+        let b_sees_a = supers_of.get(&b).is_some_and(|set| set.contains(&a));
+        a_sees_b && b_sees_a
+    };
+    let mut visited: BTreeSet<ConceptName> = BTreeSet::new();
+    let mut equivalence_classes: Vec<Vec<ConceptName>> = Vec::new();
+    for &c in &satisfiable {
+        if visited.contains(&c) {
+            continue;
+        }
+        let mut class: Vec<ConceptName> = vec![c];
+        if let Some(c_sup) = supers_of.get(&c) {
+            for &d in c_sup {
+                if d == c {
+                    continue;
+                }
+                if unsatisfiable.contains(&d) {
+                    continue;
+                }
+                if supers_of.get(&d).is_some_and(|d_sup| d_sup.contains(&c)) {
+                    class.push(d);
+                }
+            }
+        }
+        for member in &class {
+            visited.insert(*member);
+        }
+        if class.len() > 1 {
+            class.sort_unstable();
+            equivalence_classes.push(class);
+        }
+    }
+
+    // Direct edges via local S-map walk. For each concept `sub`,
+    // `sup ∈ supers_of[sub]` is a direct supertype iff no other
+    // `e ∈ supers_of[sub]` has `sup ∈ supers_of[e]`. Equivalent and
+    // unsatisfiable pairs are filtered out.
+    let mut direct: BTreeSet<(ConceptName, ConceptName)> = BTreeSet::new();
+    for &sub in &satisfiable {
+        let Some(sub_sup) = supers_of.get(&sub) else {
+            continue;
+        };
+        for &sup in sub_sup {
+            if unsatisfiable.contains(&sup) {
+                continue;
+            }
+            if equivalent(sub, sup) {
+                continue;
+            }
+            let mut has_intermediate = false;
+            for &e in sub_sup {
+                if unsatisfiable.contains(&e) {
+                    continue;
+                }
+                if equivalent(e, sub) || equivalent(e, sup) {
+                    continue;
+                }
+                if supers_of.get(&e).is_some_and(|e_sup| e_sup.contains(&sup)) {
+                    has_intermediate = true;
+                    break;
+                }
+            }
+            if !has_intermediate {
+                direct.insert((sub, sup));
+            }
+        }
+    }
+
+    ClassHierarchy {
+        concepts: original_concepts.to_vec(),
+        direct_subsumptions: direct,
+        unsatisfiable: unsatisfiable.clone(),
+        equivalence_classes,
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn classify(ontology: &Ontology) -> ClassHierarchy {
+        super::classify(ontology).expect("valid RL test ontology")
+    }
+    fn realize(ontology: &Ontology) -> Realization {
+        super::realize(ontology).expect("valid RL test ontology")
+    }
+    use sroiq_syntax::Axiom;
+
+    fn cn(o: &mut Ontology, name: &str) -> ConceptName {
+        o.interner_mut().intern_concept(name)
+    }
+
+    #[test]
+    fn rl_classify_simple_subclass_chain() {
+        // A ⊑ B ⊑ C, A(alice). After saturation:
+        //   subClassOf hierarchy: {(A, B), (B, C), (A, C)}
+        //   class memberships: {(A, alice), (B, alice), (C, alice)}
+        //
+        // Direct edges (transitive reduction): {(A, B), (B, C)}.
+        // Realization (most specific): {(A, alice)} — A is the most
+        // specific class alice belongs to.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        let alice = o.interner_mut().intern_individual("alice");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(c)));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+        assert!(classify_supported(&o));
+
+        let h = classify(&o);
+        assert!(h.direct_subsumptions.contains(&(a, b)));
+        assert!(h.direct_subsumptions.contains(&(b, c)));
+        assert!(
+            !h.direct_subsumptions.contains(&(a, c)),
+            "(A, C) must be pruned by transitive reduction: {:?}",
+            h.direct_subsumptions
+        );
+
+        let r = realize(&o);
+        assert!(
+            r.assertions.contains(&(a, alice)),
+            "A must be the most-specific type of alice: {:?}",
+            r.assertions
+        );
+        // B and C are NOT most-specific since A ⊑ B ⊑ C.
+        assert!(!r.assertions.contains(&(b, alice)));
+        assert!(!r.assertions.contains(&(c, alice)));
+    }
+
+    #[test]
+    fn rl_realize_with_property_domain() {
+        // R domain C, R(alice, bob) ⇒ C(alice).
+        let mut o = Ontology::new();
+        let c = cn(&mut o, "C");
+        let r = o.interner_mut().intern_role("R");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        o.add_axiom(Axiom::ObjectPropertyDomain(
+            Role::Atomic(r),
+            Concept::named(c),
+        ));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), alice, bob));
+        assert!(classify_supported(&o));
+
+        let realisation = realize(&o);
+        assert!(
+            realisation.assertions.contains(&(c, alice)),
+            "prp-dom must derive C(alice): {:?}",
+            realisation.assertions
+        );
+    }
+
+    #[test]
+    fn rl_realize_with_property_range() {
+        // R range D, R(alice, bob) ⇒ D(bob).
+        let mut o = Ontology::new();
+        let d = cn(&mut o, "D");
+        let r = o.interner_mut().intern_role("R");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        o.add_axiom(Axiom::ObjectPropertyRange(
+            Role::Atomic(r),
+            Concept::named(d),
+        ));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), alice, bob));
+        assert!(classify_supported(&o));
+
+        let realisation = realize(&o);
+        assert!(
+            realisation.assertions.contains(&(d, bob)),
+            "prp-rng must derive D(bob): {:?}",
+            realisation.assertions
+        );
+    }
+
+    #[test]
+    fn rl_classify_via_intersection() {
+        // C ≡ D ⊓ E, D(alice), E(alice) ⇒ C(alice).
+        let mut o = Ontology::new();
+        let c = cn(&mut o, "C");
+        let d = cn(&mut o, "D");
+        let e = cn(&mut o, "E");
+        let alice = o.interner_mut().intern_individual("alice");
+        o.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::named(c),
+            Concept::and([Concept::named(d), Concept::named(e)]),
+        ]));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(d), alice));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(e), alice));
+        assert!(classify_supported(&o));
+
+        let r = realize(&o);
+        // alice ∈ C must be derived.
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.has_class_membership(c, alice),
+            "cls-int1 must derive C(alice): {:?}",
+            prog.class_membership_btree()
+        );
+        // The realisation is filtered to most-specific. Whether that
+        // is C, D, or E depends on the equivalence-class structure:
+        // C ≡ D ⊓ E means C is *more specific* than D and E (a member
+        // of the intersection is a subtype of each conjunct). So the
+        // realisation should pick C.
+        let _ = r; // prog assertion above is the load-bearing check.
+    }
+
+    #[test]
+    fn rl_classify_transitive_property() {
+        // Trans(R), R(a, b), R(b, c) ⇒ R(a, c).
+        let mut o = Ontology::new();
+        let r = o.interner_mut().intern_role("R");
+        let a = o.interner_mut().intern_individual("a");
+        let b = o.interner_mut().intern_individual("b");
+        let c = o.interner_mut().intern_individual("c");
+        o.add_axiom(Axiom::TransitiveObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), b, c));
+        assert!(classify_supported(&o));
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.has_role_assertion(r, a, c),
+            "prp-trp must derive R(a, c): role_assertions = {:?}",
+            prog.role_assertions_btree()
+        );
+    }
+
+    /// `classify` bumps `RL_CLASSIFY_COUNT` exactly once per call.
+    ///
+    /// `#[ignore]`-tagged because the counter is process-wide; under
+    /// the parallel test runner other tests' classify() calls bump
+    /// the same atomic and break the strict `== 1` assertion.
+    /// Run with `--test-threads=1 --ignored` for the gate.
+    #[test]
+    #[ignore = "process-wide counter — run under --test-threads=1 --ignored"]
+    fn rl_classify_count_increments() {
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        assert!(classify_supported(&o));
+
+        reset_rl_classify_count();
+        let _ = classify(&o);
+        assert_eq!(rl_classify_count(), 1);
+    }
+
+    /// `realize` bumps `RL_REALIZE_COUNT` exactly once per call (and
+    /// `RL_CLASSIFY_COUNT` once via the most-specific filter).
+    /// Same `#[ignore]` rationale as the classify counter test.
+    #[test]
+    #[ignore = "process-wide counter — run under --test-threads=1 --ignored"]
+    fn rl_realize_count_increments() {
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let alice = o.interner_mut().intern_individual("alice");
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+        // Force the input out of EL: a TransitiveObjectProperty with
+        // a role that doesn't appear in any TBox concept restricts
+        // the EL profile guard. A simpler trick is a SymmetricObjectProperty.
+        let r = o.interner_mut().intern_role("R");
+        o.add_axiom(Axiom::SymmetricObjectProperty(Role::Atomic(r)));
+        assert!(realize_supported(&o));
+        assert!(
+            !crate::el::realize_supported(&o),
+            "fixture must lie outside EL"
+        );
+
+        reset_rl_realize_count();
+        reset_rl_classify_count();
+        let _ = realize(&o);
+        assert_eq!(rl_realize_count(), 1, "rl::realize must bump once");
+        assert_eq!(
+            rl_classify_count(),
+            1,
+            "rl::realize calls rl::classify once for most-specific filter"
+        );
+    }
+
+    /// `services::realize` over an RL+ABox ontology routes through
+    /// the RL fast path — bumping `rl_realize_count` once *and*
+    /// `rl_classify_count` once (the realiser also runs `classify`
+    /// for the most-specific filter).
+    ///
+    /// `#[ignore]`-tagged for the same reason as the EL counter
+    /// gates: the counters are process-wide, so the strict equality
+    /// assertion is only meaningful under
+    /// `--test-threads=1 --ignored`.
+    #[test]
+    #[ignore = "process-wide counter — run under --test-threads=1 --ignored"]
+    fn rl_realize_routing_through_services() {
+        use crate::el::{
+            el_classify_count, el_realize_count, reset_el_classify_count, reset_el_realize_count,
+        };
+        use crate::services as svc;
+
+        // Build an RL fixture that's NOT in EL: equivalentClass with
+        // intersectionOf RHS using prp-trp / prp-symp. Specifically:
+        // Symmetric(R), R(alice, bob). The EL fast path doesn't
+        // accept symmetric roles, so this falls through to RL.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let r = o.interner_mut().intern_role("R");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        o.add_axiom(Axiom::SymmetricObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), alice, bob));
+        assert!(
+            !crate::el::realize_supported(&o),
+            "fixture must lie outside EL"
+        );
+        assert!(
+            realize_supported(&o),
+            "fixture must lie inside the RL fast path"
+        );
+
+        reset_el_classify_count();
+        reset_el_realize_count();
+        reset_rl_classify_count();
+        reset_rl_realize_count();
+
+        let _ = svc::realize(&o).unwrap();
+
+        assert_eq!(
+            rl_realize_count(),
+            1,
+            "services::realize must run rl::realize exactly once on RL+ABox input"
+        );
+        assert_eq!(
+            rl_classify_count(),
+            1,
+            "rl::realize calls rl::classify once for the most-specific filter"
+        );
+        assert_eq!(
+            el_realize_count(),
+            0,
+            "EL fast path must not have fired (RL input outside EL)"
+        );
+        assert_eq!(
+            el_classify_count(),
+            0,
+            "EL fast path must not have fired (RL input outside EL)"
+        );
+    }
+
+    #[test]
+    fn rl_unsupported_falls_through_to_sroiq() {
+        // RHS disjunction `A ⊑ B ⊔ C` is outside OWL 2 RL. `classify_supported`
+        // must return false; `services::classify` still produces a valid
+        // hierarchy via the SROIQ tableau.
+        use crate::services as svc;
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(a),
+            Concept::or([Concept::named(b), Concept::named(c)]),
+        ));
+        assert!(
+            !classify_supported(&o),
+            "disjunction on RHS must not satisfy RL classify_supported"
+        );
+        // Falls through to SROIQ — no panic, returns a valid hierarchy.
+        let h = svc::classify(&o).unwrap();
+        assert!(h.concepts.contains(&a));
+    }
+
+    #[test]
+    fn rl_classify_with_symmetric_property() {
+        // Sym(R), R(alice, bob) ⇒ R(bob, alice).
+        let mut o = Ontology::new();
+        let r = o.interner_mut().intern_role("R");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        o.add_axiom(Axiom::SymmetricObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), alice, bob));
+        assert!(classify_supported(&o));
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.has_role_assertion(r, bob, alice),
+            "prp-symp must derive R(bob, alice): {:?}",
+            prog.role_assertions_btree()
+        );
+    }
+
+    #[test]
+    fn rl_classify_with_subproperty_chain() {
+        // P ⊑ Q, Q ⊑ R, P(a, b) ⇒ R(a, b) (via scm-spo + prp-spo1).
+        let mut o = Ontology::new();
+        let p = o.interner_mut().intern_role("P");
+        let q = o.interner_mut().intern_role("Q");
+        let r = o.interner_mut().intern_role("R");
+        let a = o.interner_mut().intern_individual("a");
+        let b = o.interner_mut().intern_individual("b");
+        o.add_axiom(Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(p)),
+            Role::Atomic(q),
+        ));
+        o.add_axiom(Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(q)),
+            Role::Atomic(r),
+        ));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(p), a, b));
+        assert!(classify_supported(&o));
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.has_role_assertion(r, a, b),
+            "scm-spo + prp-spo1 must derive R(a, b): {:?}",
+            prog.role_assertions_btree()
+        );
+    }
+
+    #[test]
+    fn rl_disjointness_marks_unsatisfiable() {
+        // DisjointClasses(A, B), A ⊑ A_sub, B ⊑ A_sub ⇒ A_sub
+        // unsatisfiable? No — A_sub being a super of both disjoint
+        // classes is fine; the *intersection* would be unsat. A
+        // simpler shape: A ⊑ B, A ⊑ C, DisjointClasses(B, C) ⇒ A
+        // unsat.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(c)));
+        o.add_axiom(Axiom::DisjointClasses(vec![
+            Concept::named(b),
+            Concept::named(c),
+        ]));
+        assert!(classify_supported(&o));
+
+        let h = classify(&o);
+        assert!(
+            h.unsatisfiable.contains(&a),
+            "A must be unsatisfiable (subsumes two disjoint classes): {:?}",
+            h.unsatisfiable
+        );
+    }
+
+    #[test]
+    fn rl_inconsistent_inputs_realize_empty() {
+        // DisjointClasses(A, B), A(alice), B(alice) ⇒ inconsistent.
+        // Realisation must be empty per
+        // `compute_reasoning_summary`'s convention.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let alice = o.interner_mut().intern_individual("alice");
+        o.add_axiom(Axiom::DisjointClasses(vec![
+            Concept::named(a),
+            Concept::named(b),
+        ]));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(b), alice));
+        assert!(realize_supported(&o));
+
+        let r = realize(&o);
+        assert!(
+            r.assertions.is_empty(),
+            "inconsistent ontology realises empty: {:?}",
+            r.assertions
+        );
+    }
+
+    #[test]
+    fn rl_classify_byte_identical_across_runs() {
+        // Determinism harness specific to the RL fast path: re-running
+        // classify over the same fixture 100 times yields identical
+        // hierarchy bytes. Catches HashMap insertion-order bugs in
+        // any newly-added rule (the failing run usually shows up as
+        // a deterministic-but-different `direct_subsumptions` order
+        // on the second iteration).
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        let r = o.interner_mut().intern_role("R");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(c)));
+        o.add_axiom(Axiom::TransitiveObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), alice, bob));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+        assert!(classify_supported(&o));
+
+        let baseline = classify(&o);
+        for i in 1..100 {
+            let again = classify(&o);
+            assert_eq!(
+                again.direct_subsumptions, baseline.direct_subsumptions,
+                "iteration {i} diverged on direct_subsumptions"
+            );
+            assert_eq!(
+                again.unsatisfiable, baseline.unsatisfiable,
+                "iteration {i} diverged on unsatisfiable"
+            );
+            assert_eq!(
+                again.equivalence_classes, baseline.equivalence_classes,
+                "iteration {i} diverged on equivalence_classes"
+            );
+        }
+    }
+
+    // ---------------------------------------- Phase 11 perf #1 hardening
+    //
+    // The S-map-walk transitive reduction must produce the same
+    // direct-edge set as the naive O(N³) reduction, on every shape
+    // the old algorithm covered. These tests pin the basic
+    // hierarchies called out in the perf-review brief.
+
+    #[test]
+    fn rl_classify_linear_four_chain_direct_edges_only() {
+        // A ⊑ B ⊑ C ⊑ D. Direct edges = {(A, B), (B, C), (C, D)}.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        let d = cn(&mut o, "D");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(c)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(c), Concept::named(d)));
+
+        let h = classify(&o);
+        let edges = &h.direct_subsumptions;
+        assert!(edges.contains(&(a, b)));
+        assert!(edges.contains(&(b, c)));
+        assert!(edges.contains(&(c, d)));
+        assert!(!edges.contains(&(a, c)), "(A, C) is transitive: {edges:?}");
+        assert!(!edges.contains(&(a, d)), "(A, D) is transitive: {edges:?}");
+        assert!(!edges.contains(&(b, d)), "(B, D) is transitive: {edges:?}");
+        assert_eq!(edges.len(), 3, "expected 3 direct edges, got {edges:?}");
+    }
+
+    #[test]
+    fn rl_classify_diamond_keeps_all_four_edges() {
+        // A ⊑ B, A ⊑ C, B ⊑ D, C ⊑ D. (A, D) is filtered as
+        // transitive (B and C are intermediates).
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        let d = cn(&mut o, "D");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(c)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(d)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(c), Concept::named(d)));
+
+        let h = classify(&o);
+        let edges = &h.direct_subsumptions;
+        assert!(edges.contains(&(a, b)));
+        assert!(edges.contains(&(a, c)));
+        assert!(edges.contains(&(b, d)));
+        assert!(edges.contains(&(c, d)));
+        assert!(!edges.contains(&(a, d)), "(A, D) is transitive: {edges:?}");
+        assert_eq!(edges.len(), 4);
+    }
+
+    #[test]
+    fn rl_classify_chain_with_explicit_shortcut_is_pruned() {
+        // A ⊑ B, B ⊑ C, A ⊑ C. The asserted (A, C) is transitive.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(c)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(c)));
+
+        let h = classify(&o);
+        let edges = &h.direct_subsumptions;
+        assert!(edges.contains(&(a, b)));
+        assert!(edges.contains(&(b, c)));
+        assert!(
+            !edges.contains(&(a, c)),
+            "asserted (A, C) must be pruned: {edges:?}"
+        );
+        assert_eq!(edges.len(), 2);
+    }
+
+    #[test]
+    fn rl_realize_chain_filters_to_most_specific_via_supers_map() {
+        // A ⊑ B ⊑ C, A(alice). Most-specific filter ⇒ {(A, alice)}.
+        let mut o = Ontology::new();
+        let a = cn(&mut o, "A");
+        let b = cn(&mut o, "B");
+        let c = cn(&mut o, "C");
+        let alice = o.interner_mut().intern_individual("alice");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+        o.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(c)));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(a), alice));
+        assert!(realize_supported(&o));
+
+        let r = realize(&o);
+        assert!(r.assertions.contains(&(a, alice)));
+        assert!(!r.assertions.contains(&(b, alice)));
+        assert!(!r.assertions.contains(&(c, alice)));
+        assert_eq!(r.assertions.len(), 1);
+    }
+
+    /// Stress test: a 1000-concept linear hierarchy's
+    /// **post-saturation reduction** must complete in well under a
+    /// second with the per-subject closed-superset map walk. The
+    /// `apply_scm_sco` saturation step is a separate (still
+    /// `O(N³)`) bottleneck — Phase 11 perf #1 only fixes the
+    /// post-saturation transitive reduction, so we time
+    /// [`RlProgram::classify_now`] in isolation, not the full
+    /// `classify` call. `#[ignore]`-tagged; run under
+    /// `--test-threads=1 --ignored`.
+    #[test]
+    #[ignore = "stress test — run under --test-threads=1 --ignored"]
+    fn rl_classify_thousand_concept_linear_chain_post_saturation_completes_fast() {
+        let n: u32 = 1000;
+        let mut o = Ontology::new();
+        let names: Vec<ConceptName> = (0..n).map(|i| cn(&mut o, &format!("C{i}"))).collect();
+        for w in names.windows(2) {
+            o.add_axiom(Axiom::SubClassOf(
+                Concept::named(w[0]),
+                Concept::named(w[1]),
+            ));
+        }
+        // Saturate (the closed subclass hierarchy is now built in
+        // a single pass; this test pins the post-saturation
+        // reduction.)
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        let original_concept_count = o.interner().concept_count();
+
+        let start = std::time::Instant::now();
+        let h = prog.classify_now(original_concept_count);
+        let elapsed = start.elapsed();
+
+        eprintln!("RL 1000-concept post-saturation classify_now wall-clock: {elapsed:?}");
+        assert_eq!(
+            h.direct_subsumptions.len(),
+            (n as usize) - 1,
+            "expected exactly {} direct edges in linear chain",
+            n - 1
+        );
+        assert!(
+            elapsed.as_secs_f64() < 1.0,
+            "1000-concept RL post-saturation classify_now must finish in <1s; took {elapsed:?}"
+        );
+    }
+
+    // ---------------------------------------- Phase 11 perf #3
+    // RL coverage broadened: the next six tests pin the new rules
+    // (prp-asyp, prp-irp, prp-pdw, cls-hv1, cls-hv2, cls-maxc0) and
+    // the matching `classify_supported` updates. Together they close
+    // the "ontology is 99 % RL-clean but uses ObjectHasValue" cliff
+    // the perf review called out.
+
+    /// `prp-asyp`: `Asymmetric(R), R(a, b), R(b, a) → ⊥`. The fast
+    /// path must detect inconsistency without going to the SROIQ
+    /// tableau, and the realisation must be empty.
+    #[test]
+    fn rl_handles_asymmetric_role() {
+        let mut o = Ontology::new();
+        let r = o.interner_mut().intern_role("R");
+        let a = o.interner_mut().intern_individual("a");
+        let b = o.interner_mut().intern_individual("b");
+        o.add_axiom(Axiom::AsymmetricObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), b, a));
+        assert!(
+            classify_supported(&o),
+            "AsymmetricObjectProperty must be supported by perf #3"
+        );
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.is_inconsistent(),
+            "Asym(R) ∧ R(a,b) ∧ R(b,a) must clash — perf #3 prp-asyp"
+        );
+
+        // Realisation reports empty per the inconsistency convention.
+        let r = realize(&o);
+        assert!(
+            r.assertions.is_empty(),
+            "inconsistent ontology realises empty: {:?}",
+            r.assertions
+        );
+    }
+
+    /// `prp-irp`: `Irreflexive(R), R(a, a) → ⊥`.
+    #[test]
+    fn rl_handles_irreflexive_role() {
+        let mut o = Ontology::new();
+        let r = o.interner_mut().intern_role("R");
+        let a = o.interner_mut().intern_individual("a");
+        o.add_axiom(Axiom::IrreflexiveObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, a));
+        assert!(
+            classify_supported(&o),
+            "IrreflexiveObjectProperty must be supported by perf #3"
+        );
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.is_inconsistent(),
+            "Irr(R) ∧ R(a,a) must clash — perf #3 prp-irp"
+        );
+
+        let r = realize(&o);
+        assert!(r.assertions.is_empty());
+    }
+
+    /// `prp-pdw`: `DisjointObjectProperties(P, Q), P(a, b), Q(a, b) → ⊥`.
+    #[test]
+    fn rl_handles_disjoint_properties() {
+        let mut o = Ontology::new();
+        let p = o.interner_mut().intern_role("P");
+        let q = o.interner_mut().intern_role("Q");
+        let a = o.interner_mut().intern_individual("a");
+        let b = o.interner_mut().intern_individual("b");
+        o.add_axiom(Axiom::DisjointObjectProperties(vec![
+            Role::Atomic(p),
+            Role::Atomic(q),
+        ]));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(p), a, b));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(q), a, b));
+        assert!(
+            classify_supported(&o),
+            "DisjointObjectProperties must be supported by perf #3"
+        );
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.is_inconsistent(),
+            "Disj(P, Q) ∧ P(a, b) ∧ Q(a, b) must clash — perf #3 prp-pdw"
+        );
+
+        let r = realize(&o);
+        assert!(r.assertions.is_empty());
+    }
+
+    /// `cls-hv1` (and `cls-hv2`): `C ⊑ ∃R.{alice}, C(bob) → R(bob, alice)`.
+    #[test]
+    fn rl_handles_object_has_value() {
+        let mut o = Ontology::new();
+        let c = cn(&mut o, "C");
+        let r = o.interner_mut().intern_role("R");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        // C ⊑ ∃R.{alice}.
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(c),
+            Concept::exists(Role::Atomic(r), Concept::nominal(alice)),
+        ));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(c), bob));
+        assert!(
+            classify_supported(&o),
+            "ObjectHasValue (∃R.{{a}}) on RHS must be supported by perf #3"
+        );
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.has_role_assertion(r, bob, alice),
+            "cls-hv1 must derive R(bob, alice): role_assertions = {:?}",
+            prog.role_assertions_btree()
+        );
+        assert!(
+            !prog.is_inconsistent(),
+            "no clash expected — perf #3 cls-hv1 only emits role facts"
+        );
+    }
+
+    /// `cls-hv2` directionality soundness:
+    /// - One-way `SubClassOf(C, ∃R.{alice})` + `R(bob, alice)` must NOT derive `C(bob)`.
+    /// - One-way `SubClassOf(∃R.{alice}, C)` + `R(bob, alice)` MUST derive `C(bob)`.
+    /// - `EquivalentClasses(C, ∃R.{alice})` triggers both `cls-hv1` and `cls-hv2`.
+    #[test]
+    fn rl_cls_hv2_reverse_emits_class_membership() {
+        // 1. One-way RHS `C ⊑ ∃R.{alice}` must NOT trigger `cls-hv2`.
+        let mut o_one_way_rhs = Ontology::new();
+        let c = cn(&mut o_one_way_rhs, "C");
+        let r = o_one_way_rhs.interner_mut().intern_role("R");
+        let alice = o_one_way_rhs.interner_mut().intern_individual("alice");
+        let bob = o_one_way_rhs.interner_mut().intern_individual("bob");
+        o_one_way_rhs.add_axiom(Axiom::SubClassOf(
+            Concept::named(c),
+            Concept::exists(Role::Atomic(r), Concept::nominal(alice)),
+        ));
+        o_one_way_rhs.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), bob, alice));
+        assert!(classify_supported(&o_one_way_rhs));
+        let mut prog_rhs = RlProgram::from_ontology(&o_one_way_rhs).expect("valid RL ontology");
+        prog_rhs.saturate();
+        assert!(
+            !prog_rhs.has_class_membership(c, bob),
+            "one-way SubClassOf(C, ∃R.{{alice}}) must NOT fire cls-hv2: {:?}",
+            prog_rhs.class_membership_btree()
+        );
+
+        // 2. One-way LHS `∃R.{alice} ⊑ C` MUST fire `cls-hv2` and NOT `cls-hv1`.
+        let mut o_lhs = Ontology::new();
+        let c2 = cn(&mut o_lhs, "C");
+        let r2 = o_lhs.interner_mut().intern_role("R");
+        let alice2 = o_lhs.interner_mut().intern_individual("alice");
+        let bob2 = o_lhs.interner_mut().intern_individual("bob");
+        let carol2 = o_lhs.interner_mut().intern_individual("carol");
+        o_lhs.add_axiom(Axiom::SubClassOf(
+            Concept::exists(Role::Atomic(r2), Concept::nominal(alice2)),
+            Concept::named(c2),
+        ));
+        o_lhs.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(r2),
+            bob2,
+            alice2,
+        ));
+        o_lhs.add_axiom(Axiom::ClassAssertion(Concept::named(c2), carol2));
+        assert!(classify_supported(&o_lhs));
+        let mut prog_lhs = RlProgram::from_ontology(&o_lhs).expect("valid RL ontology");
+        prog_lhs.saturate();
+        assert!(
+            prog_lhs.has_class_membership(c2, bob2),
+            "cls-hv2 must derive C(bob) from R(bob, alice) + (∃R.{{alice}} ⊑ C): {:?}",
+            prog_lhs.class_membership_btree()
+        );
+        assert!(
+            !prog_lhs.has_role_assertion(r2, carol2, alice2),
+            "one-way SubClassOf(∃R.{{alice}}, C) must NOT fire cls-hv1"
+        );
+
+        // 3. `EquivalentClasses(C, ∃R.{alice})` fires BOTH `cls-hv1` and `cls-hv2`.
+        let mut o_eq = Ontology::new();
+        let c3 = cn(&mut o_eq, "C");
+        let r3 = o_eq.interner_mut().intern_role("R");
+        let alice3 = o_eq.interner_mut().intern_individual("alice");
+        let bob3 = o_eq.interner_mut().intern_individual("bob");
+        let carol3 = o_eq.interner_mut().intern_individual("carol");
+        o_eq.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::named(c3),
+            Concept::exists(Role::Atomic(r3), Concept::nominal(alice3)),
+        ]));
+        o_eq.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(r3),
+            bob3,
+            alice3,
+        ));
+        o_eq.add_axiom(Axiom::ClassAssertion(Concept::named(c3), carol3));
+        assert!(classify_supported(&o_eq));
+        let mut prog_eq = RlProgram::from_ontology(&o_eq).expect("valid RL ontology");
+        prog_eq.saturate();
+        assert!(prog_eq.has_class_membership(c3, bob3));
+        assert!(prog_eq.has_role_assertion(r3, carol3, alice3));
+    }
+
+    /// `cls-maxc0`: `C ⊑ ≤0 R.D, C(a), R(a, b), D(b) → ⊥`.
+    #[test]
+    fn rl_handles_max_cardinality_zero() {
+        let mut o = Ontology::new();
+        let c = cn(&mut o, "C");
+        let d = cn(&mut o, "D");
+        let r = o.interner_mut().intern_role("R");
+        let a = o.interner_mut().intern_individual("a");
+        let b = o.interner_mut().intern_individual("b");
+        // C ⊑ ≤0 R.D.
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(c),
+            Concept::at_most(0, Role::Atomic(r), Concept::named(d)),
+        ));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(c), a));
+        o.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(d), b));
+        assert!(
+            classify_supported(&o),
+            "≤0 R.D on RHS must be supported by perf #3"
+        );
+
+        let mut prog = RlProgram::from_ontology(&o).expect("valid RL test ontology");
+        prog.saturate();
+        assert!(
+            prog.is_inconsistent(),
+            "C(a) ∧ R(a, b) ∧ D(b) under C ⊑ ≤0 R.D must clash — perf #3 cls-maxc0"
+        );
+
+        let r = realize(&o);
+        assert!(r.assertions.is_empty());
+    }
+
+    /// `classify_supported` must return `true` on a small ontology
+    /// using each of the new perf #3 axiom shapes simultaneously.
+    #[test]
+    fn rl_classify_supported_accepts_new_shapes() {
+        let mut o = Ontology::new();
+        let c = cn(&mut o, "C");
+        let d = cn(&mut o, "D");
+        let r = o.interner_mut().intern_role("R");
+        let p = o.interner_mut().intern_role("P");
+        let q = o.interner_mut().intern_role("Q");
+        let alice = o.interner_mut().intern_individual("alice");
+        // Asymmetric, irreflexive, disjoint property pair.
+        o.add_axiom(Axiom::AsymmetricObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::IrreflexiveObjectProperty(Role::Atomic(r)));
+        o.add_axiom(Axiom::DisjointObjectProperties(vec![
+            Role::Atomic(p),
+            Role::Atomic(q),
+        ]));
+        // ObjectHasValue.
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(c),
+            Concept::exists(Role::Atomic(r), Concept::nominal(alice)),
+        ));
+        // ≤0 R.D.
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(c),
+            Concept::at_most(0, Role::Atomic(r), Concept::named(d)),
+        ));
+        assert!(
+            classify_supported(&o),
+            "all five perf #3 shapes must be accepted simultaneously"
+        );
+    }
+
+    /// `classify_supported` must STILL reject shapes the rule
+    /// subset cannot derive — specifically `≤n R.C` for `n ≥ 1`,
+    /// which would require a same-as union-find. The perf #3
+    /// extension must NOT over-broaden.
+    #[test]
+    fn rl_classify_supported_still_rejects_unsupported() {
+        // ≤2 R.C is in OWL 2 RL syntax (sup position accepts
+        // `≤0/1`) but our rule subset doesn't fire on n ≥ 1.
+        // Specifically the `is_concept_in_rl_sup` profile predicate
+        // accepts `n ∈ {0, 1}` only — `≤2 R.C` is also outside the
+        // `is_in_rl` profile guard, so `classify_supported` must
+        // reject.
+        let mut o = Ontology::new();
+        let c = cn(&mut o, "C");
+        let d = cn(&mut o, "D");
+        let r = o.interner_mut().intern_role("R");
+        // C ⊑ ≤2 R.D — n = 2 is unsupported.
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(c),
+            Concept::at_most(2, Role::Atomic(r), Concept::named(d)),
+        ));
+        assert!(
+            !classify_supported(&o),
+            "≤2 R.C must NOT satisfy classify_supported — perf #3 must not over-broaden"
+        );
+
+        // Functional / inverse-functional are also explicitly out
+        // (deferred — they need a same-as union-find).
+        let mut o2 = Ontology::new();
+        let r = o2.interner_mut().intern_role("R");
+        o2.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(r)));
+        assert!(
+            !classify_supported(&o2),
+            "FunctionalObjectProperty must NOT be supported by perf #3 (deferred)"
+        );
+
+        let mut o3 = Ontology::new();
+        let r = o3.interner_mut().intern_role("R");
+        o3.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(r)));
+        assert!(
+            !classify_supported(&o3),
+            "InverseFunctionalObjectProperty must NOT be supported by perf #3 (deferred)"
+        );
+    }
+
+    #[test]
+    fn classify_with_cancel_returns_cancelled_on_pre_tripped_token() {
+        use crate::cancel::CancellationToken;
+        let mut o = Ontology::new();
+        let a = o.interner_mut().intern_concept("A");
+        let b = o.interner_mut().intern_concept("B");
+        o.add_axiom(Axiom::SubClassOf(Concept::named(a), Concept::named(b)));
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let outcome = classify_with_cancel(&o, Some(&token));
+        assert!(outcome.is_err(), "pre-tripped token must abort RL classify");
+    }
+
+    #[test]
+    fn fbf_mid_delta_cancellation_rolls_back_atomically_and_retries() {
+        use crate::cancel::CancellationToken;
+        let mut o = Ontology::new();
+        let worker = cn(&mut o, "Worker");
+        let senior = cn(&mut o, "Senior");
+        let dept = cn(&mut o, "Dept");
+        let works_in = o.interner_mut().intern_role("worksIn");
+        let reports_to = o.interner_mut().intern_role("reportsTo");
+
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(senior),
+            Concept::named(worker),
+        ));
+        o.add_axiom(Axiom::TransitiveObjectProperty(Role::Atomic(reports_to)));
+        o.add_axiom(Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Chain(vec![Role::Atomic(reports_to), Role::Atomic(works_in)]),
+            Role::Atomic(works_in),
+        ));
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::and([
+                Concept::named(worker),
+                Concept::exists(Role::Atomic(works_in), Concept::named(dept)),
+            ]),
+            Concept::named(senior),
+        ));
+
+        let hub = o.interner_mut().intern_individual("hub");
+        let lead = o.interner_mut().intern_individual("lead");
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(dept), hub));
+        o.add_axiom(Axiom::ClassAssertion(Concept::named(worker), lead));
+        let lead_hub = Axiom::ObjectPropertyAssertion(Role::Atomic(works_in), lead, hub);
+        o.add_axiom(lead_hub.clone());
+
+        // > 300 workers so D-step, B-step, and F-step each hit the 256-step cancel checks!
+        for i in 0..320 {
+            let u = o.interner_mut().intern_individual(&format!("u_{i}"));
+            o.add_axiom(Axiom::ClassAssertion(Concept::named(worker), u));
+            o.add_axiom(Axiom::ObjectPropertyAssertion(
+                Role::Atomic(reports_to),
+                u,
+                lead,
+            ));
+        }
+
+        let mut prog = RlProgram::from_ontology(&o).unwrap();
+        prog.saturate();
+        let snap_classes = prog.class_membership_btree();
+        let snap_roles = prog.role_assertions_btree();
+        let snap_inconsistent = prog.is_inconsistent();
+
+        let mut saw_cancel = false;
+        for checks in 1..=12 {
+            let cancel = CancellationToken::after_checks(checks);
+            let res = prog.apply_delta_with_cancel(&[], std::slice::from_ref(&lead_hub), Some(&cancel));
+            if res.is_err() {
+                saw_cancel = true;
+                assert_eq!(
+                    prog.class_membership_btree(),
+                    snap_classes,
+                    "checks={checks}: cancelled FBF delta must restore exact classes"
+                );
+                assert_eq!(
+                    prog.role_assertions_btree(),
+                    snap_roles,
+                    "checks={checks}: cancelled FBF delta must restore exact roles"
+                );
+                assert_eq!(prog.is_inconsistent(), snap_inconsistent);
+            } else {
+                // Re-insert so the next check budget tests from the same baseline.
+                prog.apply_delta(std::slice::from_ref(&lead_hub), &[]);
+                assert_eq!(prog.class_membership_btree(), snap_classes);
+                assert_eq!(prog.role_assertions_btree(), snap_roles);
+            }
+        }
+        assert!(
+            saw_cancel,
+            "at least one check budget must have tripped mid-FBF to exercise rollback"
+        );
+
+        // Fresh uncancelled retry succeeds and matches fresh saturation.
+        prog.apply_delta(&[], std::slice::from_ref(&lead_hub));
+        assert!(!prog.has_class_membership(senior, lead));
+        assert!(prog.has_class_membership(worker, lead));
+    }
+}

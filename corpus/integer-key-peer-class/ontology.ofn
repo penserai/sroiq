@@ -1,0 +1,16 @@
+Prefix(:=<urn:integer-key-peer-class:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(Class(:Keyed))
+ Declaration(DataProperty(:p))
+ Declaration(DataProperty(:trigger))
+ Declaration(NamedIndividual(:a))
+ Declaration(NamedIndividual(:b))
+ HasKey(:Keyed () (:p))
+ ClassAssertion(:Keyed :a)
+ 
+ DifferentIndividuals(:a :b)
+ DataPropertyAssertion(:p :b "0"^^xsd:integer)
+ ClassAssertion(DataSomeValuesFrom(:p DataOneOf("0"^^xsd:integer)) :a)
+ ClassAssertion(DataSomeValuesFrom(:trigger xsd:integer) :a)
+)

@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/equivalence-via-cycle#>)
+Ontology(<http://owl2-tests/equivalence-via-cycle-conclusion>
+ClassAssertion(:A :x)
+)

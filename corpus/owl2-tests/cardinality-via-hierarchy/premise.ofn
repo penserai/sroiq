@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/cardinality-via-hierarchy#>)
+Ontology(<http://owl2-tests/cardinality-via-hierarchy>
+Declaration(Class(:Childless))
+Declaration(Class(:NoChildren))
+Declaration(ObjectProperty(:hasChild))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubClassOf(:NoChildren ObjectMaxCardinality(0 :hasChild))
+SubClassOf(:Childless :NoChildren)
+ClassAssertion(:Childless :alice)
+ObjectPropertyAssertion(:hasChild :alice :bob)
+)

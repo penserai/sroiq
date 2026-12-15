@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/datatype-def-via-concept#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-def-via-concept>
+Declaration(Datatype(:Adult))
+Declaration(DataProperty(:age))
+Declaration(Class(:LegallyAdult))
+Declaration(NamedIndividual(:alice))
+DatatypeDefinition(:Adult DatatypeRestriction(xsd:integer xsd:minInclusive "18"^^xsd:integer))
+SubClassOf(:LegallyAdult DataAllValuesFrom(:age :Adult))
+ClassAssertion(:LegallyAdult :alice)
+DataPropertyAssertion(:age :alice "10"^^xsd:integer)
+)

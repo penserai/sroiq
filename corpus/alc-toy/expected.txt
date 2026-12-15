@@ -1,0 +1,13 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+http://sroiq-corpus/alc-toy#A http://sroiq-corpus/alc-toy#B
+http://sroiq-corpus/alc-toy#B http://sroiq-corpus/alc-toy#C
+http://sroiq-corpus/alc-toy#D http://sroiq-corpus/alc-toy#E
+
+[realization]
+http://sroiq-corpus/alc-toy#A http://sroiq-corpus/alc-toy#alice
+http://sroiq-corpus/alc-toy#E http://sroiq-corpus/alc-toy#bob

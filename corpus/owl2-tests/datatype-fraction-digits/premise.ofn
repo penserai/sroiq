@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/datatype-fraction-digits#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-fraction-digits>
+Declaration(DataProperty(:price))
+Declaration(NamedIndividual(:item))
+DataPropertyRange(:price DatatypeRestriction(xsd:decimal xsd:fractionDigits "2"^^xsd:integer))
+DataPropertyAssertion(:price :item "9.999"^^xsd:decimal)
+)

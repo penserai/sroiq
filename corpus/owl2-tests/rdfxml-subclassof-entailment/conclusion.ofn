@@ -1,0 +1,3 @@
+Ontology(<http://owl2-tests/rdfxml-subclassof-entailment>
+ClassAssertion(<http://owl2-tests/rdfxml-subclassof-entailment#Mammal> <http://owl2-tests/rdfxml-subclassof-entailment#felix>)
+)

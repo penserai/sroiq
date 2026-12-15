@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/has-self-entails#>)
+Ontology(<http://owl2-tests/has-self-entails>
+Declaration(Class(:Narcissist))
+Declaration(ObjectProperty(:loves))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Narcissist ObjectHasSelf(:loves))
+ClassAssertion(:Narcissist :alice)
+)

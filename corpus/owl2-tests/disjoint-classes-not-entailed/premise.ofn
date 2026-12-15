@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/disjoint-classes-not-entailed#>)
+Ontology(<http://owl2-tests/disjoint-classes-not-entailed>
+Declaration(Class(:Cat))
+Declaration(Class(:Mammal))
+SubClassOf(:Cat :Mammal)
+)

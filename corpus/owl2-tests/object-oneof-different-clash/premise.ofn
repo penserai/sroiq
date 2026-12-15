@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/object-oneof-different-clash#>)
+Ontology(<http://owl2-tests/object-oneof-different-clash>
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+ClassAssertion(ObjectOneOf(:alice) :bob)
+DifferentIndividuals(:alice :bob)
+)

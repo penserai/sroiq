@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/object-property-range-entails#>)
+Ontology(<http://owl2-tests/object-property-range-entails-conclusion>
+ClassAssertion(:Person :bob)
+)

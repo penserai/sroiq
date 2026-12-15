@@ -1,0 +1,14 @@
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix : <http://owl2-tests/turtle-property-chain#> .
+
+:hasParent a owl:ObjectProperty .
+:hasBrother a owl:ObjectProperty .
+:hasUncle a owl:ObjectProperty ;
+          owl:propertyChainAxiom ( :hasParent :hasBrother ) .
+
+:alice :hasParent :bob .
+:bob :hasBrother :charlie .
+:alice a owl:NamedIndividual .
+:bob a owl:NamedIndividual .
+:charlie a owl:NamedIndividual .

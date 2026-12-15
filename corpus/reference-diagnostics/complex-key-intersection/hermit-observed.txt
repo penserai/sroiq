@@ -1,0 +1,12 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:keys:intersection:A urn:keys:intersection:a
+urn:keys:intersection:A urn:keys:intersection:b
+urn:keys:intersection:B urn:keys:intersection:a
+urn:keys:intersection:B urn:keys:intersection:b

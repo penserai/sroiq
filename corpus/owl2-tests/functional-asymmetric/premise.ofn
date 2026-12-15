@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/functional-asymmetric#>)
+Ontology(<http://owl2-tests/functional-asymmetric>
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+FunctionalObjectProperty(:R)
+AsymmetricObjectProperty(:R)
+ObjectPropertyAssertion(:R :alice :bob)
+ObjectPropertyAssertion(:R :bob :alice)
+)

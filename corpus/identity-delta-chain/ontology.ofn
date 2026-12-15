@@ -1,0 +1,11 @@
+Prefix(:=<urn:identity-delta:chain:>)
+Ontology(
+ Declaration(Class(:C))
+ Declaration(NamedIndividual(:a))
+ Declaration(NamedIndividual(:b))
+ Declaration(NamedIndividual(:c))
+ Declaration(NamedIndividual(:d))
+ ClassAssertion(:C :a)
+ SameIndividual(:a :b :c)
+ DifferentIndividuals(:c :d)
+)

@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/data-property-via-domain-and-cardinality#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-via-domain-and-cardinality>
+Declaration(Class(:Person))
+Declaration(Class(:Robot))
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:r2d2))
+DataPropertyDomain(:age :Person)
+SubClassOf(:Robot DataMaxCardinality(0 :age))
+DisjointClasses(:Person :Robot)
+ClassAssertion(:Robot :r2d2)
+DataPropertyAssertion(:age :r2d2 "100"^^xsd:integer)
+)

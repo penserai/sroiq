@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/asymmetric-clash#>)
+Ontology(<http://owl2-tests/asymmetric-clash>
+AsymmetricObjectProperty(:hasParent)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+ObjectPropertyAssertion(:hasParent :bob :alice)
+)

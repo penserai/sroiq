@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/data-property-range-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-range-clash>
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:age xsd:nonNegativeInteger)
+DataPropertyAssertion(:age :alice "-5"^^xsd:integer)
+)

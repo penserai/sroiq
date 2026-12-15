@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/disjoint-union-three-way-clash#>)
+Ontology(<http://owl2-tests/disjoint-union-three-way-clash>
+Declaration(Class(:Vehicle))
+Declaration(Class(:Car))
+Declaration(Class(:Truck))
+Declaration(Class(:Bicycle))
+Declaration(NamedIndividual(:v))
+DisjointUnion(:Vehicle :Car :Truck :Bicycle)
+ClassAssertion(:Truck :v)
+ClassAssertion(:Bicycle :v)
+)

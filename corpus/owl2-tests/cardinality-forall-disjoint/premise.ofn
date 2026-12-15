@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/cardinality-forall-disjoint#>)
+Ontology(<http://owl2-tests/cardinality-forall-disjoint>
+Declaration(Class(:Owner))
+Declaration(Class(:Cat))
+Declaration(Class(:Dog))
+Declaration(ObjectProperty(:owns))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Owner ObjectMinCardinality(2 :owns :Cat))
+SubClassOf(:Owner ObjectAllValuesFrom(:owns :Dog))
+DisjointClasses(:Cat :Dog)
+ClassAssertion(:Owner :alice)
+)

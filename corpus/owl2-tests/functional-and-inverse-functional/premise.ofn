@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/functional-and-inverse-functional#>)
+Ontology(<http://owl2-tests/functional-and-inverse-functional>
+Declaration(ObjectProperty(:bestFriend))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:charlie))
+Declaration(NamedIndividual(:dora))
+FunctionalObjectProperty(:bestFriend)
+InverseFunctionalObjectProperty(:bestFriend)
+ObjectPropertyAssertion(:bestFriend :alice :bob)
+ObjectPropertyAssertion(:bestFriend :alice :charlie)
+DifferentIndividuals(:bob :charlie)
+)

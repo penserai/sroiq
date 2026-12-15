@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/equivalent-classes-not-entailed#>)
+Ontology(<http://owl2-tests/equivalent-classes-not-entailed>
+EquivalentClasses(:Cat :Mammal)
+)

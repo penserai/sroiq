@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/all-different-three-clash#>)
+Ontology(<http://owl2-tests/all-different-three-clash>
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:charlie))
+DifferentIndividuals(:alice :bob :charlie)
+SameIndividual(:alice :bob)
+)

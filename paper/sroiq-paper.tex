@@ -1,0 +1,574 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.88in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+\emergencystretch=1.5em
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\newtheorem{definition}{Definition}
+\newtheorem{remark}{Remark}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  backgroundcolor=\color{gray!6}
+}
+
+\newcommand{\SROIQ}{\texorpdfstring{\ensuremath{\mathcal{SROIQ}(\mathcal{D})}}{SROIQ(D)}}
+\newcommand{\SROIQobj}{\texorpdfstring{\ensuremath{\mathcal{SROIQ}}}{SROIQ}}
+\newcommand{\SHIF}{\texorpdfstring{\ensuremath{\mathcal{SHIF}}}{SHIF}}
+\newcommand{\SHOIN}{\texorpdfstring{\ensuremath{\mathcal{SHOIN}(\mathcal{D})}}{SHOIN(D)}}
+\newcommand{\ALEHIF}{\texorpdfstring{\ensuremath{\mathcal{ALEHIF}^+}}{ALEHIF+}}
+\newcommand{\EL}{\texorpdfstring{\ensuremath{\mathcal{EL}}}{EL}}
+\newcommand{\system}{\texorpdfstring{\textsc{Sroiq}}{SROIQ}}
+\newcommand{\leanref}[1]{\texttt{\small #1}}
+\newcommand{\us}{\_\allowbreak}
+
+\title{\textbf{\system: A Byte-Deterministic, Source-Certified Hybrid OWL~2~DL Reasoner with Three-Tier Incremental Updates, Worst-Case Optimal SPARQL-OWL Joins, and Lean~4 Formal Verification}}
+
+\author{
+  Renzo Sanchez-Silva (\texttt{renzo@tesserai.io}) \quad and \quad Gemini Neon\\[4pt]
+  \texttt{https://github.com/penserai/sroiq}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Deploying full OWL~2~DL (\SROIQ) reasoning in production knowledge-graph and enterprise-AI systems faces a persistent four-way trade-off among \emph{logical completeness}, \emph{query and update latency}, \emph{determinism}, and \emph{verifiable auditability}. Commercial triple stores (e.g., Ontotext GraphDB, OpenLink Virtuoso, Oxford RDFox, Stardog) achieve high throughput by restricting inference to polynomial profiles (RDFS, OWL~2~RL/EL/QL, or Datalog), silently dropping entailments that depend on disjunctions, nominals, existential equivalences, or qualified cardinality restrictions. Conversely, complete OWL~2~DL tableau reasoners (e.g., Konclude, HermiT, Openllet) incur JVM overhead, exhibit multi-threaded non-determinism, lack sub-millisecond incremental ABox maintenance, or require out-of-process RPC round-trips.
+
+We present \system, an embeddable, byte-deterministic, full \SROIQ\ reasoner implemented as a pure-Rust eight-crate standalone workspace (with downstream in-process connectors for Oxigraph, W3C SPARQL-HTTP, Neo4j, JVM/JNI, and CPython/PyO3). \system\ unifies six algorithmic mechanisms inside a single architecture:
+(1)~\emph{source-certified finite-model witnessing} (Proposition~\ref{prop:countermodel}), which refutes non-entailments via SAT-proposed interpretations independently checked against the unnormalized OWL~2~DL AST;
+(2)~\emph{source-certified finite-population cancellation and functional fibre divisibility} (Proposition~\ref{prop:population}) for algebraic cardinality refutation;
+(3)~\emph{hybrid Horn-\SHIF\ consequence saturation with certified multi-residue projection};
+(4)~\emph{three-tier incremental ABox realization} unifying backward-pruned FBF/DRed for dense and hub-centric OWL~2~RL graphs (Theorem~\ref{thm:fbf}), disjoint-union connected-component isolation for full \SROIQ\ (Theorem~\ref{thm:disjoint-union}), and intra-component directed influence-cone isolation for positive single-hub graphs (Theorem~\ref{thm:directed-cone});
+(5)~\emph{two-sided RBox-DFA role query sandwich indexing paired with Worst-Case Optimal Leapfrog Triejoin} (Theorem~\ref{thm:wcoj}) for cyclic SPARQL-OWL queries; and
+(6)~\emph{fail-closed, zero-\texttt{sorry}, zero-custom-\texttt{axiom} Lean~4 (core \texttt{Init}-only) countermodel and constructive subsumption export}, alongside structured hypertableau proof-trace export in Lean~4 and LFSC.
+Every proposition and theorem in this paper (44 formal lemmas and verbatim exported certificates) is machine-verified by the \textbf{Lean~4~v4.36.0} kernel with zero \texttt{sorry} and zero custom axioms, and published with all raw datasets and SHA-256 manifests alongside this preprint.
+
+Across all six official ORE~2015 competition tracks (90 ontologies streamed from Zenodo \texttt{DOI~10.5281/zenodo.18578}, 73 non-skipped under a 20\,MiB XML guard, 20\,s timeout), \system\ achieves \textbf{0 mismatches} against Konclude~v0.7.0, HermiT~1.4.5, and ELK~0.6.0, completing 71/73 ontologies (2 \system\ timeouts vs.\ 3 HermiT timeouts) and winning \textbf{58 of 70 (82.9\%)} timed head-to-head matchups against Konclude---including a \textbf{25--0 sweep} on EL classification and consistency (4.98$\times$--5.62$\times$ aggregate, 8.59$\times$--8.90$\times$ geometric mean) and \textbf{11--1} on DL classification (3.09$\times$ aggregate, 5.15$\times$ geometric mean)---while classifying real \textsc{Galen} (\ALEHIF, 2,748 classes) in 328.4\,ms internal classification (675.1\,ms cold CLI) with \textbf{0 taxonomy disputes} (5.09$\times$ faster than HermiT). On compact LUBM-schema stress tests up to \textsc{LUBM-200} (90,200 individuals, 282,232 axioms), \system\ scales linearly (\texttt{realize}~=~554.1\,ms, Peak RSS~=~1,365.4\,MiB), and Leapfrog Triejoin evaluates cyclic \textsc{Q9} in \textbf{14.3\,ms} on \textsc{LUBM-100} (158.0$\times$ faster than naive backtracking; 2.01$\times$ faster than optimized backtracking) and \textbf{30.4\,ms} on \textsc{LUBM-200}. On 100\%-connected 100,000-individual OWL~2~RL hub graphs (200,012 axioms), Tier~0 backward-pruned FBF executes updates in \textbf{3.9\,$\mu$s ADD / 3.3\,$\mu$s DEL / 5.6\,$\mu$s MIXED} p50 (\textbf{45,192$\times$--53,642$\times$} faster than cold session realization, and \textbf{27,644$\times$} faster than unpruned naive DRed on hub-adjacent deletions) and \textbf{1.02\,ms DEL / 0.40\,ms ADD} on 498-individual central hub cuts; beyond RL, Tier~1 full-DL localized updates execute in \textbf{0.82\,ms ADD / 0.71\,ms DEL} p50 on 100k-individual graphs (\textbf{639$\times$--737$\times$} speedup), while Tier~2 directed-cone updates accelerate single-hub \textsc{LUBM-1} churn by \textbf{168$\times$--344$\times$} (1.31\,ms ADD / 0.64\,ms DEL p50). In live Dockerized evaluations on \textsc{UOBM-DL-1} (\SHOIN), \system\ returns \textbf{100\% complete} answers (\texttt{Student}=160, \texttt{BusyStudent}=14, \texttt{DepartmentChair}=5) while loading 1.93$\times$ faster and querying 237$\times$ faster than GraphDB Free~10.8.1 (\texttt{owl2-rl-optimized}), whereas both GraphDB and Virtuoso Open-Source~7 (\texttt{rdfs\_rule\_set} enabled) derive 160 \texttt{Student} rows yet return zero rows on \texttt{BusyStudent} and \texttt{DepartmentChair}.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+The W3C OWL~2 Web Ontology Language grounds ontology-mediated knowledge representation in the decidable Description Logic \SROIQ~\cite{horrocks2006sroiq}. Despite two decades of advances in hypertableau~\cite{motik2009hypertableau,glimm2014hermit}, consequence-based saturation~\cite{kazakov2009cb,kazakov2014elk,bate2016shiq}, and saturation-guided heuristics~\cite{steigmiller2014konclude}, production knowledge-graph deployments continue to face a sharp operational divide:
+\begin{itemize}
+  \item \textbf{Profile-restricted triple stores} (Ontotext GraphDB, OpenLink Virtuoso, Oxford RDFox~\cite{motik2019dred}, Stardog, Ontop~\cite{calvanese2017ontop}) materialize RDFS, OWL~2~RL, or Datalog closures at high throughput, but silently drop entailments requiring qualified number restrictions ($\ge n\,R.C$), disjunctions ($C \sqcup D$), nominals ($\{a\}$), or existential class equivalences ($A \equiv B \sqcap \exists R.C$).
+  \item \textbf{Standalone OWL~2~DL reasoners} (Konclude, HermiT, Pellet/Openllet~\cite{sirin2007pellet}, FaCT++~\cite{tsarkov2006factpp}) deliver full completeness, yet rely on batch re-realization, JVM runtimes, or non-deterministic multi-threaded work stealing (for instance, multi-threaded Konclude~v0.7.0 drops 14 \texttt{BusyStudent} instances on \textsc{UOBM-DL-1} that single-threaded Konclude and \system\ derive deterministically).
+  \item \textbf{Machine-verifiable trust} remains largely absent in production DL engines: regulated domains (biopharma, finance, safety-critical digital twins) increasingly demand independently checkable formal certificates and machine-verified meta-theory rather than unverified solver verdicts.
+\end{itemize}
+
+\paragraph{Contributions.} We present \system, a pure-Rust, byte-deterministic \SROIQ\ reasoner engineered for both standalone classification and in-process embedding. Our contributions are:
+\begin{enumerate}
+  \item \textbf{Source-Certified Witnessing, Population Cancellation, and Lean~4 Export (\S\ref{sec:cert}):} Untrusted SAT/quotient finite countermodel proposers (Proposition~\ref{prop:countermodel}) and algebraic finite-population / fibre-divisibility refuters (Proposition~\ref{prop:population}) certified strictly against the unnormalized OWL~2~DL AST, paired with fail-closed, zero-\texttt{sorry}, zero-custom-\texttt{axiom} Lean~4 (core \texttt{Init}-only) countermodel and constructive subsumption export.
+  \item \textbf{Hybrid Horn-\SHIF\ Saturation with Multi-Residue Projection (\S\ref{sec:shif}):} Forward consequence saturation extended with inverse and functional roles plus five fail-closed residue projections and locality-based module coupling, reducing real \textsc{Galen} classification from $>180$\,s to 328.4\,ms internal classification with 0 taxonomy disputes against Konclude~v0.7.0.
+  \item \textbf{Three-Tier Incremental ABox Realization (\S\ref{sec:inc}):} Complete formal proofs and zero-$O(N)$ implementation unifying: (a)~Tier~0 backward-pruned FBF/DRed for dense and 100\%-connected hub OWL~2~RL graphs with $O(|\mathrm{touched}|)$ cancellation rollback and $O(|\mathrm{net\_added}|)$ clash detection (Theorem~\ref{thm:fbf}; 3.9\,$\mu$s ADD / 3.3\,$\mu$s DEL at 100k hub-connected individuals; 27,644$\times$ faster than unpruned naive DRed); (b)~Tier~1 disjoint-union isolation for full \SROIQ\ disconnected components (Theorem~\ref{thm:disjoint-union}; 0.82\,ms ADD / 0.71\,ms DEL at 100k individuals); and (c)~Tier~2 intra-component directed influence cones inside positive single-hub graphs via a $\Delta \sqcup \mathbb{N}$ clique top-extension construction (Theorem~\ref{thm:directed-cone}; 1.31\,ms ADD / 0.64\,ms DEL on single-hub \textsc{LUBM-1}, 168$\times$--344$\times$ speedup).
+  \item \textbf{RBox-DFA Sandwich Indexing + Worst-Case Optimal Leapfrog Triejoin (\S\ref{sec:wcoj}):} Two-sided exact role query indexing combined with AGM-optimal Leapfrog Triejoin (Theorem~\ref{thm:wcoj}) for cyclic SPARQL-OWL BGPs (158.0$\times$ speedup over naive backtracking on \textsc{LUBM-100 Q9}).
+  \item \textbf{Complete Machine-Checked Lean~4 Formalization (\S\ref{sec:artifact}):} All propositions, theorems, and verbatim exported certificates (44 audited theorems) are formally proved in pure core-\texttt{Init} Lean~4~v4.36.0 (zero Mathlib, zero \texttt{sorry}, zero custom axioms, audited via \texttt{\#print axioms}). Formalization and adversarial differential review exposed and closed five subtle soundness edge cases in Tier~2 directed-cone isolation, one Lean~4 section-variable emission bug, and six soundness/scalability issues across RL, QL, Horn-\SHIF\ coupling, absorption, and empty-seeded classification (Remark~\ref{rem:lean-catches}).
+  \item \textbf{Transparent, Reproducible Evaluation (\S\ref{sec:eval}):} Full empirical evidence across all 6 ORE~2015 tracks, real \textsc{Galen}, \textsc{LUBM-1..200}, \textsc{UOBM-DL-1}, \textsc{NPD}, \textsc{Bio-OBDA}, \textsc{FIBO}, \textsc{Brick/SOSA}, and Dockerized GraphDB Free~10.8.1 and Virtuoso~7 (with \texttt{rdfs\_rule\_set} enabled), published with raw CSV/JSON data and SHA-256 checksums.
+\end{enumerate}
+
+% ============================================================================
+\section{Preliminaries, Formal Semantics, and Architecture}
+\label{sec:prelim}
+
+\subsection{Formal Syntax and Semantics of Object-Level \SROIQobj}
+
+Let $N_C$, $N_R$, and $N_I$ be countable, pairwise disjoint sets of atomic concept names, atomic role names, and individual names, respectively. A \emph{role expression} $R$ is an atomic role $r \in N_R$, an inverse role $r^-$, or the universal role $U$ (\texttt{owl:topObjectProperty}), with $r^{--} = r$ and $U^- = U$. \emph{Concepts} $C, D$ are formed by the grammar
+\[
+C, D ::= \top \mid \bot \mid A \mid \{a\} \mid \neg C \mid C \sqcap D \mid C \sqcup D \mid \exists R.C \mid \forall R.C \mid \exists R.\mathrm{Self} \mid {\ge n}\,R.C \mid {\le n}\,R.C,
+\]
+where $A \in N_C$, $a \in N_I$, and $n \in \mathbb{N}$. An ontology $\mathcal{O} = \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}$ is a finite set of TBox axioms ($C \sqsubseteq D$, $C \equiv D$, $\mathrm{Disjoint}(C, D)$, $\mathrm{Domain}(R, C)$, $\mathrm{Range}(R, C)$), RBox axioms ($R \sqsubseteq S$, $R_1 \circ \dots \circ R_m \sqsubseteq S$, $R \equiv S$, $\mathrm{Disjoint}(R, S)$, $\mathrm{Inv}(R, S)$, $\mathrm{Func}(R)$, $\mathrm{InvFunc}(R)$, $\mathrm{Refl}(R)$, $\mathrm{Irrefl}(R)$, $\mathrm{Sym}(R)$, $\mathrm{Asym}(R)$, $\mathrm{Trans}(R)$), and ABox assertions ($C(a)$, $R(a,b)$, $\neg R(a,b)$, $a = b$, $a \neq b$). Full OWL~2~DL (\SROIQ) additionally includes concrete datatypes $\mathcal{D}$ and \texttt{HasKey} axioms~\cite{horrocks2006sroiq}; our formalization in \leanref{SroiqProofs/Semantics.lean} models the complete object-level \SROIQobj\ fragment over arbitrary (finite or infinite) domains.
+
+\begin{definition}[Interpretations, Satisfaction, and Entailment]
+\label{def:semantics}
+An \emph{interpretation} $\mathcal{I} = (\Delta^\mathcal{I}, \cdot^\mathcal{I})$ consists of a nonempty domain $\Delta^\mathcal{I}$ and an interpretation function mapping each $A \in N_C$ to $A^\mathcal{I} \subseteq \Delta^\mathcal{I}$, each $r \in N_R$ to $r^\mathcal{I} \subseteq \Delta^\mathcal{I} \times \Delta^\mathcal{I}$, and each $a \in N_I$ to $a^\mathcal{I} \in \Delta^\mathcal{I}$, extended to role expressions by $(r^-)^\mathcal{I} = \{(y,x) \mid (x,y) \in r^\mathcal{I}\}$ and $U^\mathcal{I} = \Delta^\mathcal{I} \times \Delta^\mathcal{I}$, and to concepts inductively in the standard Tarskian way. Over arbitrary domains, qualified number restrictions are given by duplicate-free finite witness lists:
+\begin{align*}
+({\ge n}\,R.C)^\mathcal{I} &= \{ x \in \Delta^\mathcal{I} \mid \exists\, [y_1,\dots,y_k]\text{ pairwise distinct},\ k \ge n,\ \forall i.\ (x, y_i) \in R^\mathcal{I} \wedge y_i \in C^\mathcal{I} \}, \\
+({\le n}\,R.C)^\mathcal{I} &= \{ x \in \Delta^\mathcal{I} \mid \forall\, [y_1,\dots,y_k]\text{ pairwise distinct},\ (\forall i.\ (x, y_i) \in R^\mathcal{I} \wedge y_i \in C^\mathcal{I}) \Rightarrow k \le n \}.
+\end{align*}
+We write $\mathcal{I} \models \alpha$ if $\mathcal{I}$ satisfies axiom $\alpha$, $\mathcal{I} \models \mathcal{O}$ if $\mathcal{I} \models \alpha$ for all $\alpha \in \mathcal{O}$, $\mathrm{Consistent}(\mathcal{O})$ if $\exists \mathcal{I}.\ \mathcal{I} \models \mathcal{O}$, and $\mathcal{O} \models \alpha$ if every model $\mathcal{I} \models \mathcal{O}$ satisfies $\mathcal{I} \models \alpha$. \emph{Classification} computes $\{(A,B) \in N_C^2 \mid \mathcal{O} \models A \sqsubseteq B\}$; \emph{realization} computes $\{(A,a) \in N_C \times N_I \mid \mathcal{O} \models A(a)\}$.
+\end{definition}
+
+\subsection{System Architecture and Byte-Determinism Contract}
+\label{sec:arch}
+
+\system\ is organized as a zero-JVM, standalone eight-crate Rust workspace (\texttt{sroiq-syntax}, \texttt{sroiq-rbox}, \texttt{sroiq-normalize}, \texttt{sroiq-tableau}, \texttt{sroiq-io}, \texttt{sroiq-conformance}, \texttt{sroiq-bench}, and \texttt{sroiq-planning}) published under the Apache-2.0 license. Downstream host-system connectors for Oxigraph/TesseraiDB (\texttt{sroiq-oxigraph}), W3C SPARQL-HTTP (\texttt{sroiq-sparql-http}), Neo4j (\texttt{sroiq-neo4j}), JVM/JNI (\texttt{sroiq-jni}), and CPython/PyO3 (\texttt{sroiq-py}) consume these core crates in-process without modifying the core reasoning kernel.
+
+\paragraph{Byte-Determinism Invariant.} All symbol tables, ABox node arenas, edge indices, and work agendas use insertion-ordered \texttt{IndexMap}/\texttt{IndexSet} with a pinned \texttt{FxBuildHasher} and sequential \texttt{SlotMap} keys (never Rust's randomized \texttt{RandomState}). Parallel classification and realization via Rayon collect per-target verdicts in deterministic index order into content-ordered \texttt{BTreeSet}s, guaranteeing byte-identical outputs across thread counts $t \in [1, N]$ and across runs.
+
+% ============================================================================
+\section{Source-Certified Witnessing, Population Cancellation, and Lean~4 Export}
+\label{sec:cert}
+
+\subsection{Untrusted-Proposer, Trusted-Checker Finite Countermodels}
+
+In both classification and realization, the overwhelming majority of candidate pairs $(C, D)$ or $(C, a)$ are \emph{non-entailments} ($\mathcal{O} \not\models C \sqsubseteq D$ or $\mathcal{O} \not\models C(a)$). \system's \texttt{finite\_model} subsystem decouples heuristic candidate search from logical soundness via a strict checker boundary:
+\begin{enumerate}
+  \item A bounded SAT/quotient proposer searches for a finite interpretation $\mathcal{I}$ over carrier $\mathrm{Fin}\,k = \{0, \dots, k-1\}$ ($k > 0$). Its CNF encoding never enters the hypertableau.
+  \item An independent validator (\texttt{validate\_model}) evaluates every axiom of the \emph{original unnormalized OWL~2~DL AST} directly on $\mathcal{I}$, promoting only validated candidates to \texttt{ValidatedModel}.
+  \item Every \texttt{ValidatedModel} refutes all $(C, D)$ with $C^\mathcal{I} \setminus D^\mathcal{I} \neq \emptyset$ and all $(C, a)$ with $a^\mathcal{I} \notin C^\mathcal{I}$ in $O(1)$ bitset operations.
+\end{enumerate}
+
+\begin{proposition}[Source-Certified Countermodel Soundness \& \texttt{Fin k} Bridge]
+\label{prop:countermodel}
+Let $\mathcal{O}$ be an \SROIQobj\ ontology and $\mathcal{I}$ be any interpretation satisfying $\mathcal{I} \models \mathcal{O}$ against the unnormalized AST of $\mathcal{O}$. Then:
+(1)~$\mathrm{Consistent}(\mathcal{O})$;
+(2)~if $\exists d \in \Delta^\mathcal{I}$ with $d \in C^\mathcal{I} \setminus D^\mathcal{I}$, then $\mathcal{O} \not\models C \sqsubseteq D$;
+(3)~if $a^\mathcal{I} \notin C^\mathcal{I}$, then $\mathcal{O} \not\models C(a)$; and
+(4)~for any finite boolean interpretation $M$ over $\mathrm{Fin}\,k$ ($k > 0$), the computable boolean evaluator $\mathrm{evalConceptBool}(M, C, x)$ (using list filtering over $\mathrm{finRange}(k)$ for $\exists, \forall, {\ge n}, {\le n}$) agrees iff with the Tarskian semantics on $M$'s induced interpretation $\mathcal{I}_M$, and $\mathrm{checkOntologyBool}(M, \mathcal{O}) = \mathrm{true}$ implies $\mathcal{I}_M \models \mathcal{O}$.
+\end{proposition}
+
+\begin{proof}
+Parts (1)--(3) follow directly from Definition~\ref{def:semantics}: if $\mathcal{O} \models C \sqsubseteq D$, then $\mathcal{I} \models \mathcal{O}$ implies $C^\mathcal{I} \subseteq D^\mathcal{I}$, contradicting $d \in C^\mathcal{I} \setminus D^\mathcal{I}$ (and analogously for $C(a)$). For (4), structural induction on $C$ establishes $\mathrm{evalConceptBool}(M, C, x) = \mathrm{true} \iff x \in C^{\mathcal{I}_M}$; the cardinality cases ${\ge n}\,R.C$ and ${\le n}\,R.C$ use the finite duplicate-free list subset bound $|ys| \le |ws|$ whenever $ys.\mathrm{Nodup}$ and $ys \subseteq ws = \mathrm{filter}_p(\mathrm{finRange}(k))$. Case analysis over all 22 object-level axiom constructors yields $\mathrm{checkAxiomBool}(M, \alpha) = \mathrm{true} \Rightarrow \mathcal{I}_M \models \alpha$. Machine-verified in \leanref{SroiqProofs/CountermodelSoundness.lean} (\leanref{countermodel\us refutes\us subsumption}, \leanref{evalConceptBool\us iff}, \leanref{finite\us countermodel\us refutes\us subsumption}).
+\end{proof}
+
+\subsection{Finite-Population Cancellation and Functional Fibre Divisibility}
+
+Cardinality-heavy ontologies frequently trigger exponential pigeonhole branching in hypertableau search. Before tableau expansion, \system's \texttt{population} module proposes algebraic refutation certificates that an independent source-replaying verifier (\texttt{population/verify.rs} and \texttt{population/fibres/verify.rs}) checks strictly against the original AST.
+
+\begin{proposition}[Finite-Population Cancellation \& Functional Fibre Divisibility]
+\label{prop:population}
+Let $\mathcal{I} = (\Delta^\mathcal{I}, \cdot^\mathcal{I})$ be an arbitrary (possibly infinite) interpretation.
+\begin{enumerate}
+  \item \emph{(Disjoint-Union Cancellation, \texttt{population/verify.rs}):} Suppose $S^\mathcal{I}, E^\mathcal{I} \subseteq W^\mathcal{I}$ with $S^\mathcal{I} \cap E^\mathcal{I} = \emptyset$, there exists an injection $e : W^\mathcal{I} \hookrightarrow \mathrm{Fin}\,n$ (composed from inclusions $A \sqsubseteq B$, total inverse-functional relations $A \sqsubseteq \exists R.B$ with $\mathrm{InvFunc}(R)$, and a nominal cover $B \sqsubseteq \{o_1, \dots, o_n\}$), and there exists an injection $g : W^\mathcal{I} \hookrightarrow S^\mathcal{I}$. Then $E^\mathcal{I} = \emptyset$, and any concept $X$ requiring $E$ (via $X \sqsubseteq E$ or $X \sqsubseteq \exists R.E$) also satisfies $X^\mathcal{I} = \emptyset$.
+  \item \emph{(Fibre Divisibility, \texttt{population/fibres/verify.rs}):} Suppose a singleton $p_0 \in \Delta^\mathcal{I}$ has exact $r$-predecessor fibre cardinality $|L| = m$ (witnessed by ${\ge m}\,r^-.\top$ and ${\le m}\,r^-.\top$ at $p_0$), $L = \{x \mid \exists g \in G^\mathcal{I}.\ (x, g) \in q^\mathcal{I}\}$, $q^\mathcal{I}$ is functional, and every $g \in G^\mathcal{I}$ has exact $q$-predecessor cardinality $n > 0$. Then $n \mid m$. Hence $m \bmod n \neq 0$ certifies that no such model $\mathcal{I}$ exists ($\neg\mathrm{Consistent}(\mathcal{O})$).
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+(1)~Composing $g$ with the inclusion $S^\mathcal{I} \hookrightarrow W^\mathcal{I}$ yields an injective endomorphism $h : W^\mathcal{I} \to W^\mathcal{I}$. For any $x \in W^\mathcal{I}$, consider the $n+1$ iterates $h^0(x), h^1(x), \dots, h^n(x)$ mapped by $e : W^\mathcal{I} \hookrightarrow \mathrm{Fin}\,n$. By the finite Pigeonhole Principle on $\mathrm{Fin}(n+1) \to \mathrm{Fin}\,n$, there exist $0 \le i < j \le n$ with $e(h^i(x)) = e(h^j(x))$, so $h^i(x) = h^j(x)$ by injectivity of $e$. Canceling $h$ $i$ times via injectivity of $h$ gives $x = h^{j-i}(x) = h(h^{j-i-1}(x)) \in \mathrm{im}(h) \subseteq S^\mathcal{I}$. Since $S^\mathcal{I} \cap E^\mathcal{I} = \emptyset$ and $E^\mathcal{I} \subseteq W^\mathcal{I}$, no $x$ can lie in $E^\mathcal{I}$.
+(2)~By strong induction on $|L|$: if $L = \emptyset$, then $m = 0$ and $n \mid 0$. Otherwise, pick $a \in L$; by totality there exists $g_0 \in G^\mathcal{I}$ with $(a, g_0) \in q^\mathcal{I}$. Partition the duplicate-free list $L$ into $F = \{x \in L \mid (x, g_0) \in q^\mathcal{I}\}$ and $L' = L \setminus F$. Because $L$ contains all $q$-predecessors of $G^\mathcal{I}$, exact degree $n$ forces $|F| = n > 0$, so $|L'| = |L| - n < |L|$. By functionality of $q^\mathcal{I}$, $L'$ satisfies the exact same hypotheses for $G' = G^\mathcal{I} \setminus \{g_0\}$, so $n \mid |L'|$ by the induction hypothesis, whence $n \mid (n + |L'|) = m$. Machine-verified in \leanref{SroiqProofs/PopulationCancellation.lean} (\leanref{fin\us pigeonhole}, \leanref{population\us cancellation\us empty}, \leanref{fibre\us divisibility\us inconsistent}).
+\end{proof}
+
+\subsection{Fail-Closed Lean~4 and LFSC Certificate Export}
+
+To support external auditing in regulated deployments, \system's \texttt{certificates} module provides three distinct export tiers targeting \textbf{Lean~4}~\cite{moura2021lean4} (core \texttt{Init} only, zero Mathlib dependency) and \textbf{LFSC}~\cite{stump2013lfsc}:
+\begin{itemize}
+  \item \textbf{Kernel-decidable countermodels (\texttt{export\us countermodel\us lean4}, zero \texttt{sorry}, zero custom \texttt{axiom}):} Encodes a validated finite \texttt{Interpretation} over \texttt{abbrev Dom := Fin k} with boolean class/role tables and faithfully encodes \emph{all} 22 object-level \SROIQobj\ concept and axiom constructors (including \texttt{AtLeast}, \texttt{AtMost}, \texttt{HasSelf}, role chains, inverses, functionality, transitivity, disjointness, and individual equality/inequality), discharging every axiom and refutation via \texttt{:= by decide}. Crucially, the exporter \emph{fails closed} (returning \texttt{None}) on datatype axioms, \texttt{HasKey}, or DL-safe rules rather than ever emitting a vacuous \texttt{true} check.
+  \item \textbf{Constructive positive subsumption proofs} (\texttt{export\us constructive\us subsumption\us lean4}, zero \texttt{sorry}, zero axioms): Performs BFS over direct \texttt{SubClassOf} and \texttt{EquivalentClasses} axioms and emits explicit-parameter constructive modus-ponens proof terms that depend on \emph{zero} Lean axioms (not even \texttt{propext} or \texttt{Classical.choice}).
+  \item \textbf{Hypertableau proof-trace skeletons (\texttt{export\us proof\us lean4}, \texttt{export\us proof\us lfsc}):} For arbitrary \SROIQ\ hypertableau refutations, walks the append-only \texttt{ProofGraph} in deterministic post-order to emit a typed, topologically ordered proof-trace DAG terminating in \texttt{False}. We state transparently that individual hypertableau steps in this third tier are exported as axiomatized trace steps for external auditing/reconstruction rather than kernel-replayed rule-by-rule (see \S\ref{sec:limits}).
+\end{itemize}
+
+\begin{lstlisting}[caption={Verbatim Lean~4 countermodel certificate emitted by \system\ for an \SROIQobj\ ontology with qualified cardinality ($\ge 1$), functionality, and transitivity (\texttt{Init}-only, zero \texttt{sorry}, zero custom \texttt{axiom}; verified in \texttt{ExportedCertificates.lean}).},mathescape=true]
+namespace SroiqModel_b_not_sub_a
+abbrev Dom := Fin 2
+def domElems : List Dom := [$\langle$0, by decide$\rangle$, $\langle$1, by decide$\rangle$]
+def C_A_0 (x : Dom) : Bool := decide (x.val $\in$ [0])
+def C_B_1 (x : Dom) : Bool := decide (x.val $\in$ [0, 1])
+def R_r_0 (x y : Dom) : Bool := decide ((x.val, y.val) $\in$ [(0, 1)])
+theorem ax_0_holds : (domElems.all fun x => (! (C_A_0 x)) || (C_B_1 x)) = true := by decide
+theorem ax_1_holds : (domElems.all fun x => (! (C_A_0 x)) ||
+  (decide ((domElems.filter fun y0 => (R_r_0 x y0) && (C_B_1 y0)).length $\ge$ 1))) = true := by decide
+theorem ax_2_holds : (domElems.all fun x => domElems.all fun y => domElems.all fun z =>
+  (! ((R_r_0 x y) && (R_r_0 x z))) || (y == z)) = true := by decide
+theorem ax_3_holds : (domElems.all fun x => domElems.all fun y => domElems.all fun z =>
+  (! ((R_r_0 x y) && (R_r_0 y z))) || (R_r_0 x z)) = true := by decide
+theorem b_not_sub_a_refuted : (domElems.any fun x => C_B_1 x && ! C_A_0 x) = true := by decide
+end SroiqModel_b_not_sub_a
+\end{lstlisting}
+
+% ============================================================================
+\section{Hybrid Horn-\SHIF\ Saturation with Multi-Residue Projection}
+\label{sec:shif}
+
+Pure tableau classification of large biomedical TBoxes such as \textsc{Galen} (\ALEHIF, 2,748 classes, 4,735 axioms, 413 roles, 699 \texttt{EquivalentClasses}) hits a quadratic pairwise-satisfiability wall. \system's \texttt{shif} module partitions $\mathcal{O}$ into its Horn-\SHIF\ core and non-Horn residue $\mathcal{R}$, running forward consequence saturation (generalizing \EL\ completion~\cite{kazakov2014elk} to inverse roles, transitive sub-roles, and functional role merges, inspired by consequence-based Horn-$\mathcal{SHIQ}$~\cite{kazakov2009cb,bate2016shiq}) while evaluating five fail-closed residue projections:
+(i)~\emph{union projection refinement} (disjunctive common consequences across surviving branches),
+(ii)~\emph{positive nominal projection},
+(iii)~\emph{cardinality multiplicity projection},
+(iv)~\emph{concrete-domain data projection}, and
+(v)~\emph{universal witness projection}.
+A dedicated certifier (\texttt{TaxonomyInertResidueReport}) checks whether $\mathcal{R}$ is provably taxonomy-inert (e.g., isolated nominal enumerations or edge-inactive universals). When certified inert, forward saturation yields the exact closed taxonomy directly; whenever residue is active, \system\ couples back to the complete hypertableau on demand over syntactic locality modules~\cite{cuencagrau2008modularity}. On real \textsc{Galen}, this reduced classification from $>180$\,s (timeout) to \textbf{328.4\,ms} internal classification (650.6--675.1\,ms end-to-end including parse and compile) with \textbf{0 missing, 0 unexpected, and 0 taxonomy disputes} against Konclude~v0.7.0.
+
+% ============================================================================
+\section{Three-Tier Incremental ABox Realization}
+\label{sec:inc}
+
+\system's \texttt{ReasonerSession::apply\_abox\_delta} dispatches ABox mutations $(\Delta^+, \Delta^-)$ across a fail-closed three-tier hierarchy before falling back to TBox-cached overlay re-materialization:
+\emph{Tier~0} (backward-pruned FBF/DRed for dense and hub-centric OWL~2~RL graphs, \S\ref{sec:fbf}),
+\emph{Tier~1} (disjoint-union connected-component isolation for full \SROIQ\ disconnected components, \S\ref{sec:tier1}), and
+\emph{Tier~2} (directed influence-cone isolation for leaf updates inside positive single-hub graphs beyond RL, \S\ref{sec:tier2}).
+We present the model-theoretic isolation tiers first to motivate why dense central-hub mutations and clash recovery necessitate Tier~0.
+
+\subsection{Tier~1: Disjoint-Union Connected-Component Isolation}
+\label{sec:tier1}
+
+Let $\mathcal{O} = \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}$ be an \SROIQ\ ontology satisfying the \emph{Component-Isolation Preconditions}: no nominals (\texttt{ObjectOneOf}), no universal/top properties (\texttt{owl:topObjectProperty}, \texttt{owl:topDataProperty}), no \texttt{HasKey} axioms (which can merge named individuals across disconnected components via shared literals), and no DL-safe rules. Let $G(\mathcal{A})$ be the undirected ABox individual adjacency graph.
+
+\begin{theorem}[Disjoint-Union Component Isolation]
+\label{thm:disjoint-union}
+Let $\mathcal{O}_{\mathrm{old}} = \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}_{\mathrm{old}}$ be consistent and $\mathcal{A}_{\mathrm{new}} = (\mathcal{A}_{\mathrm{old}} \setminus \Delta^-) \cup \Delta^+$. Let $K_\Delta$ be the union of connected components of $G(\mathcal{A}_{\mathrm{old}} \cup \mathcal{A}_{\mathrm{new}})$ intersecting $\mathrm{Ind}(\Delta^+ \cup \Delta^-)$, and partition $\mathcal{A}_{\mathrm{new}} = \mathcal{A}_{\mathrm{aff}} \sqcup \mathcal{A}_{\mathrm{rest}}$ where $\mathrm{Ind}(\mathcal{A}_{\mathrm{aff}}) \subseteq K_\Delta$ and $\mathrm{Ind}(\mathcal{A}_{\mathrm{rest}}) \cap K_\Delta = \emptyset$. Under the Component-Isolation Preconditions, letting $\mathcal{O}_{\mathrm{loc}} = \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}_{\mathrm{aff}}$:
+\begin{enumerate}
+  \item $\mathrm{Consistent}(\mathcal{O}_{\mathrm{new}}) \iff \mathrm{Consistent}(\mathcal{O}_{\mathrm{loc}})$;
+  \item $\forall a \in K_\Delta$ and every isolated concept $C$, $\mathcal{O}_{\mathrm{new}} \models C(a) \iff \mathcal{O}_{\mathrm{loc}} \models C(a)$;
+  \item provided $\mathrm{Consistent}(\mathcal{O}_{\mathrm{new}})$, $\forall b \notin K_\Delta$ and every isolated concept $C$, $\mathcal{O}_{\mathrm{new}} \models C(b) \iff \mathcal{O}_{\mathrm{old}} \models C(b)$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+For any two interpretations $\mathcal{I}_1, \mathcal{I}_2$ and partition indicator $\chi : N_I \to \{\mathrm{L},\mathrm{R}\}$, define their disjoint union $\mathcal{I}_1 \sqcup_\chi \mathcal{I}_2$ over $\Delta^{\mathcal{I}_1} \sqcup \Delta^{\mathcal{I}_2}$ with no cross-component role edges and $a^{\mathcal{I}_1 \sqcup_\chi \mathcal{I}_2} = \mathrm{inl}(a^{\mathcal{I}_1})$ if $\chi(a)=\mathrm{L}$ else $\mathrm{inr}(a^{\mathcal{I}_2})$. Because no concept contains nominals or $U$, structural induction over every remaining \SROIQobj\ constructor (including $\neg, \sqcup, \forall, \mathrm{Self}, {\ge n}, {\le n}$, pulling back duplicate-free witness lists from $\Delta^{\mathcal{I}_1} \sqcup \Delta^{\mathcal{I}_2}$ to the local side) yields $\mathrm{inl}(x) \in C^{\mathcal{I}_1 \sqcup_\chi \mathcal{I}_2} \iff x \in C^{\mathcal{I}_1}$ and symmetrically for $\mathrm{inr}(y)$. Hence every isolated TBox/RBox axiom satisfied by both $\mathcal{I}_1$ and $\mathcal{I}_2$ holds in $\mathcal{I}_1 \sqcup_\chi \mathcal{I}_2$, and ABox assertions on $\mathrm{L}$ (resp.\ $\mathrm{R}$) are inherited from $\mathcal{I}_1$ (resp.\ $\mathcal{I}_2$).
+
+Taking a witness model $\mathcal{I}_{\mathrm{old}} \models \mathcal{O}_{\mathrm{old}}$ (so $\mathcal{I}_{\mathrm{old}} \models \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}_{\mathrm{rest}}$), any model $\mathcal{I}_{\mathrm{loc}} \models \mathcal{O}_{\mathrm{loc}}$ combines to $\mathcal{I}_{\mathrm{loc}} \sqcup_{K_\Delta} \mathcal{I}_{\mathrm{old}} \models \mathcal{O}_{\mathrm{new}}$ agreeing with $\mathcal{I}_{\mathrm{loc}}$ on $K_\Delta$, giving (1) and the non-trivial direction of (2). Conversely, when $\mathcal{I}_{\mathrm{new}} \models \mathcal{O}_{\mathrm{new}}$ exists, combining $\mathcal{I}_{\mathrm{new}}$ (for $K_\Delta$) with any $\mathcal{I} \models \mathcal{O}_{\mathrm{old}}$ (for $\mathcal{A}_{\mathrm{rest}}$), and symmetrically $\mathcal{I}_{\mathrm{old}}$ with any $\mathcal{I} \models \mathcal{O}_{\mathrm{new}}$, establishes both directions of (3). Machine-verified in \leanref{SroiqProofs/DisjointUnionIsolation.lean} (\leanref{evalConcept\us disjointUnion}, \leanref{models\us disjointUnion}, \leanref{disjoint\us union\us isolation}).
+\end{proof}
+
+\subsection{Tier~2: Intra-Component Directed Influence-Cone Isolation}
+\label{sec:tier2}
+
+Many production knowledge graphs (such as \textsc{LUBM-1}, where every department, professor, and student connects directly or transitively to a single \texttt{University0} hub) form a single giant connected component, defeating undirected component isolation. We therefore introduce a second tier that isolates leaf updates \emph{inside} a giant connected component.
+
+\begin{definition}[Positive Directed-Cone Fragment and Forward-Inert Roles]
+\label{def:directed-cone}
+Let $\mathcal{T} \cup \mathcal{R}$ be a TBox/RBox whose concepts use only positive existential-conjunction constructors ($\top$, $A$, $C_1 \sqcap C_2$, $\exists r.C$, ${\ge n}\,r.C$, $\exists r.\mathrm{Self}$ over atomic roles $r \in N_R$; no $\bot, \neg, \sqcup, \forall, {\le n}$, nominals, or data restrictions), whose TBox/RBox axioms are restricted to $C \sqsubseteq D$, $C \equiv D$, $r \sqsubseteq s$, $r_1 \circ \dots \circ r_m \sqsubseteq s$ ($m \ge 1$), $r \equiv s$, $\mathrm{Inv}(r, s)$ ($r \neq s$), $\mathrm{Domain}(r, C)$, named $\mathrm{Range}(r, D)$ ($D \in N_C$), $\mathrm{Trans}(r)$, and $\mathrm{Refl}(r)$ (over atomic roles), and whose ABox contains only positive atomic assertions $A(a)$ and $r(a,b)$ (plus logically inert data assertions when no TBox concept mentions data properties).
+
+Define the \emph{active roles} $\mathrm{Act}$ as the smallest set containing all roles appearing in TBox concepts, $\mathrm{Domain}$, or $\mathrm{Range}$, closed downward along $r \sqsubseteq s$, $r \equiv s$, and chain constituents $r_i \in \mathrm{chain}(s)$. Define $\mathrm{HasRange}(r, D)$ as the downward closure of $\mathrm{Range}(s, D)$ along direct sub-role/equivalence edges (excluding chains). Call an inverse partner $s$ \emph{RBox-isolated} if $s \notin \mathrm{Act}$, $s$ appears in no $\mathrm{SubRole}$ LHS, $\mathrm{EquivRoles}$, $\mathrm{RoleChain}$ LHS, or $\mathrm{Trans}(s)$, and $s$ has a unique inverse partner in $\mathcal{R}$. Define the \emph{non-forward-inert roles} $\mathrm{NFI}$ as the smallest set containing:
+(a)~every $r$ with an inverse partner $s$ that is \emph{not} RBox-isolated, and
+(b)~every chain constituent $r_i$ of any chain $r_1 \circ \dots \circ r_m \sqsubseteq s$ for which $\exists D.\ \mathrm{HasRange}(s, D)$,
+closed downward along all sub-role, equivalence, and chain-constituent edges.
+\end{definition}
+
+\begin{theorem}[Intra-Component Directed Influence-Cone Isolation]
+\label{thm:directed-cone}
+Let $\mathcal{T} \cup \mathcal{R}$ and $\mathcal{A}_{\mathrm{old}}, \mathcal{A}_{\mathrm{new}}$ satisfy Definition~\ref{def:directed-cone}, with $\mathcal{A}_{\mathrm{old}} = \mathcal{A}_{\mathrm{rest}} \cup \mathcal{A}_{L,\mathrm{old}}$ and $\mathcal{A}_{\mathrm{new}} = \mathcal{A}_{\mathrm{rest}} \cup \mathcal{A}_{L,\mathrm{new}}$, where $L \subseteq N_I$ is a leaf set such that:
+(i)~no assertion in $\mathcal{A}_{\mathrm{rest}}$ mentions any individual in $L$ (zero incoming edges into $L$);
+(ii)~every assertion in $\mathcal{A}_{L,\mathrm{old}} \cup \mathcal{A}_{L,\mathrm{new}}$ has its subject in $L$; and
+(iii)~every boundary edge $r(a, b) \in \mathcal{A}_{L,\mathrm{old}} \cup \mathcal{A}_{L,\mathrm{new}}$ ($a \in L, b \notin L$) satisfies $r \notin \mathrm{NFI}$ and $\mathcal{T} \cup \mathcal{A}_{\mathrm{rest}} \models D(b)$ for every $\mathrm{HasRange}(r, D)$ (witnessed in \system\ by a surviving directly asserted named class $C(b) \in \mathcal{A}_{\mathrm{rest}}$ with $\mathcal{T} \models C \sqsubseteq D$).
+
+Let $B$ be the boundary targets of $\mathcal{A}_{L,\mathrm{new}}$ in $\mathcal{A}_{\mathrm{rest}}$, let $\mathrm{Out}(B) \subseteq \mathrm{Ind}(\mathcal{A}_{\mathrm{rest}})$ be the forward-reachable closure of $B$ under outgoing role edges in $\mathcal{A}_{\mathrm{rest}}$, and let $\mathcal{O}_{\mathrm{cone}} = \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}_{\mathrm{cone}}$ where $\mathcal{A}_{\mathrm{cone}}$ comprises $\mathcal{A}_{L,\mathrm{new}}$, all outgoing role edges of $\mathrm{Out}(B)$, and the frozen baseline entailed named classes $\{D(u) \mid u \in \mathrm{Out}(B),\ \mathcal{O}_{\mathrm{old}} \models D(u)\}$. Suppose further that (iv)~every edge $r(w, u) \in \mathcal{A}_{\mathrm{rest}}$ entering $\mathrm{Out}(B)$ from outside $L \cup \mathrm{Out}(B)$ satisfies $r \notin \mathrm{NFI}$. Then:
+\begin{enumerate}
+  \item \emph{(Invariance of $\mathcal{A}_{\mathrm{rest}}$):} $\forall b \notin L,\ \forall C \in N_C$, $\mathcal{O}_{\mathrm{new}} \models C(b) \iff \mathcal{O}_{\mathrm{old}} \models C(b)$;
+  \item \emph{(Exactness of $\mathcal{O}_{\mathrm{cone}}$ on $L$):} $\forall a \in L,\ \forall C \in N_C$, $\mathcal{O}_{\mathrm{new}} \models C(a) \iff \mathcal{O}_{\mathrm{cone}} \models C(a)$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+We establish both parts via a single general construction: the \emph{$\Delta \sqcup \mathbb{N}$ Clique Top-Extension}. Given any model $\mathcal{I} \models \mathcal{T} \cup \mathcal{R}$, an indicator $\mathrm{inInner} : N_I \to \mathbb{B}$, and a cross-boundary seed relation $\mathrm{Seed} \subseteq N_R \times \Delta^\mathcal{I}$ satisfying $\mathrm{Seed}(r, d) \Rightarrow r \notin \mathrm{NFI}$ and $\forall D.\ \mathrm{HasRange}(r, D) \Rightarrow d \in D^\mathcal{I}$, define $\mathcal{I}^* = \mathrm{topExt}(\mathcal{I}, \mathrm{Seed}, \mathrm{inInner})$ over $\Delta^* = \Delta^\mathcal{I} \sqcup \mathbb{N}$ by:
+\begin{itemize}
+  \item $A^{\mathcal{I}^*} = \{\mathrm{inl}(d) \mid d \in A^\mathcal{I}\} \cup \{\mathrm{inr}(k) \mid k \in \mathbb{N}\}$ (every clique node satisfies every named class);
+  \item $a^{\mathcal{I}^*} = \mathrm{inl}(a^\mathcal{I})$ if $\mathrm{inInner}(a)$, else $\mathrm{inr}(0)$;
+  \item $r^{\mathcal{I}^*} = \mathrm{ExtR}(r)$, defined inductively as the smallest RBox-closed relation on $\Delta^* \times \Delta^*$ containing $\mathrm{inl}(r^\mathcal{I})$ on $\Delta^\mathcal{I} \times \Delta^\mathcal{I}$, the full clique $\mathbb{N} \times \mathbb{N}$ for every role, and $\{(\mathrm{inr}(k), \mathrm{inl}(d)) \mid \mathrm{Seed}(r, d)\}$.
+\end{itemize}
+By simultaneous mutual induction on the derivation of $\mathrm{ExtR}$ and its chain paths $\mathrm{ExtChain}$ (\leanref{extR\_invariant}), we prove four invariants for every $r \in N_R$:
+(a)~on $\Delta^\mathcal{I} \times \Delta^\mathcal{I}$, $\mathrm{ExtR}(r, \mathrm{inl}(x), \mathrm{inl}(y)) \Rightarrow (x, y) \in r^\mathcal{I}$ (strictly conservative over $\mathcal{I}$);
+(b)~for forward cross-edges, $\mathrm{ExtR}(r, \mathrm{inr}(k), \mathrm{inl}(d)) \Rightarrow r \notin \mathrm{NFI} \wedge \forall D.\ \mathrm{HasRange}(r, D) \Rightarrow d \in D^\mathcal{I}$;
+(c)~for reverse cross-edges, $\mathrm{ExtR}(r, \mathrm{inl}(d), \mathrm{inr}(k)) \Rightarrow r$ is RBox-isolated (hence $r \notin \mathrm{Act}$, cannot fire $\mathrm{SubRole}$, $\mathrm{EquivRoles}$, $\mathrm{RoleChain}$, or $\mathrm{Trans}$, and has a unique inverse partner $r_0$ preserving (b)); and
+(d)~no chain step can cross from $\Delta^\mathcal{I}$ to $\mathbb{N}$.
+
+From (a) and (c), structural induction over positive active concepts (\leanref{evalConcept\_topExt}) proves $\mathrm{inl}(d) \in C^{\mathcal{I}^*} \iff d \in C^\mathcal{I}$ for all $d \in \Delta^\mathcal{I}$, and $\mathrm{inr}(k) \in C^{\mathcal{I}^*}$ for all $k \in \mathbb{N}$ (witnessing ${\ge n}\,r.C$ via $n$ distinct clique elements $\mathrm{inr}(0), \dots, \mathrm{inr}(n-1)$). Together with (b), this implies $\mathcal{I}^* \models \mathcal{T} \cup \mathcal{R}$ (\leanref{models\_topExt\_tbox}).
+
+\emph{Part~(1):} Set $\mathrm{inInner}(x) \equiv (x \notin L)$ and take any model $\mathcal{I} \models \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}_{\mathrm{rest}}$. By (i)--(iii), seeding $\mathrm{ExtR}$ with the boundary edges of $\mathcal{A}_{L,\mathrm{new}}$ yields $\mathcal{I}^* \models \mathcal{O}_{\mathrm{new}}$ agreeing with $\mathcal{I}$ on all $b \notin L$, proving $\mathcal{O}_{\mathrm{new}} \models C(b) \iff \mathcal{T} \cup \mathcal{R} \cup \mathcal{A}_{\mathrm{rest}} \models C(b)$. Applying the same equivalence to $\mathcal{A}_{L,\mathrm{old}}$ gives $\mathcal{O}_{\mathrm{new}} \models C(b) \iff \mathcal{O}_{\mathrm{old}} \models C(b)$.
+
+\emph{Part~(2):} For $(\Leftarrow)$, every assertion in $\mathcal{A}_{\mathrm{cone}}$ is entailed by $\mathcal{O}_{\mathrm{new}}$ (using Part~(1) for frozen baseline types of $\mathrm{Out}(B)$), so $\mathcal{O}_{\mathrm{cone}} \models C(a) \Rightarrow \mathcal{O}_{\mathrm{new}} \models C(a)$. For $(\Rightarrow)$, set $\mathrm{inInner}(x) \equiv (x \in L \cup \mathrm{Out}(B))$ and take any model $\mathcal{I}_{\mathrm{cone}} \models \mathcal{O}_{\mathrm{cone}}$. Seeding $\mathrm{ExtR}$ with edges $r(w, u) \in \mathcal{A}_{\mathrm{rest}}$ entering $\mathrm{Out}(B)$ from outside $L \cup \mathrm{Out}(B)$ satisfies the seed preconditions by (iv) and because $r(w, u) \in \mathcal{A}_{\mathrm{rest}} \subseteq \mathcal{A}_{\mathrm{old}}$ guarantees every $\mathrm{HasRange}(r, D)$ is already among the frozen baseline types $D(u) \in \mathcal{A}_{\mathrm{cone}}$. Hence $\mathcal{I}_{\mathrm{cone}}^* \models \mathcal{O}_{\mathrm{new}}$ while agreeing with $\mathcal{I}_{\mathrm{cone}}$ on all $a \in L$. Machine-verified in \leanref{SroiqProofs/DirectedConeIsolation.lean} (\leanref{directed\_cone\_isolation}).
+\end{proof}
+
+\subsection{Tier~0: Backward-Pruned FBF/DRed for Dense and Hub-Centric OWL~2~RL}
+\label{sec:fbf}
+
+While Tier~1 handles full \SROIQ\ across disconnected components and Tier~2 isolates leaf updates inside positive single-hub graphs, neither tier can maintain \emph{central hub mutations}, \emph{cyclic role derivations} (\texttt{Symmetric}, \texttt{Inverse}, \texttt{Transitive}, \texttt{PropertyChain}), or \emph{clash introduction and recovery} inside a 100\%-connected graph without $O(N)$ re-materialization. Whenever the base ontology lies in our equality-free OWL~2~RL fragment---covering \texttt{cax-sco}, \texttt{cax-eqc1/2}, \texttt{cax-dw}, \texttt{cls-nothing}, \texttt{cls-int1/2}, \texttt{cls-uni}, \texttt{cls-avf} ($C \sqsubseteq \forall R.D$), \texttt{cls-svf1/2} ($\exists R.D \sqsubseteq E$, $\exists R.\top \sqsubseteq E$), \texttt{cls-hv1/2} ($C \sqsubseteq \exists R.\{a\}$ vs.\ $\exists R.\{a\} \sqsubseteq C$), \texttt{cls-maxc0} ($C \sqsubseteq {\le 0}\,R.D$), \texttt{prp-dom}, \texttt{prp-rng}, \texttt{prp-spo1}, binarized \texttt{prp-spo2} ($R_1 \circ \dots \circ R_k \sqsubseteq S$), \texttt{prp-trp}, \texttt{prp-symp}, \texttt{prp-inv1/2}, \texttt{prp-asyp}, \texttt{prp-irp}, and \texttt{prp-pdw} (and free of RHS \texttt{ObjectHasValue} nominals whose ABox edits can alter TBox subsumptions)---\system\ dispatches \textbf{Tier~0} ahead of Tiers~1 and~2 via a true semi-naive delta engine (\texttt{rl.rs}) with \emph{backward-pruned} Delete-and-Rederive / Forward-Backward-Forward (DRed/FBF)~\cite{gupta1993dred,motik2019dred}.
+
+\paragraph{Eliminating Hub-Cascade Over-Deletion via Backward Explicit-Proof Pruning.}
+Standard naive DRed suffers an $O(N)$ blowup on hub-centric graphs: deleting a single leaf edge \texttt{worksIn(u, hub)} when \texttt{Range(worksIn, Department)} holds causes the D-step to over-delete \texttt{Department(hub)}, which immediately cascades through \texttt{cls-svf1} to over-delete all $N$ workers' derived classes before the B-step restores \texttt{Department(hub)} from the remaining $N-1$ edges. To defeat this cascade without sacrificing exactness on cyclic rules, Tier~0 guards every D-step enqueue with a bounded backward explicit-proof oracle $\mathrm{Prot} \subseteq E' \cup T_P(E')$: a candidate fact $f$ is \emph{pruned} from the over-deletion cone $D$ if it is explicitly asserted in the post-delta multiset $E'$ or derivable in one rule step strictly from explicit leaves in $E'$ (probing at most $\texttt{MAX\_PROBE}=16$ candidate witnesses per reverse index). Because explicit leaves in $E'$ cannot participate in circular self-support, $\mathrm{Prot} \subseteq \mathrm{lfp}(P, E')$ holds unconditionally, while cyclic derived rules (\texttt{prp-symp}, \texttt{prp-inv}, \texttt{prp-trp}) still clear completely whenever their supporting explicit edges vanish.
+
+\begin{theorem}[Backward-Pruned FBF/DRed Exactness, Rollback Atomicity, \& Clash Soundness]
+\label{thm:fbf}
+Let $P$ be a finite positive ground Horn program with single-step operator $T_P$ and inductive least fixpoint $\mathrm{lfp}(P, \cdot)$, let $E, E'$ be pre- and post-delta explicit fact sets with $M = \mathrm{lfp}(P, E)$, and let $\mathrm{Prot}$ be any backward-pruning oracle satisfying $\mathrm{Prot} \subseteq E' \cup T_P(E')$ (including any bounded-probe subset). Suppose the over-deletion cone $D$ satisfies:
+(i)~every $f \in (E \setminus E') \setminus \mathrm{Prot}$ lies in $D$, and
+(ii)~for every rule $(b_1 \wedge \dots \wedge b_k \to h) \in P$ with $\{b_1,\dots,b_k\} \subseteq M$ and $\{b_1,\dots,b_k\} \cap D \neq \emptyset$, either $h \in \mathrm{Prot}$ or $h \in D$.
+Define $S = M \setminus D$, the B-step $B = \{f \in D \mid f \in E' \vee f \in T_P(S)\}$, and the F-step output $\mathrm{FBF}(P, E', M, D) = \mathrm{lfp}(P, S \cup B \cup E')$. Then:
+\begin{enumerate}
+  \item \emph{(Exactness, No Circular Self-Support):} $S \subseteq \mathrm{lfp}(P, E')$ and $\mathrm{FBF}(P, E', M, D) = \mathrm{lfp}(P, E')$;
+  \item \emph{($O(|\mathrm{touched}|)$ Cancellation Rollback Atomicity):} For any over-deletion $D \subseteq M$ and any partial novel F-step insertion set $I$ disjoint from $M \setminus D$, letting $M_2 = (M \setminus D) \cup I$, the reverse journal $(M_2 \setminus I) \cup D$ equals $M$ identically (and restoring saved pre-delta multiplicity patches recovers the exact explicit-count map);
+  \item \emph{($O(|\mathrm{net\_added}|)$ Incremental Clash Soundness):} For any set $C$ of positive clash constraints $p_1 \wedge \dots \wedge p_k \to \bot$, if $M$ is clash-free ($\neg\mathrm{HasClash}(C, M)$), then post-delta $M'$ clashes iff some constraint in $C$ holds in $M'$ and contains at least one newly added fact in $M' \setminus M$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(1)~First, every $f \in E' \cup T_P(E')$ lies in $\mathrm{lfp}(P, E')$ in at most one rule application (\leanref{protected\us subset\us lfp}, \leanref{bounded\us protected\us subset\us lfp}). We prove $f \in M \wedge f \notin D \Rightarrow f \in \mathrm{lfp}(P, E')$ by structural induction on the derivation tree of $f \in \mathrm{lfp}(P, E)$ (\leanref{surviving\us subset\us lfp}): in the base case ($f \in E$), either $f \in E'$, or $f \in \mathrm{Prot} \subseteq \mathrm{lfp}(P, E')$, or $f \in D$ by (i), contradicting $f \notin D$. In the inductive step ($r = (b_1 \wedge \dots \wedge b_k \to h) \in P$ with each $b_i \in M$ and $h \notin D$), either $h \in \mathrm{Prot} \subseteq \mathrm{lfp}(P, E')$, or else by (ii) no $b_i$ can belong to $D$, so every $b_i \in \mathrm{lfp}(P, E')$ by the induction hypothesis, yielding $h \in \mathrm{lfp}(P, E')$. Hence $S \subseteq \mathrm{lfp}(P, E')$; by monotonicity of $T_P$, $B \subseteq \mathrm{lfp}(P, E')$ (\leanref{bstep\us subset\us lfp}); and since $\mathrm{lfp}(P, E')$ is closed under $T_P$ and contains $S \cup B \cup E'$, leastness yields $\mathrm{FBF}(P, E', M, D) \subseteq \mathrm{lfp}(P, E')$, while $E' \subseteq S \cup B \cup E'$ gives the reverse inclusion (\leanref{fbf\us exact}).
+(2)~Direct set algebra using $D \subseteq M$ and $I \cap (M \setminus D) = \emptyset$ (\leanref{fbf\us rollback\us exact}), plus structural induction over the touched multiplicity-patch list (\leanref{rollbackCounts\us exact}).
+(3)~If some constraint $c \in C$ holds in $M'$ yet contains no fact in $M' \setminus M$, then every premise of $c$ already lies in $M$, contradicting $\neg\mathrm{HasClash}(C, M)$ (\leanref{fbf\us clash\us delta\us exact}). Machine-verified in \leanref{SroiqProofs/FbfSoundness.lean}.
+\end{proof}
+
+\begin{remark}[Soundness Bugs Eliminated by Lean~4 Formalization and Adversarial Audit]
+\label{rem:lean-catches}
+Formalizing Theorem~\ref{thm:directed-cone} in Lean~4 immediately exposed five genuine soundness counterexamples in an earlier Tier~2 prototype:
+(1)~allowing \texttt{DisjointClasses} and disjunctions enables contrapositive backward propagation ($B \sqsubseteq C \sqcup D$, $\mathrm{Disjoint}(A, \exists r.C)$ forces $D(b)$ upon adding $A(a), r(a,b)$);
+(2)~checking range pre-satisfaction against realized baseline types \texttt{ind\_types[b]} instead of surviving directly asserted classes in $\mathcal{A}_{\mathrm{rest}}$ fails to retract $D(b)$ when deleting the sole range-justifying boundary edge $r(a, b)$;
+(3)~allowing a chain constituent $r_1$ of $r_1 \circ r_2 \sqsubseteq s$ when $s$ has $\mathrm{Range}(s, D)$ leaks $D(c)$ onto deeper nodes $c \in \mathrm{Out}(B)$;
+(4)~ignoring incoming edges on $u \in \mathrm{Out}(B)$ whose inverse partner is active misses nested existentials $\exists r.(\exists s^-.C)$ on $L$; and
+(5)~double-inverse conjugation ($\mathrm{Inv}(r_0, r), r \sqsubseteq r', \mathrm{Inv}(r', s), \mathrm{Range}(s, D)$) induces $r_0 \sqsubseteq s$ and leaks $D(b)$ unless $r$ is RBox-isolated.
+All five were fixed in \texttt{localized\_abox.rs} and proved impossible in \leanref{DirectedConeIsolation.lean}.
+
+Subsequent adversarial differential review against the full \SROIQ\ tableau oracle caught and closed six further soundness and scalability issues across the reasoning pipeline:
+(a)~N-ary $A \sqcap B \sqcap C \sqsubseteq \bot$ ($n \ge 3$) was over-absorbed as pairwise disjointness in \texttt{absorption.rs};
+(b)~one-way $C \sqsubseteq \exists R.\{a\}$ in \texttt{rl.rs} unsoundly fired reverse \texttt{cls-hv2} ($R(x, a) \to C(x)$), now split strictly into \texttt{cls-hv1} (RHS) vs.\ \texttt{cls-hv2} (LHS);
+(c)~RHS \texttt{ObjectHasValue} missed TBox subsumption and unsatisfiability closure under domain/range/existential/cardinality interactions, now closed exactly via Stage~3 fresh-witness probing (\texttt{probe\us has\us value\us tbox\us closure}) while delegating RHS-\texttt{hasValue} ABox deltas to overlay re-materialization;
+(d)~inconsistent ontologies with an ABox were classified as satisfiable across four separate paths---\texttt{RlProgram::classify\us now}, \texttt{QlProgram::classify\us now}, directed-taint Horn-\SHIF\ coupling (\texttt{shif.rs}), and empty-seeded tableau classification (\texttt{build\us classify\us template\us reasoner})---all now enforcing full-source consistency and marking every public concept unsatisfiable upon clash;
+(e)~unpruned naive DRed incurred an $O(N)$ hub-cascade over-deletion (91.2\,ms at 100k individuals), eliminated by Theorem~\ref{thm:fbf}'s backward pruning; and
+(f)~\texttt{cancel\us against\us live} allocated an $O(|\text{overlay}|)$ hash map on every delete and post-FBF queries rebuilt \texttt{overlay\us compiled}, replaced by an $O(|\Delta|)$ reverse-LIFO scan and direct hot-\texttt{RlProgram} query routing.
+\end{remark}
+
+\subsection{Zero-\texorpdfstring{$O(N)$}{O(N)} Implementation}
+In Tier~0, \texttt{ReasonerSession} holds the saturated \texttt{RlProgram} inside an \texttt{Arc<OnceLock<RlProgram>>} mutated in place via zero-clone copy-on-write (\texttt{Arc::make\us mut}) for unique sessions while preserving $O(1)$ snapshot isolation for cloned sessions, patches \texttt{incremental\us realization} in $O(|\mathrm{affected\_individuals}| \cdot (k^2 + \log N))$ directly from net per-individual type diffs, serves subsequent \texttt{check\us consistency()}/\texttt{classify()}/\texttt{realize()} calls directly from the live \texttt{RlProgram} without rebuilding \texttt{overlay\us compiled}, and cancels small overlay deletes via an $O(|\Delta|)$ reverse-LIFO scan.
+In Tiers~1 and~2, \system\ avoids copying the global individual table via \texttt{Interner::clone\us without\us individuals} (cloning only TBox/RBox symbol tables and interning solely $|K_\Delta|$ or $|L \cup \mathrm{Out}(B)|$ individuals), maintains a persistent \texttt{AboxComponentIndex} with $O(1)$ tracking of non-positive ABox slots and directly asserted classes (\texttt{ind\us asserted\us classes}), performs read-only BFS extraction (guaranteeing atomic rollback on cancellation or local inconsistency), and bypasses SAT countermodel warmup for small local problems ($|K_\Delta| \le 32$).
+
+% ============================================================================
+\section{RBox-DFA Indexing and Worst-Case Optimal SPARQL-OWL Joins}
+\label{sec:wcoj}
+
+To evaluate SPARQL~1.1 conjunctive queries under \SROIQ\ entailment, \system's \texttt{RoleQueryIndex} (\texttt{role\_queries.rs}) sandwiches exact role entailment $E_{a,r} = \{b \in N_I \mid \mathcal{O} \models r(a, b)\}$ between:
+(1)~an \emph{exact lower bound} $L_{a,r}$ computed by compiled minimal RBox-DFA reachability over the asserted ABox + \texttt{SameIndividual} union-find graph, and
+(2)~a \emph{sound upper bound} $U_{a,r}$ extracted from a single consistent saturated base tableau model $\mathcal{I}_0 \models \mathcal{O}$ (exact for all simple roles and unblocked completions; conservatively omitted for complex roles if $\mathcal{I}_0$ contains blocked anonymous nodes).
+
+For cyclic pure-individual BGPs (such as triangles $R(x,y) \wedge S(y,z) \wedge T(x,z)$, \textsc{LUBM-Q9}, or $k$-cliques), pairwise backtracking can materialize $O(N^2)$ intermediate pairs. \system's \texttt{wcoj} module implements \textbf{Leapfrog Triejoin}~\cite{veldhuizen2014leapfrog} directly over strictly sorted class extensions and cached sorted \texttt{RoleQueryIndex} adjacency vectors, using exponential (galloping) \texttt{seek()} to intersect all unary and bound-neighbor iterators simultaneously at each variable depth---achieving the Atserias--Grohe--Marx (AGM) worst-case optimal bound $O(N^{3/2}\log N)$ on triangles~\cite{atserias2013agm,ngo2018wcoj} with zero intermediate pair materialization.
+
+\begin{theorem}[RoleQueryIndex Sandwich \& Leapfrog Triejoin Exactness]
+\label{thm:wcoj}
+\begin{enumerate}
+  \item \emph{(Role Sandwich Soundness):} Let $\mathcal{I}_0 \models \mathcal{O}$ be any consistent model of $\mathcal{O}$, and suppose $L_{a,r} \subseteq E_{a,r} \subseteq U_{a,r}$ (where $E_{a,r} \subseteq \{b \mid (a^{\mathcal{I}_0}, b^{\mathcal{I}_0}) \in r^{\mathcal{I}_0}\}$ holds for every model $\mathcal{I}_0 \models \mathcal{O}$). If $\mathrm{probe}(b)$ decides $b \in E_{a,r}$ for $b \in U_{a,r} \setminus L_{a,r}$, then $b \in L_{a,r} \vee (b \in U_{a,r} \wedge b \notin L_{a,r} \wedge \mathrm{probe}(b)) \iff b \in E_{a,r}$, invoking the tableau exclusively on $U_{a,r} \setminus L_{a,r}$.
+  \item \emph{(Leapfrog Triejoin Exactness):} For any nonempty family $\mathcal{S} = [S_1, \dots, S_m]$ of strictly ascending sorted lists, $\mathrm{leapfrogIntersect}(\mathcal{S})$ returns a strictly ascending list satisfying $z \in \mathrm{leapfrogIntersect}(\mathcal{S}) \iff \forall S_i \in \mathcal{S}.\ z \in S_i$. Consequently, variable-at-a-time Leapfrog evaluation of a cyclic triangle BGP $D_x(x) \wedge D_y(y) \wedge D_z(z) \wedge R(x,y) \wedge S(y,z) \wedge T(x,z)$ computes the exact set of entailed answer triples.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(1)~Immediate from $L_{a,r} \subseteq E_{a,r} \subseteq U_{a,r}$ and Definition~\ref{def:semantics}: $\mathcal{O} \models r(a, b) \Rightarrow (a^{\mathcal{I}_0}, b^{\mathcal{I}_0}) \in r^{\mathcal{I}_0}$.
+(2)~By induction on the list length, $\mathrm{seek}(t, S)$ preserves strict sortedness, never increases length, and satisfies $y \in \mathrm{seek}(t, S) \iff y \in S \wedge t \le y$. Well-founded induction on $|A| + |B|$ proves that two-way $\mathrm{leapfrog2}(A, B)$ (advancing the smaller cursor via $\mathrm{seek}$ to the larger cursor's head) preserves strict sortedness and satisfies $z \in \mathrm{leapfrog2}(A, B) \iff z \in A \wedge z \in B$. Structural induction over $\mathcal{S}$ yields the multi-way result, and unfolding the flat-map evaluation yields exact triangle BGP completeness. Machine-verified in \leanref{SroiqProofs/WcojSoundness.lean} (\leanref{role\us sandwich\us exact}, \leanref{leapfrogIntersect\us mem\us iff}, \leanref{wcoj\us triangle\us exact}).
+\end{proof}
+
+% ============================================================================
+\section{Empirical Evaluation}
+\label{sec:eval}
+
+\subsection{Experimental Setup and Statistical Methodology}
+
+All experiments were executed on a single Apple Silicon workstation (10-core CPU, 24\,GiB unified memory, macOS, Rust~1.88 \texttt{--release} build) on identical hardware against Konclude~v0.7.0 (\texttt{-w AUTO}), HermiT~1.4.5 (OpenJDK~17, \texttt{-Xmx2g}), ELK~0.6.0, Ontotext GraphDB Free~10.8.1 (Docker, \texttt{owl2-rl-optimized}, 2\,GiB JVM heap), and OpenLink Virtuoso Open-Source~7 (Docker). Following Fleming and Wallace~\cite{fleming1986geomean}, aggregate total-time ratios can be skewed by single outliers; for the multi-ontology ORE~2015 tracks we therefore report \emph{all three} statistics: aggregate total-time ratio, per-ontology geometric mean speedup, and median speedup (flooring 10\,ms-rounded \texttt{0.00\,s} entries conservatively at \texttt{0.005\,s}). All raw per-ontology CSVs and JSON summaries are archived in \texttt{paper/data/}.
+
+\subsection{ORE~2015 6-Track Competition Panel and Real \textsc{Galen}}
+
+Table~\ref{tab:ore} reports verified parity and wall-clock results across all 6 official ORE~2015 competition tracks~\cite{parsia2017ore} (first 15 ontologies per track streamed from Zenodo \texttt{DOI~10.5281/zenodo.18578}, 20\,s per-ontology timeout). To bound XML streaming memory on a single laptop, the harness skips ontologies exceeding 20\,MiB uncompressed OWL/XML (17 of 90 ontologies; 73 non-skipped evaluated).
+
+\begin{table}[t]
+\centering
+\caption{ORE~2015 6-Track Competition Panel (\system\ vs.\ Konclude~v0.7.0, HermiT~1.4.5, ELK~0.6.0; 15 ranks/track, 20\,MiB XML guard, 20\,s timeout). Timeouts are separated into \system\ timeouts (2/73 total) vs.\ reference HermiT timeouts (3/25 total).}
+\label{tab:ore}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+ORE~2015 Track & Ref.\ Engines & Non-Skip & Exact Pass & Mism. & TO (\system/Ref) & \system--Konc.\ Wins & Agg.\ Ratio & Geomean & Median \\
+\midrule
+\texttt{dl\_classification} & Konc.+HermiT & 13 & \textbf{11/13} & \textbf{0} & 1 / 1 & \textbf{11--1} & \textbf{3.09$\times$} & \textbf{5.15$\times$} & \textbf{7.43$\times$} \\
+\texttt{dl\_consistency}    & Konc.+HermiT & 12 & \textbf{9/12}  & \textbf{0} & 1 / 2 & \textbf{8--3}  & 0.13$\times$          & \textbf{2.77$\times$} & \textbf{6.27$\times$} \\
+\texttt{dl\_instantiation}  & Konclude     & 12 & \textbf{12/12} & \textbf{0} & 0 / 0 & 5--6           & 0.40$\times$          & \textbf{1.42$\times$} & 0.97$\times$ \\
+\texttt{el\_classification} & Konc.+ELK    & 13 & \textbf{13/13} & \textbf{0} & 0 / 0 & \textbf{13--0} & \textbf{4.98$\times$} & \textbf{8.90$\times$} & \textbf{11.18$\times$} \\
+\texttt{el\_consistency}    & Konc.+ELK    & 12 & \textbf{12/12} & \textbf{0} & 0 / 0 & \textbf{12--0} & \textbf{5.62$\times$} & \textbf{8.59$\times$} & \textbf{10.77$\times$} \\
+\texttt{el\_instantiation}  & Konclude     & 11 & \textbf{11/11} & \textbf{0} & 0 / 0 & \textbf{9--2}  & \textbf{1.86$\times$} & \textbf{7.39$\times$} & \textbf{16.75$\times$} \\
+\midrule
+\textbf{All 6 Tracks Total} & \textbf{3 Engines} & \textbf{73} & \textbf{68/73} & \textbf{0} & \textbf{2 / 3} & \textbf{58--12 (82.9\%)} & --- & --- & --- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Three findings stand out from the raw per-ontology data (\texttt{ore2015\_6track\_per\_ontology.csv}):
+\begin{enumerate}
+  \item \textbf{Zero mismatches and 97.3\% completion:} Across all 73 non-skipped ontologies, \system\ produces \textbf{0 mismatches} and times out on only \textbf{2 ontologies} (\texttt{ore\us ont\us 9724.owl}, \ALEHIF, 23,136 classes on \texttt{dl\us classification}; \texttt{ore\us ont\us 1066.owl}, $\mathcal{SRIQ}$, 13,248 classes on \texttt{dl\us consistency}). The remaining 3 timeouts are \emph{HermiT} timeouts (\texttt{ore\us ont\us 960.owl}, \texttt{ore\us ont\us 4127.owl}, \texttt{ore\us ont\us 290.owl}) on which \system\ finishes in 0.04\,s--0.41\,s. (On \texttt{dl\us instantiation}, \texttt{ore\us ont\us 2749.owl} passed parity without per-engine wall-clock breakdown, accounting for $58+12=70$ timed matchups.)
+  \item \textbf{Outlier sensitivity in aggregate ratios:} On \texttt{dl\_consistency}, \system\ wins 8 of 11 matchups with a \textbf{2.77$\times$ geometric mean} and \textbf{6.27$\times$ median} speedup; the 0.13$\times$ aggregate total ratio stems from a single dense non-Horn outlier (\texttt{ore\_ont\_14883.owl}) taking $\sim$9\,s in \system's hypertableau vs.\ 0.1\,s in Konclude.
+  \item \textbf{Large single-ontology speedups and real \textsc{Galen}:} \system\ achieves 21.0$\times$ vs.\ Konclude on \texttt{ore\_ont\_9567.owl} (153,017 axioms: 0.10\,s vs.\ 2.10\,s) and 43.6$\times$ on \texttt{ore\_ont\_13233.owl} (45,046 axioms: 0.08\,s vs.\ 3.49\,s). On real \textsc{Galen} (\ALEHIF, 2,748 classes, 4,735 axioms, 3,291 inferred subsumptions), \system\ completes in 9.3\,ms parse + 311.6\,ms compile + \textbf{328.4\,ms} classify (650.6--675.1\,ms cold CLI) vs.\ HermiT's 3,433.5\,ms (\textbf{5.09$\times$ faster}) and Konclude's 158.2\,ms, with \textbf{0 taxonomy disputes}.
+\end{enumerate}
+
+\subsection{Head-to-Head Reasoners and Live Dockerized Triple Stores}
+
+Table~\ref{tab:h2h} reports 3-run median \emph{cold-process CLI} classification times across 7 enterprise/biomedical ontologies. Because cold CLI runs include process startup ($\sim$300\,ms JVM initialization for HermiT~1.4.5 and $\sim$55\,ms C++/Qt initialization for Konclude~v0.7.0), speedups on small TBoxes (\textsc{LUBM-1}, \textsc{FIBO}, \textsc{Brick/SOSA}) reflect \system's native Rust embeddability ($<2$\,ms startup), whereas larger workloads (\textsc{UOBM-DL-1}, \textsc{Galen}) expose pure algorithmic cost where Konclude's link-based saturation leads by 3.3$\times$--4.3$\times$ while \system\ leads HermiT by 2.5$\times$--5.1$\times$.
+
+\begin{table}[t]
+\centering
+\caption{Head-to-head OWL~2~DL cold-process CLI classification (3-run median, identical Apple Silicon host; includes JVM/C++ process startup).}
+\label{tab:h2h}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Workload & Expressivity & \system\ (Rust) & Konclude~v0.7.0 & HermiT~1.4.5 (JVM) & vs.\ Konclude & vs.\ HermiT \\
+\midrule
+\textsc{LUBM-1}         & Horn-$\mathcal{SHI}^+$ & \textbf{9.9\,ms}   & 70.9\,ms  & 424.4\,ms   & \textbf{7.16$\times$} & \textbf{42.87$\times$} \\
+\textsc{UOBM-DL-1}      & \SHOIN                 & 274.8\,ms          & 81.8\,ms  & 683.3\,ms   & 0.30$\times$          & \textbf{2.49$\times$} \\
+\textsc{NPD-Industrial} & \SROIQ                 & 71.4\,ms           & 67.1\,ms  & 355.8\,ms   & 0.94$\times$          & \textbf{4.98$\times$} \\
+\textsc{Bio-OBDA}       & $\mathcal{SR}^+$       & \textbf{16.2\,ms}  & 60.6\,ms  & 350.0\,ms   & \textbf{3.74$\times$} & \textbf{21.60$\times$} \\
+\textsc{FIBO-Finance}   & $\mathcal{SROIF}$      & \textbf{11.8\,ms}  & 60.0\,ms  & 331.1\,ms   & \textbf{5.08$\times$} & \textbf{28.06$\times$} \\
+\textsc{Brick/SOSA-IoT} & $\mathcal{SR}^+$       & \textbf{8.9\,ms}   & 57.2\,ms  & 335.8\,ms   & \textbf{6.43$\times$} & \textbf{37.73$\times$} \\
+\textsc{Galen} (real)   & \ALEHIF                & 675.1\,ms          & 158.2\,ms & 3,433.5\,ms & 0.23$\times$          & \textbf{5.09$\times$} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:docker} evaluates live Dockerized triple stores on the identical \textsc{UOBM-DL-1}~\cite{ma2006uobm} ontology (\SHOIN: \texttt{ObjectUnionOf}, \texttt{ObjectOneOf}, ${\ge 3}\,\texttt{takesCourse.Course}$, \texttt{Functional}, existential \texttt{EquivalentClasses}; 2,011 RDF/XML triples verified loaded via \texttt{COUNT(*)}). Both GraphDB Free~10.8.1 (\texttt{owl2-rl-optimized}) and Virtuoso Open-Source~7 (\texttt{rdfs\_rule\_set} enabled via \texttt{DEFINE input:inference}) correctly derive all 160 \texttt{Student} instances via \texttt{rdfs:subClassOf}, yet \textbf{both return 0 rows} on \texttt{BusyStudent} (requiring ${\ge 3}$ qualified cardinality) and \texttt{DepartmentChair} (requiring existential \texttt{EquivalentClasses}). \system\ delivers \textbf{100\% complete} answers while loading 1.93$\times$ faster and querying 237$\times$ faster than GraphDB (and 10$\times$ faster than Virtuoso on \texttt{Q1}).
+
+\begin{table}[t]
+\centering
+\caption{Live Dockerized triple stores vs.\ \system\ on \textsc{UOBM-DL-1} (\SHOIN, 2,011 RDF triples verified loaded).}
+\label{tab:docker}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+Engine \& Inference Mode & Load+Mat. & \texttt{Q1} (\texttt{Student}=160) & \texttt{Q2} (\texttt{BusyStudent}=14) & \texttt{Q3} (\texttt{Chair}=5) & Completeness \\
+\midrule
+\textbf{\system\ (Rust, full \SROIQ)}              & \textbf{719.0\,ms} & \textbf{160 (0.4\,ms)} & \textbf{14 (0.2\,ms)} & \textbf{5 (0.2\,ms)} & \textbf{100\% Complete} \\
+GraphDB Free~10.8.1 (\texttt{owl2-rl-optimized})    & 1,385.1\,ms        & 160 (94.8\,ms)         & 0 (10.0\,ms)          & 0 (5.8\,ms)          & Incomplete \\
+Virtuoso Open-Source~7 (\texttt{rdfs\_rule\_set})   & 117.6\,ms          & 160 (4.0\,ms)          & 0 (2.1\,ms)           & 0 (1.7\,ms)          & Incomplete \\
+Virtuoso Open-Source~7 (SPARQL default, no inf.)    & 117.6\,ms          & 0 (1.9\,ms)            & 0 (1.1\,ms)           & 0 (0.9\,ms)          & No inference \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Scale Stress-Test (\textsc{LUBM-1..200}) and WCOJ Ablation}
+
+Table~\ref{tab:scale} evaluates scaling on a compact in-memory \textsc{LUBM}-schema generator~\cite{guo2005lubm} producing 451 named individuals and $\sim$1,411 axioms per university across 1--200 universities (up to 90,200 individuals, 282,232 axioms, and 96,200 realized assertions; note that this generator is denser per department than raw triple counts of Lehigh UBA and focuses on OWL~2~DL existential/transitive/inverse schema reasoning).
+
+\begin{table}[t]
+\centering
+\caption{Scale stress-test across compact \textsc{LUBM-1}--\textsc{LUBM-200} (451 ind/univ) with Leapfrog Triejoin WCOJ on cyclic \texttt{Q9}. \texttt{Q1} includes one-time lazy \texttt{RoleQueryIndex} construction.}
+\label{tab:scale}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Scale & Individuals & Axioms & Compile & Classify & Realize & \texttt{Q1} (+idx) & \texttt{Q9} (WCOJ) & \texttt{Q12} & Peak RSS \\
+\midrule
+\textsc{LUBM-1}   & 451    & 1,443   & 3.3\,ms  & 0.3\,ms  & 102.4\,ms$^\dagger$ & 1.8\,ms   & \textbf{0.2\,ms}  & $<$0.1\,ms & 68.2\,MiB \\
+\textsc{LUBM-10}  & 4,510  & 14,142  & 1.9\,ms  & 0.3\,ms  & 27.3\,ms            & 16.7\,ms  & \textbf{1.3\,ms}  & 0.1\,ms    & 101.2\,MiB \\
+\textsc{LUBM-50}  & 22,550 & 70,582  & 9.5\,ms  & 1.3\,ms  & 132.6\,ms           & 90.5\,ms  & \textbf{7.0\,ms}  & 0.2\,ms    & 324.4\,MiB \\
+\textsc{LUBM-100} & 45,100 & 141,132 & 22.5\,ms & 3.2\,ms  & 268.4\,ms           & 188.8\,ms & \textbf{14.3\,ms} & 0.4\,ms    & 683.2\,MiB \\
+\textsc{LUBM-200} & 90,200 & 282,232 & 48.5\,ms & 10.8\,ms & 554.1\,ms           & 392.6\,ms & \textbf{30.4\,ms} & 0.7\,ms    & 1,365.4\,MiB \\
+\bottomrule
+\multicolumn{10}{l}{\footnotesize $^\dagger$For $N \le \texttt{MAX\_INDIVIDUALS} = 2{,}048$, \texttt{realize} invokes the SAT finite-countermodel pre-warmer (\texttt{finite\_model/named.rs}).}
+\end{tabular}}
+\end{table}
+
+\paragraph{WCOJ Ablation and Phase-Transition Analysis.}
+On cyclic 3-way join \textsc{LUBM-100 Q9} (\texttt{Student(?x)} $\wedge$ \texttt{Faculty(?y)} $\wedge$ \texttt{Course(?z)} $\wedge$ \texttt{advisor(?x,?y)} $\wedge$ \texttt{teacherOf(?y,?z)} $\wedge$ \texttt{takesCourse(?x,?z)}), eliminating two quadratic domain-copy bottlenecks reduced runtime from 2,259.3\,ms to 28.8\,ms (78.4$\times$), and replacing binary backtracking with Leapfrog Triejoin further halved latency to \textbf{14.3\,ms} (\textbf{158.0$\times$} cumulative speedup; 2.01$\times$ over optimized backtracking) with strict $O(N)$ scaling to 30.4\,ms at \textsc{LUBM-200}.
+
+Notice the non-monotonic realization drop between \textsc{LUBM-1} (102.4\,ms) and \textsc{LUBM-10} (27.3\,ms), which also recurs between 1k and 10k clusters in Table~\ref{tab:inc}. This stems directly from a deliberate architectural threshold: \texttt{NamedLayout::new} (\texttt{finite\_model/named.rs}) sets \texttt{MAX\_INDIVIDUALS = 2,048}. Below 2,048 individuals, \texttt{realize()} attempts bounded SAT countermodel synthesis (valuable on non-Horn ABoxes); above 2,048 individuals, \texttt{NamedLayout} declines in $<1\,\mu$s and routes directly to class-grouped base-model tableau batch denial (\texttt{realize\_batch.rs}), which dominates on Horn ABoxes. Skipping SAT pre-warming on syntactically Horn ABoxes is an immediate engineering improvement left for future work.
+
+\subsection{Three-Tier Incremental ABox Realization and FBF Ablation}
+
+Table~\ref{tab:inc} reports freshly verified post-hardening benchmarks across all three incremental tiers and conservative fallback:
+\textbf{Tier~0} (Theorem~\ref{thm:fbf}, \texttt{bench\_rl\_fbf} on 100\%-connected hub-centric OWL~2~RL graphs exercising \texttt{prp-spo2}, \texttt{cls-avf}, \texttt{cls-svf1}, \texttt{Transitive}, \texttt{Inverse}, \texttt{Domain}, \texttt{Range}, and \texttt{DisjointClasses} at 1k--100k individuals, including 498-individual central hub cuts),
+\textbf{Tier~1} (Theorem~\ref{thm:disjoint-union}, 20 rounds per scale on multi-component OWL~2~DL clusters exercising \texttt{PropertyChain}, \texttt{Inverse}, \texttt{Transitive}, \texttt{DisjointClasses}, and existential \texttt{EquivalentClasses}),
+\textbf{Tier~2} (Theorem~\ref{thm:directed-cone}, 5 rounds per churn tier on single-hub \textsc{LUBM-1}), and
+\textbf{Fallback} (TBox-cached overlay realization on \textsc{UOBM-DL-1} and \textsc{BioPharma-SROIQ(D)}). Every workload verifies exact realization equality against fresh from-scratch \texttt{classify() + realize()} (except the 100k Tier~0 per-round oracle, which is skipped for runtime and backed by 100\% exact verification at 1k/10k and a 100-step randomized stateful differential test in \texttt{tests/rl\_fbf\_incremental.rs}).
+
+\begin{table}[t]
+\centering
+\caption{Three-tier incremental ABox realization and conservative fallback (post-hardening release build; \texttt{data/rl\_fbf\_hub\_incremental.csv} and \texttt{data/incremental\_updates.csv}).}
+\label{tab:inc}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Tier & Workload & Cold Realize & ADD p50 & DEL p50 & Speedup (ADD / DEL) & Parity \\
+\midrule
+Tier~0 (Thm.~\ref{thm:fbf})            & 100\%-Connected Hub RL (1k ind, 2.0k ax)     & 4.74\,ms             & \textbf{2.9\,$\mu$s} & \textbf{3.1\,$\mu$s} & \textbf{1,648$\times$ / 1,529$\times$}   & Exact \\
+Tier~0 (Thm.~\ref{thm:fbf})            & 100\%-Connected Hub RL (10k ind, 20k ax)     & 13.07\,ms            & \textbf{3.3\,$\mu$s} & \textbf{3.0\,$\mu$s} & \textbf{3,971$\times$ / 4,357$\times$}   & Exact \\
+Tier~0 (Thm.~\ref{thm:fbf})            & 100\%-Connected Hub RL (100k ind, 200k ax)   & 177.02\,ms           & \textbf{3.9\,$\mu$s} & \textbf{3.3\,$\mu$s} & \textbf{45,192$\times$ / 53,642$\times$} & Tested$\le$10k \\
+Tier~0 (Thm.~\ref{thm:fbf})            & 100k Hub RL --- Central Hub Cut (498 ind)    & 177.02\,ms           & \textbf{0.40\,ms}    & \textbf{1.02\,ms}    & \textbf{443$\times$ / 174$\times$}       & Tested$\le$10k \\
+\midrule
+Tier~1 (Thm.~\ref{thm:disjoint-union}) & Enterprise DL Clusters (1,000 ind, 1.8k ax)  & 1,023.5\,ms$^\dagger$& \textbf{0.85\,ms}    & \textbf{0.75\,ms}    & \textbf{1,204$\times$ / 1,365$\times$}   & Exact \\
+Tier~1 (Thm.~\ref{thm:disjoint-union}) & Enterprise DL Clusters (10,000 ind, 18k ax)  & 46.6\,ms             & \textbf{0.84\,ms}    & \textbf{0.76\,ms}    & \textbf{55$\times$ / 61$\times$}         & Exact \\
+Tier~1 (Thm.~\ref{thm:disjoint-union}) & Enterprise DL Clusters (100,000 ind, 180k ax)& 523.6\,ms            & \textbf{0.82\,ms}    & \textbf{0.71\,ms}    & \textbf{639$\times$ / 737$\times$}       & Exact \\
+\midrule
+Tier~2 (Thm.~\ref{thm:directed-cone})  & Single-Hub \textsc{LUBM-1} (1\% churn, 5 ind)  & 220.3\,ms & \textbf{1.31\,ms} & \textbf{0.64\,ms} & \textbf{168$\times$ / 344$\times$} & Exact \\
+Tier~2 (Thm.~\ref{thm:directed-cone})  & Single-Hub \textsc{LUBM-1} (5\% churn, 26 ind) & 220.3\,ms & \textbf{3.19\,ms} & \textbf{0.66\,ms} & \textbf{69$\times$ / 334$\times$}  & Exact \\
+Tier~2 (Thm.~\ref{thm:directed-cone})  & Single-Hub \textsc{LUBM-1} (10\% churn, 53 ind)& 220.3\,ms & \textbf{4.18\,ms} & \textbf{2.47\,ms} & \textbf{53$\times$ / 89$\times$}   & Exact \\
+\midrule
+Fallback & \textsc{UOBM-DL-1} (1\%--10\% churn, 2--24 ind)        & 753.4\,ms & 571--583\,ms & 542--559\,ms & 1.3$\times$ / 1.4$\times$ & Exact \\
+Fallback & \textsc{BioPharma-SROIQ(D)} (1\%--10\%, 2--23 ind)     & 92.9\,ms  & 73--80\,ms   & 74--78\,ms   & 1.2$\times$ / 1.3$\times$ & Exact \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^\dagger$Cold 1k clusters includes SAT pre-warming ($N \le 2{,}048$); on \textsc{LUBM-1}, round~0 lazily initializes the baseline index ($\sim$202\,ms). Tier~0 MIXED p50 is 3.7--5.6\,$\mu$s (p99 DEL 12.2\,$\mu$s at 100k).}
+\end{tabular}}
+\end{table}
+
+Tier~0 achieves completely flat microsecond $O(|\Delta_{\mathrm{affected}}|)$ latency across a 100$\times$ increase in graph size on 100\%-connected hub graphs (\textbf{2.9 $\to$ 3.3 $\to$ 3.9\,$\mu$s ADD}, \textbf{3.1 $\to$ 3.0 $\to$ 3.3\,$\mu$s DEL}, \textbf{3.7 $\to$ 4.3 $\to$ 5.6\,$\mu$s MIXED}), delivering \textbf{45,192$\times$--53,642$\times$} speedups over cold session realization at 100,000 individuals and executing 498-individual central hub cuts in \textbf{1.02\,ms DEL / 0.40\,ms ADD}. Beyond RL, Tier~1 maintains flat sub-millisecond full-DL isolation (\textbf{0.85 $\to$ 0.84 $\to$ 0.82\,ms ADD}, \textbf{0.75 $\to$ 0.76 $\to$ 0.71\,ms DEL}), and Tier~2 achieves \textbf{168$\times$--344$\times$} speedup at 1\% churn on single-hub \textsc{LUBM-1}.
+
+\paragraph{Naive DRed vs.\ Backward-Pruned FBF Hub-Cascade Ablation.}
+To isolate the impact of Theorem~\ref{thm:fbf}'s backward explicit-proof pruning ($E' \cup T_P(E')$, $\texttt{MAX\_PROBE}=16$), we benchmarked the identical 100\%-connected hub fixture with backward pruning disabled (\texttt{data/rl\_fbf\_hub\_incremental.csv}). Under unpruned naive DRed, deleting a single leaf \texttt{worksIn(u, hub)} triggers \texttt{prp-rng} over-deletion of \texttt{Department(hub)}, cascading through \texttt{cls-svf1} to over-delete all $N$ workers' \texttt{Senior} types before B-step recovery: DEL p50 degrades linearly from \textbf{506.3\,$\mu$s} (1k) to \textbf{5,142.2\,$\mu$s} (10k) to \textbf{91,223.7\,$\mu$s} (100k, only 1.5$\times$ faster than cold saturation), and the 498-individual hub cut takes \textbf{89.21\,ms}. Enabling backward explicit-proof pruning resolves \texttt{Department(hub)} in $O(1)$ from surviving explicit edges, collapsing 100k DEL p50 from \textbf{91.22\,ms to 3.3\,$\mu$s} (\textbf{27,644$\times$ speedup}) and hub-cut DEL from \textbf{89.21\,ms to 1.02\,ms} (\textbf{87.5$\times$ speedup}).
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Complete OWL~2~DL Reasoners.}
+HermiT~\cite{motik2009hypertableau,glimm2014hermit} pioneered hypertableau reasoning and anywhere blocking in Java; Konclude~\cite{steigmiller2014konclude} combined parallel saturation-based preprocessing with tableau completion in C++ to dominate ORE~2015~\cite{parsia2017ore}; Pellet/Openllet~\cite{sirin2007pellet} and FaCT++~\cite{tsarkov2006factpp} established tableaux with absorption and caching. \system\ differentiates itself through pure-Rust in-process embeddability, strict byte-determinism across thread counts, source-certified SAT countermodel/population boundaries, three-tier incremental realization, and Lean~4 verification.
+
+\paragraph{Consequence-Based Saturation.}
+ELK~\cite{kazakov2014elk} achieved lock-free concurrent polynomial classification for OWL~2~EL, while CB~\cite{kazakov2009cb} and Sequoia~\cite{bate2016shiq} extended consequence-based reasoning to Horn-$\mathcal{SHIQ}$ and full $\mathcal{SHIQ}$. \system's \texttt{shif} engine adopts forward Horn-\SHIF\ saturation coupled with five fail-closed non-Horn residue projections and locality-module~\cite{cuencagrau2008modularity} hypertableau fallback.
+
+\paragraph{Incremental Reasoning and Triple Stores.}
+DRed~\cite{gupta1993dred} and its Forward/Backward/Forward (FBF) refinement in Oxford RDFox~\cite{motik2019dred} established highly optimized incremental maintenance for Datalog and OWL~2~RL materializations, while GraphDB and Virtuoso support forward RDFS/RL rulesets. In OWL~2~DL, Halaschek-Wiener et al.~\cite{halaschekwiener2006incremental} tracked tableau completion dependencies in Pellet and Kazakov and Klinov~\cite{kazakov2013incremental} developed incremental ELK updates without bookkeeping. \system\ unifies both worlds inside one kernel: Tier~0 delivers machine-verified backward-pruned FBF/DRed for dense hub-centric OWL~2~RL graphs (Theorem~\ref{thm:fbf}), while Tiers~1 and~2 provide zero-provenance model-theoretic isolation for full \SROIQ\ connected components (Theorem~\ref{thm:disjoint-union}) and positive single-hub graphs (Theorem~\ref{thm:directed-cone}), with automatic escalation to full hypertableau completeness.
+
+\paragraph{Worst-Case Optimal Joins.}
+Atserias, Grohe, and Marx~\cite{atserias2013agm} established the AGM bound for cyclic joins, operationalized by Leapfrog Triejoin~\cite{veldhuizen2014leapfrog} and Generic Join~\cite{ngo2018wcoj}, and adapted to plain RDF SPARQL graphs by Hogan et al.~\cite{hogan2019wcoj}. \system\ integrates Leapfrog Triejoin directly above a sound two-sided \SROIQ\ \texttt{RoleQueryIndex} sandwich (Theorem~\ref{thm:wcoj}), delivering AGM-optimal cyclic SPARQL-OWL query evaluation under full OWL~2~DL entailment.
+
+\paragraph{Certified Reasoning and Proof Export.}
+Proof extraction for \EL\ and lightweight DLs has been explored in Evonne~\cite{alrabbaa2020evonne} and consequence-based proof generators, while SAT/SMT solvers routinely emit independently checkable DRAT or LFSC~\cite{stump2013lfsc} proofs. \system\ brings the untrusted-proposer / trusted-checker paradigm directly into an \SROIQ\ reasoner, exporting zero-axiom \texttt{Fin k} countermodels and constructive subsumption proofs directly to Lean~4~\cite{moura2021lean4}, backed by a complete Lean~4 formalization of the reasoner's core meta-theory.
+
+% ============================================================================
+\section{Threats to Validity, Limitations, and Artifact Availability}
+\label{sec:limits}
+
+\subsection{Threats to Validity and Open Limitations}
+
+\begin{itemize}
+  \item \textbf{Internal Validity:} Cold-process CLI timings in Table~\ref{tab:h2h} include JVM ($\sim$300\,ms) and C++/Qt ($\sim$55\,ms) process startup; on small TBoxes this magnifies speedups compared to warm-daemon execution. On small ABoxes ($N \le 2{,}048$), \texttt{NamedLayout}'s SAT pre-warming induces the non-monotonic latency jump observed in Tables~\ref{tab:scale} and~\ref{tab:inc}. All benchmarks were measured on a single Apple Silicon workstation; x86\_64 Linux servers may exhibit different absolute ratios.
+  \item \textbf{External Validity:} The ORE~2015 panel evaluated the first 15 ranks per track under a 20\,MiB XML guard and 20\,s timeout; larger ontologies ($>20$\,MiB) and dense non-Horn \SHOIN\ TBoxes with heavy nominal--disjunction interaction (\textsc{UOBM-DL-1}, \texttt{ore\_ont\_14883.owl}) remain 2$\times$--4$\times$ faster in Konclude's link-based saturation. Table~\ref{tab:scale} uses a compact 451-individual/university LUBM schema generator rather than raw Lehigh UBA triple dumps; beyond $\sim$200k individuals (\textsc{LUBM-500}), default \texttt{ReasoningLimits} ceilings cap base-model extraction unless raised. Likewise, Tier~0 currently targets the equality-free OWL~2~RL fragment (excluding \texttt{Functional}, \texttt{InverseFunctional}, ${\le 1}\,R.C$, \texttt{SameIndividual}, and \texttt{HasKey}, and delegating RHS \texttt{ObjectHasValue} ABox deltas to overlay re-materialization) and stores assertions in pointer-indexed \texttt{FxMap}/\texttt{FxSet} structures ($\sim$1--2\,KiB/triple); extending Tier~0 with a packed \texttt{u32} columnar CSR store ($\le$96\,B/triple), \texttt{owl:sameAs} union-find, and deterministic parallel FBF for 10M--100M+ triple corpora is ongoing Phase~2 work.
+  \item \textbf{Construct Validity:} While \texttt{export\us countermodel\us lean4} (object-level \SROIQobj) and \texttt{export\us constructive\us subsumption\us lean4} emit zero-\texttt{sorry}, zero-custom-\texttt{axiom} Lean~4 proofs, general hypertableau refutation export (\texttt{export\us proof\us lean4}/\texttt{export\us proof\us lfsc}) currently emits axiomatized step skeletons rather than kernel-replayed tableau rules; full rule-by-rule hypertableau replay and datatype certificate export remain open future work. In \texttt{bench\_rl\_fbf}, the per-round full-session parity oracle is skipped at 100k individuals to avoid $O(N)$ verification overhead per trial (exact parity is verified at 1k/10k and across 100-step randomized stateful differential tests). Likewise, non-RL ontologies containing nominals or \texttt{HasKey} conservatively fall back from localized incremental realization to TBox-cached full realization.
+\end{itemize}
+
+\subsection{Preprint Companion Artifact and Lean~4 Verification}
+\label{sec:artifact}
+
+All Lean~4 formalizations, exported certificates, benchmark datasets (CSV/JSON), and SHA-256 checksums are packaged in \texttt{paper/} alongside this preprint. The Lean~4 proof suite targets \textbf{Lean~4~v4.36.0} using \emph{core \texttt{Init} only} (zero Mathlib or external Lake packages) and builds from scratch in under 5\,seconds via \texttt{cd paper/lean \&\& ./verify.sh} (or \texttt{./verify.sh --docker} inside the pinned container). Table~\ref{tab:lean} summarizes the kernel \texttt{\#print axioms} audit recorded in \texttt{paper/data/lean4-axiom-audit.txt}: all 44 audited theorems and exported certificates pass with \textbf{0 \texttt{sorry}}, \textbf{0 custom axioms}, and only Lean~4's standard logical foundation (\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}).
+
+\begin{table}[t]
+\centering
+\caption{Summary of Lean~4~v4.36.0 kernel verification (\texttt{paper/lean/}, core \texttt{Init}-only, zero \texttt{sorry}, zero custom axioms; 44 audited theorems and exported certificates).}
+\label{tab:lean}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Paper Result & Lean~4 Module & Key Verified Theorems & Kernel Axioms \\
+\midrule
+Syntax \& Semantics (Def.~\ref{def:semantics}) & \texttt{Semantics.lean} & \texttt{models\_append}, \texttt{entails\_mono} & \texttt{[propext]} \\
+Prop.~\ref{prop:countermodel} (Countermodels \& \texttt{Fin k}) & \texttt{CountermodelSoundness.lean} & \texttt{countermodel\_refutes\_subsumption}, \texttt{finite\_countermodel\_refutes\_subsumption} & \texttt{[propext, Choice, Quot]} \\
+Prop.~\ref{prop:population}(1) (Pop.\ Cancellation) & \texttt{PopulationCancellation.lean} & \texttt{fin\_pigeonhole}, \texttt{population\_cancellation\_empty} & \texttt{[propext, Quot]} \\
+Prop.~\ref{prop:population}(2) (Fibre Divisibility) & \texttt{PopulationCancellation.lean} & \texttt{fibre\_divisibility\_inconsistent} & \texttt{[propext, Choice, Quot]} \\
+Theorem~\ref{thm:disjoint-union} (Tier~1 Isolation) & \texttt{DisjointUnionIsolation.lean} & \texttt{evalConcept\_disjointUnion}, \texttt{disjoint\_union\_isolation} & \texttt{[propext, Choice, Quot]} \\
+Theorem~\ref{thm:directed-cone} (Tier~2 Directed Cone) & \texttt{DirectedConeIsolation.lean} & \texttt{evalConcept\_topExt}, \texttt{directed\_cone\_isolation} & \texttt{[propext, Quot]} \\
+Theorem~\ref{thm:fbf} (Tier~0 FBF/DRed) & \texttt{FbfSoundness.lean} & \texttt{protected\_subset\_lfp}, \texttt{fbf\_exact}, \texttt{fbf\_rollback\_exact}, \texttt{fbf\_clash\_delta\_exact} & \texttt{[]} / \texttt{[propext, Choice, Quot]} \\
+Theorem~\ref{thm:wcoj} (Sandwich \& WCOJ) & \texttt{WcojSoundness.lean} & \texttt{role\_sandwich\_exact}, \texttt{leapfrogIntersect\_mem\_iff}, \texttt{wcoj\_triangle\_exact} & \texttt{[propext, Choice, Quot]} \\
+Exported Certs (\S\ref{sec:cert}) & \texttt{ExportedCertificates.lean} & \texttt{SroiqModel\_b\_not\_sub\_a.*}, \texttt{SroiqConstructive\_a\_sub\_c.a\_sub\_c} & \texttt{[]} / \texttt{[propext, Choice, Quot]} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conc}
+
+\system\ demonstrates that complete, byte-deterministic \SROIQ\ reasoning can be embedded natively in pure Rust with microsecond dense-graph OWL~2~RL FBF updates, sub-millisecond localized full-DL incremental updates, AGM-optimal cyclic SPARQL-OWL joins, linear scaling to hundreds of thousands of axioms, fail-closed Lean~4 countermodel/subsumption export, and a fully machine-verified Lean~4 meta-theory (44 theorems, 0~\texttt{sorry}, 0~custom axioms)---narrowing the long-standing gap between complete Description Logic reasoners and production knowledge-graph engines.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

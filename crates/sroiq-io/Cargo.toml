@@ -1,0 +1,23 @@
+[package]
+name = "sroiq-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "I/O for SROIQ ontologies. Parses and emits OWL 2 Functional Syntax (OFN); targets RDF/XML and Turtle in later phases."
+
+[dependencies]
+rayon = { workspace = true }
+sroiq-syntax = { path = "../sroiq-syntax" }
+oxrdf = "0.3.1"
+oxrdfxml = "0.2.1"
+oxttl = "0.2.1"
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = "3.10"
+
+[lints]
+workspace = true

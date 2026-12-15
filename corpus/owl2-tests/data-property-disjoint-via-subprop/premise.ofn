@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/data-property-disjoint-via-subprop#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-disjoint-via-subprop>
+Declaration(DataProperty(:age))
+Declaration(DataProperty(:weight))
+Declaration(DataProperty(:exactAge))
+Declaration(NamedIndividual(:alice))
+SubDataPropertyOf(:exactAge :age)
+DisjointDataProperties(:age :weight)
+DataPropertyAssertion(:exactAge :alice "30"^^xsd:integer)
+DataPropertyAssertion(:weight :alice "30"^^xsd:integer)
+)

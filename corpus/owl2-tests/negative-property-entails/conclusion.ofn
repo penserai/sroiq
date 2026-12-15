@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/negative-property-entails#>)
+Ontology(<http://owl2-tests/negative-property-entails-conclusion>
+NegativeObjectPropertyAssertion(:hasParent :bob :alice)
+)

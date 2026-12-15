@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/all-values-self-propagates#>)
+Ontology(<http://owl2-tests/all-values-self-propagates>
+Declaration(ObjectProperty(:knows))
+Declaration(Class(:Reflective))
+Declaration(Class(:HappyPerson))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Reflective ObjectAllValuesFrom(:knows :HappyPerson))
+SubClassOf(:Reflective ObjectHasSelf(:knows))
+ClassAssertion(:Reflective :alice)
+)

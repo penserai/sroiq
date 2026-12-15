@@ -1,0 +1,52 @@
+Prefix(:=<http://sroiq-corpus/pizza-toy#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+Ontology(<http://sroiq-corpus/pizza-toy>
+
+Declaration(Class(:Pizza))
+Declaration(Class(:NamedPizza))
+Declaration(Class(:Margherita))
+Declaration(Class(:AmericanHot))
+Declaration(Class(:Topping))
+Declaration(Class(:CheeseTopping))
+Declaration(Class(:VegetableTopping))
+Declaration(Class(:MeatTopping))
+Declaration(Class(:SpicyTopping))
+Declaration(Class(:Mozzarella))
+Declaration(Class(:Tomato))
+Declaration(Class(:Pepperoni))
+Declaration(Class(:Jalapeno))
+Declaration(ObjectProperty(:hasTopping))
+Declaration(ObjectProperty(:hasSpicyTopping))
+
+# Concept hierarchy.
+SubClassOf(:NamedPizza :Pizza)
+SubClassOf(:Margherita :NamedPizza)
+SubClassOf(:AmericanHot :NamedPizza)
+
+# Topping kinds.
+SubClassOf(:CheeseTopping :Topping)
+SubClassOf(:VegetableTopping :Topping)
+SubClassOf(:MeatTopping :Topping)
+SubClassOf(:SpicyTopping :Topping)
+
+SubClassOf(:Mozzarella :CheeseTopping)
+SubClassOf(:Tomato :VegetableTopping)
+SubClassOf(:Pepperoni :MeatTopping)
+SubClassOf(:Pepperoni :SpicyTopping)
+SubClassOf(:Jalapeno :VegetableTopping)
+SubClassOf(:Jalapeno :SpicyTopping)
+
+# Cheese / vegetable / meat are pairwise disjoint.
+DisjointClasses(:CheeseTopping :VegetableTopping :MeatTopping)
+
+# Spicy topping is a kind of topping.
+SubObjectPropertyOf(:hasSpicyTopping :hasTopping)
+
+# Definitional axioms.
+EquivalentClasses(:Margherita ObjectIntersectionOf(:NamedPizza ObjectSomeValuesFrom(:hasTopping :Mozzarella) ObjectSomeValuesFrom(:hasTopping :Tomato)))
+EquivalentClasses(:AmericanHot ObjectIntersectionOf(:NamedPizza ObjectSomeValuesFrom(:hasTopping :Mozzarella) ObjectSomeValuesFrom(:hasTopping :Pepperoni) ObjectSomeValuesFrom(:hasTopping :Jalapeno)))
+)

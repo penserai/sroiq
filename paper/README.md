@@ -1,0 +1,96 @@
+# SROIQ Preprint & Machine-Checked Lean 4 Companion Artifact
+
+This directory contains the LaTeX manuscript, compiled PDF preprint,
+**zero-`sorry` Lean 4 formalization of every proposition and theorem in the paper**,
+and raw empirical benchmark datasets accompanying:
+
+> **SROIQ: A Byte-Deterministic, Source-Certified Hybrid OWL 2 DL Reasoner
+> with Three-Tier Incremental Updates, Worst-Case Optimal
+> SPARQL-OWL Joins, and Lean 4 Proof Verification**
+>
+> **Authors:** Renzo Sanchez-Silva (`renzo@tesserai.io`) and Gemini Neon
+
+## Directory Layout
+
+| Path | Contents |
+| --- | --- |
+| `sroiq-paper.tex`, `references.bib`, `Makefile` | Manuscript LaTeX source & Dockerized TeXLive build |
+| `sroiq-paper.pdf` | Compiled camera-ready preprint PDF |
+| `lean/` | **Self-contained Lean 4 (`v4.36.0`, core `Init`-only, zero Mathlib) proof suite** |
+| `lean/SroiqProofs/Semantics.lean` | Formal Tarskian semantics of object-level $\mathcal{SROIQ}$ (incl. qualified cardinality via `List.Nodup`) |
+| `lean/SroiqProofs/CountermodelSoundness.lean` | **Proposition 1**: Source-certified countermodel soundness + `Fin k` boolean decidability bridge |
+| `lean/SroiqProofs/PopulationCancellation.lean` | **Proposition 2a & 2b**: Finite-population disjoint-union cancellation (`fin_pigeonhole`) & functional fibre divisibility |
+| `lean/SroiqProofs/DisjointUnionIsolation.lean` | **Theorem 1**: Disjoint-union connected-component isolation (`I₁ ⊔ I₂`) |
+| `lean/SroiqProofs/DirectedConeIsolation.lean` | **Theorem 2**: Intra-component directed influence-cone isolation via `Dom ⊕ Nat` clique top-extension |
+| `lean/SroiqProofs/FbfSoundness.lean` | **Theorem 3a, 3b & 3c**: Backward-pruned FBF/DRed exactness, `O(\|touched\|)` cancellation rollback atomicity, & `O(\|net_added\|)` incremental clash soundness |
+| `lean/SroiqProofs/WcojSoundness.lean` | **Theorem 4a & 4b**: `RoleQueryIndex` two-sided sandwich exactness & Leapfrog Triejoin sorted intersection / cyclic triangle exactness |
+| `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates`, kernel-verified via `by decide` & constructive modus ponens |
+| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 44 exported theorems & certificates |
+| `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
+| `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
+| `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
+| `data/ore2015_6track_summary.json` | Per-track ORE 2015 summary (aggregate, geometric mean, and median speedups; SROIQ vs. HermiT timeouts) |
+| `data/head_to_head_reasoners.csv` | Cold-process 3-run median comparison vs. Konclude v0.7.0 and HermiT 1.4.5 |
+| `data/docker_triple_stores_uobm.csv` | Live Dockerized GraphDB Free 10.8.1 & Virtuoso 7 (`rdfs_rule_set` + default) vs. SROIQ on `UOBM-DL-1` |
+| `data/scale_stress_lubm.csv` | Linear $O(N)$ scaling & Leapfrog Triejoin WCOJ (`LUBM-1`–`LUBM-200`, up to 90,200 individuals / 282,232 axioms) |
+| `data/incremental_updates.csv` | Tier 1 (1k–100k clusters), Tier 2 (single-hub `LUBM-1`), and conservative fallback (`UOBM-DL-1`, `BioPharma`) |
+| `data/rl_fbf_hub_incremental.csv` | Tier 0 backward-pruned FBF/DRed on 100%-connected hub OWL 2 RL graphs (1k–100k ind) + Naive-DRed vs. FBF ablation |
+| `SHA256SUMS.txt` | Cryptographic SHA-256 manifest of every proof file, dataset, and manuscript source |
+
+## 1. Machine-Verify All Paper Proofs in Lean 4 (< 5 seconds)
+
+Zero Mathlib or external Lake packages are required—only Lean 4 `v4.36.0` core `Init`:
+
+```bash
+# Option A: Native Lean 4 / elan (reads lean-toolchain automatically)
+cd paper/lean
+./verify.sh
+
+# Option B: Reproducible Docker container (no local Lean installation required)
+cd paper/lean
+./verify.sh --docker
+```
+
+Expected final line:
+```text
+==> PASS: 44 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+```
+
+## 2. Verify Cryptographic Checksums
+
+```bash
+cd paper
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+## 3. Reproduce Empirical Benchmarks
+
+All Rust benchmarks use the workspace release build (`cargo +1.88` matches CI):
+
+```bash
+# Soundness unit & differential tests (Tier-0 FBF, Tier-2 adversarial, Lean 4 export, WCOJ)
+cargo +1.88 test -p sroiq-tableau --test rl_fbf_incremental
+cargo +1.88 test -p sroiq-tableau --lib -- rl::tests ql::tests localized_abox::tests certificates::tests wcoj::tests role_queries::tests
+
+# Table 4: Scale stress-test (compact LUBM-schema generator: 451 ind/univ, 1..200 universities)
+cargo +1.88 run --release -p sroiq-bench --bin bench_scale_stress -- --tiers 1,10,50,100,200
+
+# Table 5: Tier 0 (100%-connected hub RL FBF), Tier 1 (1k-100k clusters), and Tier 2 (single-hub LUBM-1 + fallback)
+cargo +1.88 run --release -p sroiq-bench --bin bench_rl_fbf
+cargo +1.88 run --release -p sroiq-bench --bin bench_localized_incremental
+cargo +1.88 run --release -p sroiq-bench --bin bench_incremental_churn
+
+# Table 1: ORE 2015 6-Track panel (streamed from Zenodo DOI 10.5281/zenodo.18578)
+python3 corpus/scripts/ore2015/run_6track_panel.py --start 0 --limit 15 --timeout 20
+
+# Tables 2 & 3: Head-to-head reasoners + Dockerized GraphDB Free 10.8.1 & Virtuoso 7 (rdfs_rule_set)
+docker compose -f benchmarks/docker-head-to-head/docker-compose.yml up -d
+python3 benchmarks/docker-head-to-head/run_head_to_head.py --output corpus/benchmarks/head-to-head-report.md
+```
+
+## 4. Recompile the Preprint PDF
+
+```bash
+cd paper
+make docker-pdf
+```

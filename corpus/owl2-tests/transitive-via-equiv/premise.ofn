@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/transitive-via-equiv#>)
+Ontology(<http://owl2-tests/transitive-via-equiv>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+EquivalentObjectProperties(:R :S)
+TransitiveObjectProperty(:R)
+ObjectPropertyAssertion(:S :a :b)
+ObjectPropertyAssertion(:S :b :c)
+)

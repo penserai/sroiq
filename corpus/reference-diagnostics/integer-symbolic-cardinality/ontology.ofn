@@ -1,0 +1,10 @@
+Prefix(:=<urn:integer:symbolic-cardinality:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataMinCardinality(301 :p DataIntersectionOf(
+  DatatypeRestriction(xsd:integer xsd:minInclusive "0"^^xsd:integer xsd:maxInclusive "1000"^^xsd:integer)
+  DataComplementOf(DatatypeRestriction(xsd:integer xsd:minInclusive "300"^^xsd:integer xsd:maxInclusive "1000"^^xsd:integer))
+ )) :a)
+)

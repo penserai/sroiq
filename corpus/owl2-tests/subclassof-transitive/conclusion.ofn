@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/subclassof-transitive#>)
+Ontology(<http://owl2-tests/subclassof-transitive>
+ClassAssertion(:Animal :felix)
+)

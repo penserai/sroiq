@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-functional-via-chain#>)
+Ontology(<http://owl2-tests/inverse-functional-via-chain>
+SameIndividual(:a :b)
+)

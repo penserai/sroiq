@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/has-self-clash-via-irreflexive#>)
+Ontology(<http://owl2-tests/has-self-clash-via-irreflexive>
+Declaration(Class(:Self))
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:alice))
+IrreflexiveObjectProperty(:R)
+SubClassOf(:Self ObjectHasSelf(:R))
+ClassAssertion(:Self :alice)
+)

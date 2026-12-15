@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-of-reflexive#>)
+Ontology(<http://owl2-tests/inverse-of-reflexive>
+ObjectPropertyAssertion(:S :a :a)
+)

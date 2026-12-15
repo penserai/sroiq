@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/multiple-disjoint-non-transitive#>)
+Ontology(<http://owl2-tests/multiple-disjoint-non-transitive>
+Declaration(Class(:Cat))
+Declaration(Class(:Dog))
+Declaration(Class(:Mammal))
+Declaration(NamedIndividual(:fido))
+DisjointClasses(:Cat :Dog)
+DisjointClasses(:Dog :Mammal)
+ClassAssertion(:Cat :fido)
+ClassAssertion(:Mammal :fido)
+)

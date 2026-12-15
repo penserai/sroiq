@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+         xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns="http://owl2-tests/rdfxml-subclassof-entailment#">
+  <owl:Class rdf:about="http://owl2-tests/rdfxml-subclassof-entailment#Mammal"/>
+  <owl:Class rdf:about="http://owl2-tests/rdfxml-subclassof-entailment#Cat">
+    <rdfs:subClassOf rdf:resource="http://owl2-tests/rdfxml-subclassof-entailment#Mammal"/>
+  </owl:Class>
+  <owl:NamedIndividual rdf:about="http://owl2-tests/rdfxml-subclassof-entailment#felix">
+    <rdf:type rdf:resource="http://owl2-tests/rdfxml-subclassof-entailment#Cat"/>
+  </owl:NamedIndividual>
+</rdf:RDF>

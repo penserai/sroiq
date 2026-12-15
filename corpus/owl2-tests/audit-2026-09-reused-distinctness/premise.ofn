@@ -1,0 +1,12 @@
+Prefix(:=<urn:review:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+Declaration(Class(:C))
+Declaration(Class(:D))
+Declaration(ObjectProperty(:r))
+Declaration(NamedIndividual(:a))
+SubClassOf(:C :D)
+ClassAssertion(ObjectSomeValuesFrom(:r :C) :a)
+ClassAssertion(ObjectMinCardinality(2 :r :C) :a)
+ClassAssertion(ObjectMaxCardinality(1 :r :D) :a)
+)

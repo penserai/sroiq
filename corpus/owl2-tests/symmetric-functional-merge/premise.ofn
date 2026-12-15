@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/symmetric-functional-merge#>)
+Ontology(<http://owl2-tests/symmetric-functional-merge>
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+SymmetricObjectProperty(:R)
+FunctionalObjectProperty(:R)
+ObjectPropertyAssertion(:R :a :b)
+ObjectPropertyAssertion(:R :c :a)
+DifferentIndividuals(:a :b :c)
+)

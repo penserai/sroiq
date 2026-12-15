@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/negative-data-assertion-direct#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/negative-data-assertion-direct>
+Declaration(DataProperty(:p))
+Declaration(NamedIndividual(:alice))
+NegativeDataPropertyAssertion(:p :alice "30"^^xsd:integer)
+DataPropertyAssertion(:p :alice "30"^^xsd:integer)
+)

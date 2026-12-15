@@ -1,0 +1,11 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:identity-delta:chain:C urn:identity-delta:chain:a
+urn:identity-delta:chain:C urn:identity-delta:chain:b
+urn:identity-delta:chain:C urn:identity-delta:chain:c

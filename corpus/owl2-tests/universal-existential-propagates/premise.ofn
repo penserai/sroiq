@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/universal-existential-propagates#>)
+Ontology(<http://owl2-tests/universal-existential-propagates>
+Declaration(Class(:Worker))
+Declaration(Class(:CompletedTask))
+Declaration(Class(:OpenTask))
+Declaration(ObjectProperty(:hasTask))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Worker ObjectAllValuesFrom(:hasTask :CompletedTask))
+SubClassOf(:Worker ObjectSomeValuesFrom(:hasTask :OpenTask))
+DisjointClasses(:CompletedTask :OpenTask)
+ClassAssertion(:Worker :alice)
+)

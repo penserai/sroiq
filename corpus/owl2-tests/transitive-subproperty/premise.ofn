@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/transitive-subproperty#>)
+Ontology(<http://owl2-tests/transitive-subproperty>
+Declaration(ObjectProperty(:directParentOf))
+Declaration(ObjectProperty(:ancestorOf))
+Declaration(NamedIndividual(:adam))
+Declaration(NamedIndividual(:isaac))
+Declaration(NamedIndividual(:jacob))
+SubObjectPropertyOf(:directParentOf :ancestorOf)
+TransitiveObjectProperty(:ancestorOf)
+ObjectPropertyAssertion(:directParentOf :adam :isaac)
+ObjectPropertyAssertion(:directParentOf :isaac :jacob)
+)

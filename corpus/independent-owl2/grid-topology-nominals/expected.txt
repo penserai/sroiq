@@ -1,0 +1,16 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+urn:independent-owl2:grid-nominals:TripleNeighborNode
+
+[subsumptions]
+urn:independent-owl2:grid-nominals:DualNeighborNode urn:independent-owl2:grid-nominals:SingleNeighborNode
+urn:independent-owl2:grid-nominals:PrimaryZone urn:independent-owl2:grid-nominals:Zone
+urn:independent-owl2:grid-nominals:Zone urn:independent-owl2:grid-nominals:SingleNeighborNode
+
+[realization]
+urn:independent-owl2:grid-nominals:DualNeighborNode urn:independent-owl2:grid-nominals:hub
+urn:independent-owl2:grid-nominals:Zone urn:independent-owl2:grid-nominals:z1
+urn:independent-owl2:grid-nominals:Zone urn:independent-owl2:grid-nominals:z2
+urn:independent-owl2:grid-nominals:ZoneBoundedNode urn:independent-owl2:grid-nominals:hub

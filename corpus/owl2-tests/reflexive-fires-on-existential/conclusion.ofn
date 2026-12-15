@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/reflexive-fires-on-existential#>)
+Ontology(<http://owl2-tests/reflexive-fires-on-existential>
+ClassAssertion(:Reflective :alice)
+)

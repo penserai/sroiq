@@ -1,0 +1,8 @@
+Prefix(:=<urn:joint-integer:negative:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataSomeValuesFrom(:p xsd:integer) :a)
+ NegativeDataPropertyAssertion(:p :a "0.0"^^xsd:decimal)
+)

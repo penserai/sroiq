@@ -1,0 +1,21 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+http://sroiq-corpus/identity/left#Void
+
+[subsumptions]
+http://sroiq-corpus/identity/left#A http://sroiq-corpus/identity/left#Alias
+http://sroiq-corpus/identity/left#A http://sroiq-corpus/identity/left#B
+http://sroiq-corpus/identity/left#Alias http://sroiq-corpus/identity/left#A
+http://sroiq-corpus/identity/left#Alias http://sroiq-corpus/identity/left#B
+http://sroiq-corpus/identity/right#A http://sroiq-corpus/identity/right#C
+http://sroiq-corpus/identity/right#Void http://sroiq-corpus/identity/right#C
+http://sroiq-corpus/identity/right#豈 http://sroiq-corpus/identity/right#C
+http://sroiq-corpus/identity/right#𐀀 http://sroiq-corpus/identity/right#C
+
+[realization]
+http://sroiq-corpus/identity/left#A http://sroiq-corpus/identity/left#x
+http://sroiq-corpus/identity/left#Alias http://sroiq-corpus/identity/left#x
+http://sroiq-corpus/identity/right#A http://sroiq-corpus/identity/left#A
+http://sroiq-corpus/identity/right#A http://sroiq-corpus/identity/right#x

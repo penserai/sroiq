@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/equivalent-properties-chain#>)
+Ontology(<http://owl2-tests/equivalent-properties-chain-conclusion>
+ObjectPropertyAssertion(:T :alice :bob)
+)

@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/has-key-via-inverse#>)
+Ontology(<http://owl2-tests/has-key-via-inverse>
+SameIndividual(:alice :alicia)
+)

@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/symmetric-and-asymmetric-clash#>)
+Ontology(<http://owl2-tests/symmetric-and-asymmetric-clash>
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:a))
+SymmetricObjectProperty(:R)
+AsymmetricObjectProperty(:R)
+ReflexiveObjectProperty(:R)
+)

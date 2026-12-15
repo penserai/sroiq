@@ -1,0 +1,8 @@
+Prefix(:=<urn:escaped-string-length:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ DataPropertyRange(:p DatatypeRestriction(xsd:string xsd:length "5"^^xsd:integer))
+ DataPropertyAssertion(:p :a "a\"b\\c")
+)

@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/equivalent-classes-entails#>)
+Ontology(<http://owl2-tests/equivalent-classes-entails-conclusion>
+ClassAssertion(:Human :alice)
+)

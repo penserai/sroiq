@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/inverse-property-roundtrip#>)
+Ontology(<http://owl2-tests/inverse-property-roundtrip>
+InverseObjectProperties(:hasParent :hasChild)
+AsymmetricObjectProperty(:hasChild)
+ObjectPropertyAssertion(:hasParent :bob :alice)
+ObjectPropertyAssertion(:hasChild :bob :alice)
+)

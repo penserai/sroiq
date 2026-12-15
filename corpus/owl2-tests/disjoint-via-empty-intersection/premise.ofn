@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/disjoint-via-empty-intersection#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/disjoint-via-empty-intersection>
+Declaration(Class(:Cat))
+Declaration(Class(:Dog))
+Declaration(NamedIndividual(:rex))
+SubClassOf(ObjectIntersectionOf(:Cat :Dog) owl:Nothing)
+ClassAssertion(:Cat :rex)
+ClassAssertion(:Dog :rex)
+)

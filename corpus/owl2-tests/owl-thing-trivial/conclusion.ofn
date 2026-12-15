@@ -1,0 +1,5 @@
+Prefix(:=<http://owl2-tests/owl-thing-trivial#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/owl-thing-trivial-conclusion>
+ClassAssertion(owl:Thing :alice)
+)

@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/inverse-disjoint-clash#>)
+Ontology(<http://owl2-tests/inverse-disjoint-clash>
+Declaration(ObjectProperty(:hasParent))
+Declaration(ObjectProperty(:hasChild))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+InverseObjectProperties(:hasParent :hasChild)
+DisjointObjectProperties(:hasParent :hasChild)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+ObjectPropertyAssertion(:hasParent :bob :alice)
+)

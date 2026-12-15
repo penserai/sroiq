@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/symmetric-equivalent-property#>)
+Ontology(<http://owl2-tests/symmetric-equivalent-property>
+ObjectPropertyAssertion(:isFriendOf :b :a)
+)

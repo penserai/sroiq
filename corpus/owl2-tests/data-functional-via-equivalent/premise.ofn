@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/data-functional-via-equivalent#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-functional-via-equivalent>
+Declaration(DataProperty(:age))
+Declaration(DataProperty(:yearsAlive))
+Declaration(NamedIndividual(:alice))
+EquivalentDataProperties(:age :yearsAlive)
+FunctionalDataProperty(:age)
+DataPropertyAssertion(:age :alice "30"^^xsd:integer)
+DataPropertyAssertion(:yearsAlive :alice "40"^^xsd:integer)
+)

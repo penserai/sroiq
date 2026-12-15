@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/nominal-merge#>)
+Ontology(<http://owl2-tests/nominal-merge>
+SameIndividual(:bob :robert)
+DifferentIndividuals(:bob :robert)
+ClassAssertion(:Person :bob)
+)

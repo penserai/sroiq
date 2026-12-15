@@ -1,0 +1,22 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+urn:independent-owl2:metrology-facets-tz:DecimalSample urn:independent-owl2:metrology-facets-tz:CalibrationCertificate
+urn:independent-owl2:metrology-facets-tz:DecimalSample urn:independent-owl2:metrology-facets-tz:RationalTraceable
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:CalibrationCertificate
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:EnglishAudited
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:PlainAudited
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:PlainSerialRecord
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:TokenSerialRecord
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:ValidSerialWindow
+urn:independent-owl2:metrology-facets-tz:LocalizedAuditCertificate urn:independent-owl2:metrology-facets-tz:CalibrationCertificate
+urn:independent-owl2:metrology-facets-tz:LocalizedAuditCertificate urn:independent-owl2:metrology-facets-tz:PlainAudited
+urn:independent-owl2:metrology-facets-tz:MorningWindowCertificate urn:independent-owl2:metrology-facets-tz:CalibrationCertificate
+urn:independent-owl2:metrology-facets-tz:MorningWindowCertificate urn:independent-owl2:metrology-facets-tz:PostEpoch20260919Utc
+
+[realization]
+urn:independent-owl2:metrology-facets-tz:IsoInstrumentRecord urn:independent-owl2:metrology-facets-tz:cert_iso
+urn:independent-owl2:metrology-facets-tz:MorningWindowCertificate urn:independent-owl2:metrology-facets-tz:cert_morning

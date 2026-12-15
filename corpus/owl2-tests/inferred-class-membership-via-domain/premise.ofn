@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/inferred-class-membership-via-domain#>)
+Ontology(<http://owl2-tests/inferred-class-membership-via-domain>
+Declaration(Class(:Person))
+Declaration(Class(:Building))
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+ObjectPropertyDomain(:hasParent :Person)
+DisjointClasses(:Person :Building)
+ClassAssertion(:Building :a)
+ObjectPropertyAssertion(:hasParent :a :b)
+)

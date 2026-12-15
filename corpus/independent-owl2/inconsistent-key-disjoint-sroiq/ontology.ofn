@@ -1,0 +1,30 @@
+Prefix(:=<urn:independent-owl2:inconsistent-key:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+Ontology(
+ Declaration(Class(:Account))
+ Declaration(Class(:PersonalAccount))
+ Declaration(Class(:InstitutionalAccount))
+ Declaration(ObjectProperty(:heldBy))
+ Declaration(ObjectProperty(:managesAccount))
+ Declaration(DataProperty(:iban))
+ Declaration(NamedIndividual(:acc_primary))
+ Declaration(NamedIndividual(:acc_mirror))
+ Declaration(NamedIndividual(:entity_x))
+
+ InverseObjectProperties(:heldBy :managesAccount)
+ InverseFunctionalObjectProperty(:heldBy)
+ FunctionalDataProperty(:iban)
+ DisjointClasses(:PersonalAccount :InstitutionalAccount)
+
+ ClassAssertion(:Account :acc_primary)
+ ClassAssertion(:PersonalAccount :acc_primary)
+ ObjectPropertyAssertion(:heldBy :acc_primary :entity_x)
+ DataPropertyAssertion(:iban :acc_primary "DE89-3704-0044"^^xsd:string)
+
+ ClassAssertion(:Account :acc_mirror)
+ ClassAssertion(:InstitutionalAccount :acc_mirror)
+ ObjectPropertyAssertion(:managesAccount :entity_x :acc_mirror)
+ DataPropertyAssertion(:iban :acc_mirror "DE89-3704-0044"^^xsd:string)
+)

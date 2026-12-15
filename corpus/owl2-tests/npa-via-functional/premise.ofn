@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/npa-via-functional#>)
+Ontology(<http://owl2-tests/npa-via-functional>
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+FunctionalObjectProperty(:R)
+ObjectPropertyAssertion(:R :a :b)
+ObjectPropertyAssertion(:R :a :c)
+NegativeObjectPropertyAssertion(:R :a :c)
+)

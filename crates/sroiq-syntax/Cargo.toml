@@ -1,0 +1,24 @@
+[package]
+name = "sroiq-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Foundational types for the SROIQ hypertableau reasoner: deterministic collections, name newtypes, slotmap keys, dependency sets, string interner."
+
+[dependencies]
+bigdecimal = { workspace = true }
+indexmap = { workspace = true }
+oxilangtag = { workspace = true }
+quick-xml = { workspace = true }
+regex-syntax = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+smallvec = { workspace = true }
+time = { workspace = true }
+unicode-blocks = { workspace = true }
+
+[lints]
+workspace = true

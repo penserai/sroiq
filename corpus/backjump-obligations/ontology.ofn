@@ -1,0 +1,9 @@
+Prefix(:=<urn:backjump:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+  SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+  ClassAssertion(ObjectComplementOf(:A) :first)
+  ClassAssertion(ObjectComplementOf(:A) :middle)
+  ClassAssertion(ObjectComplementOf(:B) :middle)
+  ClassAssertion(ObjectComplementOf(:A) :last)
+)

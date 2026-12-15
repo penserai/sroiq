@@ -1,0 +1,17 @@
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix : <http://owl2-tests/turtle-has-key-clash#> .
+
+:Person a owl:Class ;
+        owl:hasKey ( :hasPassport ) .
+
+:hasPassport a owl:ObjectProperty .
+
+:alice a :Person ;
+       :hasPassport :passport_42 .
+:bob a :Person ;
+     :hasPassport :passport_42 .
+
+[ a owl:AllDifferent ;
+  owl:distinctMembers ( :alice :bob )
+] .

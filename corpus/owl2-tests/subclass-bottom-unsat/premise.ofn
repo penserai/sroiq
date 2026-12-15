@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/subclass-bottom-unsat#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/subclass-bottom-unsat>
+Declaration(Class(:Unsatisfiable))
+Declaration(NamedIndividual(:x))
+SubClassOf(:Unsatisfiable owl:Nothing)
+ClassAssertion(:Unsatisfiable :x)
+)

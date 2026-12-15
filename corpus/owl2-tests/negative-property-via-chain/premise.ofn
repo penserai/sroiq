@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/negative-property-via-chain#>)
+Ontology(<http://owl2-tests/negative-property-via-chain>
+Declaration(ObjectProperty(:hasParent))
+Declaration(ObjectProperty(:hasGrandparent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:carl))
+SubObjectPropertyOf(ObjectPropertyChain(:hasParent :hasParent) :hasGrandparent)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+ObjectPropertyAssertion(:hasParent :bob :carl)
+NegativeObjectPropertyAssertion(:hasGrandparent :alice :carl)
+)

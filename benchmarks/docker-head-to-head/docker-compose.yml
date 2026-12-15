@@ -1,0 +1,36 @@
+services:
+  graphdb:
+    image: ontotext/graphdb:10.8.1
+    container_name: sroiq-bench-graphdb
+    ports:
+      - "17200:7200"
+    environment:
+      - GDB_JAVA_OPTS=-Xmx2g -Xms1g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:7200/rest/repositories || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  virtuoso:
+    image: openlink/virtuoso-opensource-7:latest
+    container_name: sroiq-bench-virtuoso
+    ports:
+      - "18890:8890"
+    environment:
+      - DBA_PASSWORD=dba
+      - DEFAULT_GRAPH=http://bench.sroiq.org/default
+      - VIRT_PARAMETERS_DIRSALLOWED=., /opt/virtuoso-opensource/vad, /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8890/sparql || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  ontop:
+    image: ontop/ontop:5.2.1
+    container_name: sroiq-bench-ontop
+    profiles: ["obda"]
+    ports:
+      - "18080:8080"
+    command: ["--help"]

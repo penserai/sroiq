@@ -1,0 +1,33 @@
+[package]
+name = "sroiq-tableau"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Hypertableau core for the SROIQ reasoner: WorkingAbox, GroundIndex, matching engine, expansion rules, blocking, backjump, proof DAG. Per PLAN §3 Phase 3 + §4 matching engine."
+
+[dependencies]
+dashmap = { workspace = true }
+indexmap = { workspace = true }
+once_cell = { workspace = true }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+smallvec = { workspace = true }
+spargebra = { workspace = true }
+sroiq-normalize = { path = "../sroiq-normalize" }
+sroiq-rbox = { path = "../sroiq-rbox" }
+sroiq-syntax = { path = "../sroiq-syntax" }
+tracing = "0.1"
+
+[build-dependencies]
+cc = "1.2.55"
+
+[dev-dependencies]
+proptest = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

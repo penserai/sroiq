@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/equivalent-disjoint-clash#>)
+Ontology(<http://owl2-tests/equivalent-disjoint-clash>
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(NamedIndividual(:alice))
+EquivalentClasses(:A :B)
+DisjointClasses(:A :B)
+ClassAssertion(:A :alice)
+)

@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/exact-card-different-counts#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/exact-card-different-counts>
+Declaration(Class(:Triplet))
+Declaration(Class(:Pair))
+Declaration(ObjectProperty(:has))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Triplet ObjectExactCardinality(3 :has owl:Thing))
+SubClassOf(:Pair ObjectExactCardinality(2 :has owl:Thing))
+ClassAssertion(:Triplet :alice)
+ClassAssertion(:Pair :alice)
+)

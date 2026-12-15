@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/same-individual-entails#>)
+Ontology(<http://owl2-tests/same-individual-entails-conclusion>
+SameIndividual(:alice :charlie)
+)

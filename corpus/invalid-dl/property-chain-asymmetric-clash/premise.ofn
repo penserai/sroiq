@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/property-chain-asymmetric-clash#>)
+Ontology(<http://owl2-tests/property-chain-asymmetric-clash>
+Declaration(ObjectProperty(:before))
+Declaration(NamedIndividual(:morning))
+Declaration(NamedIndividual(:afternoon))
+Declaration(NamedIndividual(:evening))
+TransitiveObjectProperty(:before)
+AsymmetricObjectProperty(:before)
+ObjectPropertyAssertion(:before :morning :afternoon)
+ObjectPropertyAssertion(:before :afternoon :evening)
+ObjectPropertyAssertion(:before :evening :morning)
+)

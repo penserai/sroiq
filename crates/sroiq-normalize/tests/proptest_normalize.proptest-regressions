@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2dd3be2a9d1d58283276db9dac28e0a285f590382e00ce369371615b1043339f # shrinks to lhs = Named(ConceptName(0)), rhs = Exists(Atomic(RoleName(0)), Top)
+cc d2be232df8072d56ac98369807537f9e8ff524dcf9aedb67d7541063b79fc898 # shrinks to lhs = Forall(Atomic(RoleName(0)), Top), rhs = Bottom
+cc 4bc942775ff3e02f106c89506a7e058cbce24ef99425acd6dcf97297f086c1c5 # shrinks to lhs = Forall(Atomic(RoleName(0)), And([Top])), rhs = Top
+cc 01493124425c9810be555a3729eb6a9102b63f44c480f298ebfeb55d7cc6a261 # shrinks to lhs = And([Top]), rhs = Not(Top)

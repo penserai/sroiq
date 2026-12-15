@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/disjoint-property-and-equivalent#>)
+Ontology(<http://owl2-tests/disjoint-property-and-equivalent>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(ObjectProperty(:T))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+EquivalentObjectProperties(:R :S)
+DisjointObjectProperties(:S :T)
+ObjectPropertyAssertion(:R :a :b)
+ObjectPropertyAssertion(:T :a :b)
+)

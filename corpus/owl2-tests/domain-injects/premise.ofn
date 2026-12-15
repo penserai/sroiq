@@ -1,0 +1,5 @@
+Prefix(:=<http://owl2-tests/domain-injects#>)
+Ontology(<http://owl2-tests/domain-injects>
+ObjectPropertyDomain(:hasPet :Person)
+ObjectPropertyAssertion(:hasPet :alice :rex)
+)

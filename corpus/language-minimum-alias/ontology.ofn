@@ -1,0 +1,6 @@
+Prefix(:=<urn:language-minimum-alias:>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataMinCardinality(2 :p DataOneOf("hello"@en "hello"@EN)) :a)
+)

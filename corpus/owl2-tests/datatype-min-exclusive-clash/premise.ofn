@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/datatype-min-exclusive-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-min-exclusive-clash>
+Declaration(DataProperty(:positiveAge))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:positiveAge DatatypeRestriction(xsd:integer xsd:minExclusive "0"^^xsd:integer))
+DataPropertyAssertion(:positiveAge :alice "0"^^xsd:integer)
+)

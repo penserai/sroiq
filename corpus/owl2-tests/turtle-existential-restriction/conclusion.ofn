@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/turtle-existential-restriction#>)
+Ontology(<http://owl2-tests/turtle-existential-restriction-conclusion>
+ClassAssertion(:Parent :alice)
+)

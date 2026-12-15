@@ -1,0 +1,120 @@
+Prefix(:=<urn:independent-owl2:metrology-bridges:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+
+Ontology(
+ Declaration(Class(:CalibrationCertificate))
+ Declaration(Class(:BenchAlpha))
+ Declaration(Class(:BenchBeta))
+ Declaration(Class(:PrecisionCalibrationCertificate))
+ Declaration(Class(:SubMillivoltApproved))
+ Declaration(Class(:ThirdOctaveReference))
+ Declaration(Class(:UnitBoundedRatio))
+ Declaration(Class(:IsoInstrumentRecord))
+ Declaration(Class(:ValidSerialRecord))
+ Declaration(Class(:MorningWindowCertificate))
+ Declaration(Class(:PostEpoch20260919Utc))
+ Declaration(Class(:AfternoonOnly20260919Utc))
+
+ Declaration(DataProperty(:uncertaintyMv))
+ Declaration(DataProperty(:scaleRatio))
+ Declaration(DataProperty(:serialCode))
+ Declaration(DataProperty(:issuedAt))
+
+ Declaration(NamedIndividual(:cert_precision))
+ Declaration(NamedIndividual(:cert_iso))
+ Declaration(NamedIndividual(:cert_morning))
+
+ DisjointClasses(:BenchAlpha :BenchBeta)
+ SubClassOf(:CalibrationCertificate ObjectUnionOf(:BenchAlpha :BenchBeta))
+
+ FunctionalDataProperty(:uncertaintyMv)
+ FunctionalDataProperty(:issuedAt)
+
+ SubClassOf(
+  :PrecisionCalibrationCertificate
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :uncertaintyMv
+    DatatypeRestriction(xsd:decimal xsd:minInclusive "0.05"^^xsd:decimal xsd:maxInclusive "0.45"^^xsd:decimal)
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(
+   :uncertaintyMv
+   DatatypeRestriction(xsd:decimal xsd:minInclusive "0.0"^^xsd:decimal xsd:maxInclusive "1.0"^^xsd:decimal)
+  )
+  :SubMillivoltApproved
+ )
+
+ SubClassOf(
+  :ThirdOctaveReference
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :scaleRatio
+    DatatypeRestriction(owl:rational xsd:minInclusive "1/3"^^owl:rational xsd:maxInclusive "2/3"^^owl:rational)
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(
+   :scaleRatio
+   DatatypeRestriction(owl:rational xsd:minExclusive "0/1"^^owl:rational xsd:maxExclusive "1/1"^^owl:rational)
+  )
+  :UnitBoundedRatio
+ )
+
+ SubClassOf(
+  :IsoInstrumentRecord
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :serialCode
+    DataOneOf("cal101"^^xsd:string "cal202"^^xsd:string)
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(:serialCode xsd:string)
+  :ValidSerialRecord
+ )
+
+ SubClassOf(
+  :MorningWindowCertificate
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :issuedAt
+    DatatypeRestriction(
+     xsd:dateTimeStamp
+     xsd:minInclusive "2026-09-19T08:00:00Z"^^xsd:dateTimeStamp
+     xsd:maxExclusive "2026-09-19T12:00:00Z"^^xsd:dateTimeStamp
+    )
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(
+   :issuedAt
+   DatatypeRestriction(xsd:dateTime xsd:minInclusive "2026-09-19T00:00:00Z"^^xsd:dateTime)
+  )
+  :PostEpoch20260919Utc
+ )
+ EquivalentClasses(
+  :AfternoonOnly20260919Utc
+  DataSomeValuesFrom(
+   :issuedAt
+   DatatypeRestriction(xsd:dateTime xsd:minInclusive "2026-09-19T13:00:00Z"^^xsd:dateTime)
+  )
+ )
+
+ ClassAssertion(:PrecisionCalibrationCertificate :cert_precision)
+ ClassAssertion(:BenchAlpha :cert_precision)
+ ClassAssertion(:IsoInstrumentRecord :cert_iso)
+ ClassAssertion(:MorningWindowCertificate :cert_morning)
+ DifferentIndividuals(:cert_precision :cert_iso :cert_morning)
+)

@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/data-min-cardinality-zero-trivial#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-min-cardinality-zero-trivial>
+Declaration(DataProperty(:age))
+Declaration(Class(:Person))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Person DataMinCardinality(0 :age))
+ClassAssertion(:Person :alice)
+)

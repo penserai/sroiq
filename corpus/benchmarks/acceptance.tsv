@@ -1,0 +1,7 @@
+# label	family	path relative to this manifest	SHA256
+pizza	real-expressive-tbox	../pizza/ontology.ofn	12877b5cc363087e60763c9547b5bb6c2563c9544b27fa2d8c1ec9d316830eef
+existentials-toy	small-el-abox	../existentials-toy/ontology.ofn	8e94bdcc6587600d1b1bf970f4e3ad779b1ea221233940420d4ccade2f08a98c
+negative-role-branch-retry	nominal-disjunctive-abox	../negative-role-branch-retry/ontology.ofn	1d232fc9bf876b53fbccef1dfee76d8f2e2c5ce11bb16b026a1c9e8a831a88be
+identity-delta-chain	equality-abox	../identity-delta-chain/ontology.ofn	092eb089a267a4f037807259315e94ea70fd0f782c1b5cc8b2f6ace10362bdb4
+fixed-mixed-capacity	mixed-datatype-cardinality	../fixed-mixed-capacity/ontology.ofn	25e50c93f4305e04e699efb4174dacfcbaea5aa0378212e1ed268b793ff8efca
+negative-role-branch-clash	inconsistent-nominal-abox	../negative-role-branch-clash/ontology.ofn	18284ecc1797d12df0be4a7bb033b733aafd01969fed3b99bde706cea3df8c0c

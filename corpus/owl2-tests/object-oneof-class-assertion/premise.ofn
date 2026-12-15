@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/object-oneof-class-assertion#>)
+Ontology(<http://owl2-tests/object-oneof-class-assertion>
+Declaration(Class(:Color))
+Declaration(NamedIndividual(:red))
+Declaration(NamedIndividual(:green))
+Declaration(NamedIndividual(:blue))
+EquivalentClasses(:Color ObjectOneOf(:red :green :blue))
+)

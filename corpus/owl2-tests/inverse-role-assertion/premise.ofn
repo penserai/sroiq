@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/inverse-role-assertion#>)
+Ontology(<http://owl2-tests/inverse-role-assertion>
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+ObjectPropertyAssertion(ObjectInverseOf(:hasParent) :alice :bob)
+)

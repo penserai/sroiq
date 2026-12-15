@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/reflexive-named-individual#>)
+Ontology(<http://owl2-tests/reflexive-named-individual>
+Declaration(ObjectProperty(:partOf))
+Declaration(Class(:Thing))
+Declaration(NamedIndividual(:alice))
+ReflexiveObjectProperty(:partOf)
+ClassAssertion(:Thing :alice)
+)

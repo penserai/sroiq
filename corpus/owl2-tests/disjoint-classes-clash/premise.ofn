@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/disjoint-classes-clash#>)
+Ontology(<http://owl2-tests/disjoint-classes-clash>
+DisjointClasses(:Cat :Dog)
+ClassAssertion(:Cat :rex)
+ClassAssertion(:Dog :rex)
+)

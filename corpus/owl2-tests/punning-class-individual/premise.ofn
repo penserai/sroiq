@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/punning-class-individual#>)
+Ontology(<http://owl2-tests/punning-class-individual>
+Declaration(Class(:Eagle))
+Declaration(Class(:Species))
+Declaration(NamedIndividual(:Eagle))
+ClassAssertion(:Species :Eagle)
+SubClassOf(:Eagle :Species)
+)

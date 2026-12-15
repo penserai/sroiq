@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/reflexive-fires-on-existential#>)
+Ontology(<http://owl2-tests/reflexive-fires-on-existential>
+Declaration(Class(:Lover))
+Declaration(Class(:Reflective))
+Declaration(ObjectProperty(:loves))
+Declaration(NamedIndividual(:alice))
+ReflexiveObjectProperty(:loves)
+ClassAssertion(:Lover :alice)
+SubClassOf(:Lover ObjectAllValuesFrom(:loves :Reflective))
+)

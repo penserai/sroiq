@@ -1,0 +1,7 @@
+Prefix(:=<urn:language-enumeration-clash:>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ DataPropertyRange(:p DataOneOf("hello"@en))
+ DataPropertyAssertion(:p :a "hello"@fr)
+)

@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/datatype-pattern-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-pattern-clash>
+Declaration(DataProperty(:zipCode))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:zipCode DatatypeRestriction(xsd:string xsd:pattern "[0-9]{5}"^^xsd:string))
+DataPropertyAssertion(:zipCode :alice "abcdef"^^xsd:string)
+)

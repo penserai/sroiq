@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/inverse-of-reflexive#>)
+Ontology(<http://owl2-tests/inverse-of-reflexive>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(NamedIndividual(:a))
+InverseObjectProperties(:R :S)
+ReflexiveObjectProperty(:R)
+)

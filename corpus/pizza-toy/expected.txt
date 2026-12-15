@@ -1,0 +1,21 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+http://sroiq-corpus/pizza-toy#AmericanHot http://sroiq-corpus/pizza-toy#NamedPizza
+http://sroiq-corpus/pizza-toy#CheeseTopping http://sroiq-corpus/pizza-toy#Topping
+http://sroiq-corpus/pizza-toy#Jalapeno http://sroiq-corpus/pizza-toy#SpicyTopping
+http://sroiq-corpus/pizza-toy#Jalapeno http://sroiq-corpus/pizza-toy#VegetableTopping
+http://sroiq-corpus/pizza-toy#Margherita http://sroiq-corpus/pizza-toy#NamedPizza
+http://sroiq-corpus/pizza-toy#MeatTopping http://sroiq-corpus/pizza-toy#Topping
+http://sroiq-corpus/pizza-toy#Mozzarella http://sroiq-corpus/pizza-toy#CheeseTopping
+http://sroiq-corpus/pizza-toy#NamedPizza http://sroiq-corpus/pizza-toy#Pizza
+http://sroiq-corpus/pizza-toy#Pepperoni http://sroiq-corpus/pizza-toy#MeatTopping
+http://sroiq-corpus/pizza-toy#Pepperoni http://sroiq-corpus/pizza-toy#SpicyTopping
+http://sroiq-corpus/pizza-toy#SpicyTopping http://sroiq-corpus/pizza-toy#Topping
+http://sroiq-corpus/pizza-toy#Tomato http://sroiq-corpus/pizza-toy#VegetableTopping
+http://sroiq-corpus/pizza-toy#VegetableTopping http://sroiq-corpus/pizza-toy#Topping
+
+[realization]

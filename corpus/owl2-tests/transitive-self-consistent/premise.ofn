@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/transitive-self-consistent#>)
+Ontology(<http://owl2-tests/transitive-self-consistent>
+Declaration(ObjectProperty(:partOf))
+Declaration(NamedIndividual(:thing))
+TransitiveObjectProperty(:partOf)
+ObjectPropertyAssertion(:partOf :thing :thing)
+)

@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/nested-existential-clash#>)
+Ontology(<http://owl2-tests/nested-existential-clash>
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(Class(:C))
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:A ObjectSomeValuesFrom(:R ObjectSomeValuesFrom(:S :B)))
+SubClassOf(:A ObjectAllValuesFrom(:R ObjectAllValuesFrom(:S :C)))
+DisjointClasses(:B :C)
+ClassAssertion(:A :alice)
+)

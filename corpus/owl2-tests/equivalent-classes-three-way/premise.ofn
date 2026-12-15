@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/equivalent-classes-three-way#>)
+Ontology(<http://owl2-tests/equivalent-classes-three-way>
+Declaration(Class(:Person))
+Declaration(Class(:Human))
+Declaration(Class(:HomoSapiens))
+Declaration(NamedIndividual(:alice))
+EquivalentClasses(:Person :Human :HomoSapiens)
+ClassAssertion(:Person :alice)
+)

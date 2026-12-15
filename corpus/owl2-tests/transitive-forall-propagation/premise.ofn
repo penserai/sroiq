@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/transitive-forall-propagation#>)
+Ontology(<http://owl2-tests/transitive-forall-propagation>
+TransitiveObjectProperty(:ancestor)
+SubClassOf(:Person ObjectAllValuesFrom(:ancestor :Mammal))
+ClassAssertion(:Person :alice)
+ObjectPropertyAssertion(:ancestor :alice :bob)
+ObjectPropertyAssertion(:ancestor :bob :charlie)
+)

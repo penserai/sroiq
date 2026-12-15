@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/has-value-class-clash#>)
+Ontology(<http://owl2-tests/has-value-class-clash>
+Declaration(Class(:Lover))
+Declaration(Class(:Hater))
+Declaration(ObjectProperty(:loves))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubClassOf(:Lover ObjectHasValue(:loves :bob))
+SubClassOf(:Hater ObjectComplementOf(ObjectHasValue(:loves :bob)))
+ClassAssertion(:Lover :alice)
+ClassAssertion(:Hater :alice)
+)

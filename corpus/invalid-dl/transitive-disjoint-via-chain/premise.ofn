@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/transitive-disjoint-via-chain#>)
+Ontology(<http://owl2-tests/transitive-disjoint-via-chain>
+Declaration(ObjectProperty(:before))
+Declaration(ObjectProperty(:beforeStrict))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+SubObjectPropertyOf(ObjectPropertyChain(:before :before) :beforeStrict)
+DisjointObjectProperties(:before :beforeStrict)
+ObjectPropertyAssertion(:before :a :b)
+ObjectPropertyAssertion(:before :b :c)
+ObjectPropertyAssertion(:before :a :c)
+)

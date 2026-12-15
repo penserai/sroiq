@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/data-min-max-conflict-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-min-max-conflict-clash>
+Declaration(Class(:Multi))
+Declaration(Class(:Single))
+Declaration(DataProperty(:tag))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Multi DataMinCardinality(3 :tag))
+SubClassOf(:Single DataMaxCardinality(1 :tag))
+ClassAssertion(:Multi :alice)
+ClassAssertion(:Single :alice)
+)

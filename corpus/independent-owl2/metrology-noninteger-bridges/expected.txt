@@ -1,0 +1,21 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+urn:independent-owl2:metrology-bridges:AfternoonOnly20260919Utc urn:independent-owl2:metrology-bridges:PostEpoch20260919Utc
+urn:independent-owl2:metrology-bridges:IsoInstrumentRecord urn:independent-owl2:metrology-bridges:CalibrationCertificate
+urn:independent-owl2:metrology-bridges:IsoInstrumentRecord urn:independent-owl2:metrology-bridges:ValidSerialRecord
+urn:independent-owl2:metrology-bridges:MorningWindowCertificate urn:independent-owl2:metrology-bridges:CalibrationCertificate
+urn:independent-owl2:metrology-bridges:MorningWindowCertificate urn:independent-owl2:metrology-bridges:PostEpoch20260919Utc
+urn:independent-owl2:metrology-bridges:PrecisionCalibrationCertificate urn:independent-owl2:metrology-bridges:CalibrationCertificate
+urn:independent-owl2:metrology-bridges:PrecisionCalibrationCertificate urn:independent-owl2:metrology-bridges:SubMillivoltApproved
+urn:independent-owl2:metrology-bridges:ThirdOctaveReference urn:independent-owl2:metrology-bridges:CalibrationCertificate
+urn:independent-owl2:metrology-bridges:ThirdOctaveReference urn:independent-owl2:metrology-bridges:UnitBoundedRatio
+
+[realization]
+urn:independent-owl2:metrology-bridges:BenchAlpha urn:independent-owl2:metrology-bridges:cert_precision
+urn:independent-owl2:metrology-bridges:IsoInstrumentRecord urn:independent-owl2:metrology-bridges:cert_iso
+urn:independent-owl2:metrology-bridges:MorningWindowCertificate urn:independent-owl2:metrology-bridges:cert_morning
+urn:independent-owl2:metrology-bridges:PrecisionCalibrationCertificate urn:independent-owl2:metrology-bridges:cert_precision

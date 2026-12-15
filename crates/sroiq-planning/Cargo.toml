@@ -1,0 +1,24 @@
+[package]
+name = "sroiq-planning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "PDDL <-> SROIQ atom mapping for planner integration. Phase 16a chunks 1 (mapping kernel), 2 (ABox materialisation), and 3 (PDDL :init splicer)."
+
+[dependencies]
+sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-tableau = { path = "../sroiq-tableau" }
+tracing = "0.1"
+
+[dev-dependencies]
+sroiq-conformance = { path = "../sroiq-conformance" }
+# pddl_rs powers the end-to-end test in tests/end_to_end.rs only.
+# Production code in this crate is parser-agnostic.
+pddl_rs = "0.3.1"
+tempfile = "3.10"
+
+[lints]
+workspace = true

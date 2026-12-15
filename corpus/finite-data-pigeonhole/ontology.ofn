@@ -1,0 +1,12 @@
+Prefix(:=<urn:finite-data:pigeonhole:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(DataProperty(:q))
+ Declaration(DataProperty(:r))
+ Declaration(NamedIndividual(:a))
+ DisjointDataProperties(:p :q :r)
+ ClassAssertion(DataSomeValuesFrom(:p DataOneOf("0"^^xsd:integer "1"^^xsd:integer)) :a)
+ ClassAssertion(DataSomeValuesFrom(:q DataOneOf("0"^^xsd:int "1"^^xsd:int)) :a)
+ ClassAssertion(DataSomeValuesFrom(:r DataOneOf("0.0"^^xsd:decimal "1.0"^^xsd:decimal)) :a)
+)

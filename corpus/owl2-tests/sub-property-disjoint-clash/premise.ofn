@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/sub-property-disjoint-clash#>)
+Ontology(<http://owl2-tests/sub-property-disjoint-clash>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(ObjectProperty(:T))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+SubObjectPropertyOf(:R :T)
+SubObjectPropertyOf(:S :T)
+DisjointObjectProperties(:R :S)
+ObjectPropertyAssertion(:R :a :b)
+ObjectPropertyAssertion(:S :a :b)
+)

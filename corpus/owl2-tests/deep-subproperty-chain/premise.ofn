@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/deep-subproperty-chain#>)
+Ontology(<http://owl2-tests/deep-subproperty-chain>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(ObjectProperty(:T))
+Declaration(ObjectProperty(:U))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubObjectPropertyOf(:R :S)
+SubObjectPropertyOf(:S :T)
+SubObjectPropertyOf(:T :U)
+ObjectPropertyAssertion(:R :alice :bob)
+)

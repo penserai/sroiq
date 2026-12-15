@@ -1,0 +1,19 @@
+[package]
+name = "sroiq-rbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "RBox compilation for the SROIQ reasoner: regularity check, role-dependency graph, simple-role analysis, NFA construction. Per PLAN §3 Phase 2 and ADR 0001."
+
+[dependencies]
+rayon = { workspace = true }
+sroiq-syntax = { path = "../sroiq-syntax" }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

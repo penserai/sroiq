@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/complement-clash#>)
+Ontology(<http://owl2-tests/complement-clash>
+Declaration(Class(:Vegan))
+Declaration(Class(:MeatEater))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Vegan ObjectComplementOf(:MeatEater))
+ClassAssertion(:Vegan :alice)
+ClassAssertion(:MeatEater :alice)
+)

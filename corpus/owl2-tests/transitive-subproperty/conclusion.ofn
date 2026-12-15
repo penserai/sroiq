@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/transitive-subproperty#>)
+Ontology(<http://owl2-tests/transitive-subproperty-conclusion>
+ObjectPropertyAssertion(:ancestorOf :adam :jacob)
+)

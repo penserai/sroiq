@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/has-value-class-assertion#>)
+Ontology(<http://owl2-tests/has-value-class-assertion-conclusion>
+ObjectPropertyAssertion(:livesIn :alice :Canada)
+)

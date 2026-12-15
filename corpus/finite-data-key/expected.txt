@@ -1,0 +1,10 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:finite-data:key:Keyed urn:finite-data:key:a
+urn:finite-data:key:Keyed urn:finite-data:key:b

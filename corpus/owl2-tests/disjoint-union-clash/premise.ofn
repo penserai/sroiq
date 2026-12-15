@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/disjoint-union-clash#>)
+Ontology(<http://owl2-tests/disjoint-union-clash>
+Declaration(Class(:Animal))
+Declaration(Class(:Cat))
+Declaration(Class(:Dog))
+Declaration(Class(:Fish))
+Declaration(NamedIndividual(:rex))
+DisjointUnion(:Animal :Cat :Dog :Fish)
+ClassAssertion(:Cat :rex)
+ClassAssertion(:Dog :rex)
+)

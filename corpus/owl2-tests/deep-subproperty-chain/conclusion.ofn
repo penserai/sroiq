@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/deep-subproperty-chain#>)
+Ontology(<http://owl2-tests/deep-subproperty-chain-conclusion>
+ObjectPropertyAssertion(:U :alice :bob)
+)

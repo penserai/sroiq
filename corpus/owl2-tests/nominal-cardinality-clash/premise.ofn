@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/nominal-cardinality-clash#>)
+Ontology(<http://owl2-tests/nominal-cardinality-clash>
+Declaration(Class(:OnlyChild))
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:dad))
+Declaration(NamedIndividual(:mom))
+SubClassOf(:OnlyChild ObjectMaxCardinality(1 :hasParent))
+ClassAssertion(:OnlyChild :alice)
+ObjectPropertyAssertion(:hasParent :alice :dad)
+ObjectPropertyAssertion(:hasParent :alice :mom)
+DifferentIndividuals(:dad :mom)
+)

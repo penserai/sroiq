@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/data-exact-cardinality-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-exact-cardinality-clash>
+Declaration(Class(:Person))
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Person DataMaxCardinality(1 :age))
+ClassAssertion(:Person :alice)
+DataPropertyAssertion(:age :alice "30"^^xsd:integer)
+DataPropertyAssertion(:age :alice "40"^^xsd:integer)
+)

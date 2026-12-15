@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/intersection-subclass-entails#>)
+Ontology(<http://owl2-tests/intersection-subclass-entails>
+Declaration(Class(:Mother))
+Declaration(Class(:Female))
+Declaration(Class(:Parent))
+Declaration(NamedIndividual(:alice))
+SubClassOf(ObjectIntersectionOf(:Female :Parent) :Mother)
+ClassAssertion(:Female :alice)
+ClassAssertion(:Parent :alice)
+)

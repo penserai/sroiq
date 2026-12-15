@@ -1,0 +1,7 @@
+Prefix(:=<urn:review:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+ObjectPropertyAssertion(owl:bottomObjectProperty :a :b)
+)

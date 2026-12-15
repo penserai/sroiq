@@ -1,0 +1,6 @@
+Prefix(:=<urn:data-delta:domain:>)
+Ontology(
+ Declaration(Class(:Seen)) Declaration(DataProperty(:p)) Declaration(NamedIndividual(:a))
+ DataPropertyDomain(:p :Seen)
+ DataPropertyAssertion(:p :a "hello"@en)
+)

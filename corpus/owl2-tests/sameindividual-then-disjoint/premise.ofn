@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/sameindividual-then-disjoint#>)
+Ontology(<http://owl2-tests/sameindividual-then-disjoint>
+Declaration(Class(:Vegan))
+Declaration(Class(:MeatEater))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:robert))
+DisjointClasses(:Vegan :MeatEater)
+ClassAssertion(:Vegan :alice)
+ClassAssertion(:MeatEater :robert)
+SameIndividual(:alice :robert)
+)

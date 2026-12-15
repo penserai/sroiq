@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/datatype-def-chain-resolve#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-def-chain-resolve>
+Declaration(Datatype(:Adult))
+Declaration(Datatype(:WorkingAge))
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+DatatypeDefinition(:Adult DatatypeRestriction(xsd:integer xsd:minInclusive "18"^^xsd:integer))
+DatatypeDefinition(:WorkingAge DataIntersectionOf(:Adult DatatypeRestriction(xsd:integer xsd:maxInclusive "65"^^xsd:integer)))
+DataPropertyRange(:age :WorkingAge)
+DataPropertyAssertion(:age :alice "70"^^xsd:integer)
+)

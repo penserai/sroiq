@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<Ontology xmlns="http://www.w3.org/2002/07/owl#">
+  <Declaration><Class IRI="http://owl2-tests/owlxml-disjoint-clash#Cat"/></Declaration>
+  <Declaration><Class IRI="http://owl2-tests/owlxml-disjoint-clash#Dog"/></Declaration>
+  <Declaration><NamedIndividual IRI="http://owl2-tests/owlxml-disjoint-clash#fido"/></Declaration>
+  <DisjointClasses>
+    <Class IRI="http://owl2-tests/owlxml-disjoint-clash#Cat"/>
+    <Class IRI="http://owl2-tests/owlxml-disjoint-clash#Dog"/>
+  </DisjointClasses>
+  <ClassAssertion>
+    <Class IRI="http://owl2-tests/owlxml-disjoint-clash#Cat"/>
+    <NamedIndividual IRI="http://owl2-tests/owlxml-disjoint-clash#fido"/>
+  </ClassAssertion>
+  <ClassAssertion>
+    <Class IRI="http://owl2-tests/owlxml-disjoint-clash#Dog"/>
+    <NamedIndividual IRI="http://owl2-tests/owlxml-disjoint-clash#fido"/>
+  </ClassAssertion>
+</Ontology>

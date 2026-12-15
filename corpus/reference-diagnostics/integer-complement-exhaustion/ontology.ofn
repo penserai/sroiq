@@ -1,0 +1,11 @@
+Prefix(:=<urn:integer:complement-exhaustion:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataSomeValuesFrom(:p DataIntersectionOf(
+  DatatypeRestriction(xsd:integer xsd:minInclusive "0"^^xsd:integer xsd:maxInclusive "100000000000000000000000000000000000000000000000000"^^xsd:integer)
+  DataComplementOf(DatatypeRestriction(xsd:integer xsd:minInclusive "0"^^xsd:integer xsd:maxInclusive "99999999999999999999999999999999999999999999999999"^^xsd:integer))
+ )) :a)
+ NegativeDataPropertyAssertion(:p :a "100000000000000000000000000000000000000000000000000.0"^^xsd:decimal)
+)

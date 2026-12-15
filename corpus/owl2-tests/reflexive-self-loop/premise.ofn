@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/reflexive-self-loop#>)
+Ontology(<http://owl2-tests/reflexive-self-loop>
+ReflexiveObjectProperty(:knows)
+IrreflexiveObjectProperty(:knows)
+ClassAssertion(:Person :alice)
+)

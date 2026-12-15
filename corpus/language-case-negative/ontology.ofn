@@ -1,0 +1,7 @@
+Prefix(:=<urn:language-case-negative:>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ DataPropertyAssertion(:p :a "hello"@en)
+ NegativeDataPropertyAssertion(:p :a "hello"@EN)
+)

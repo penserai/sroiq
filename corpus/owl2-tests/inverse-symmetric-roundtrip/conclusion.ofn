@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-symmetric-roundtrip#>)
+Ontology(<http://owl2-tests/inverse-symmetric-roundtrip>
+ObjectPropertyAssertion(:R :b :a)
+)

@@ -1,0 +1,7 @@
+Prefix(:=<urn:builtins:bottom-assertion:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(NamedIndividual(:a))
+ DataPropertyAssertion(owl:bottomDataProperty :a "1"^^xsd:integer)
+)

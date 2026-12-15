@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/data-functional-via-subprop-implies#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-functional-via-subprop-implies>
+Declaration(DataProperty(:age))
+Declaration(DataProperty(:declaredAge))
+Declaration(NamedIndividual(:alice))
+SubDataPropertyOf(:declaredAge :age)
+FunctionalDataProperty(:age)
+DataPropertyAssertion(:declaredAge :alice "30"^^xsd:integer)
+DataPropertyAssertion(:declaredAge :alice "31"^^xsd:integer)
+)

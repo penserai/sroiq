@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/cardinality-zero-role-clash#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/cardinality-zero-role-clash>
+Declaration(ObjectProperty(:R))
+Declaration(Class(:Childless))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubClassOf(:Childless ObjectMaxCardinality(0 :R owl:Thing))
+ClassAssertion(:Childless :alice)
+ObjectPropertyAssertion(:R :alice :bob)
+)

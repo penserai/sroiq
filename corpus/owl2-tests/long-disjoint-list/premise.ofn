@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/long-disjoint-list#>)
+Ontology(<http://owl2-tests/long-disjoint-list>
+Declaration(Class(:Mammal))
+Declaration(Class(:Bird))
+Declaration(Class(:Fish))
+Declaration(Class(:Reptile))
+Declaration(Class(:Insect))
+Declaration(NamedIndividual(:alice))
+DisjointClasses(:Mammal :Bird :Fish :Reptile :Insect)
+ClassAssertion(:Reptile :alice)
+ClassAssertion(:Insect :alice)
+)

@@ -1,0 +1,10 @@
+Prefix(:=<urn:sroiq:shared-witness-lens:>)
+Ontology(
+SubClassOf(:Alpha ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))))
+SubClassOf(:Beta ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))))
+ClassAssertion(ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))) :alpha)
+ClassAssertion(ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))) :beta)
+SubClassOf(:Split ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))))
+ClassAssertion(ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))) :split)
+SubClassOf(ObjectSomeValuesFrom(:obs ObjectIntersectionOf(:Signal ObjectSomeValuesFrom(:supports :Hyp))) ObjectSomeValuesFrom(:investigates :Hyp))
+)

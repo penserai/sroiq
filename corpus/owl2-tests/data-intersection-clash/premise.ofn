@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/data-intersection-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-intersection-clash>
+Declaration(DataProperty(:age))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:age DataIntersectionOf(
+  DatatypeRestriction(xsd:integer xsd:minInclusive "0"^^xsd:integer)
+  DatatypeRestriction(xsd:integer xsd:maxInclusive "150"^^xsd:integer)
+))
+DataPropertyAssertion(:age :alice "200"^^xsd:integer)
+)

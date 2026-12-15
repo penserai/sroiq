@@ -1,0 +1,7 @@
+Prefix(:=<urn:finite-data:alias-exhaustion:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataMinCardinality(2 :p DataOneOf("1"^^xsd:integer "+01"^^xsd:int "1.0"^^xsd:decimal)) :a)
+)

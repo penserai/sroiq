@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/negative-property-entails#>)
+Ontology(<http://owl2-tests/negative-property-entails>
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+AsymmetricObjectProperty(:hasParent)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+)

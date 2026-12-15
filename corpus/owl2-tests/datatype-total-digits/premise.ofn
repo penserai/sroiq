@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/datatype-total-digits#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-total-digits>
+Declaration(DataProperty(:productCode))
+Declaration(NamedIndividual(:item))
+DataPropertyRange(:productCode DatatypeRestriction(xsd:integer xsd:totalDigits "4"^^xsd:integer))
+DataPropertyAssertion(:productCode :item "12345"^^xsd:integer)
+)

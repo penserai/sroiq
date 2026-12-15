@@ -1,0 +1,7 @@
+Prefix(:=<http://www.w3.org/2002/03owlt/equivalentProperty/conclusions003#>)
+Ontology(
+ Declaration(ObjectProperty(:hasHead))
+ Declaration(ObjectProperty(:hasLeader))
+ SubObjectPropertyOf(:hasHead :hasLeader)
+ SubObjectPropertyOf(:hasLeader :hasHead)
+)

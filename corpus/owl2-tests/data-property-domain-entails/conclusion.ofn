@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/data-property-domain-entails#>)
+Ontology(<http://owl2-tests/data-property-domain-entails-conclusion>
+ClassAssertion(:Person :alice)
+)

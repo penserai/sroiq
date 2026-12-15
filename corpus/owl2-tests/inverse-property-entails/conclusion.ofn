@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-property-entails#>)
+Ontology(<http://owl2-tests/inverse-property-entails-conclusion>
+ObjectPropertyAssertion(:hasChild :bob :alice)
+)

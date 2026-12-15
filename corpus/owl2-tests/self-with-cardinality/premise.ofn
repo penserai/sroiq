@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/self-with-cardinality#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/self-with-cardinality>
+Declaration(ObjectProperty(:loves))
+Declaration(Class(:Narcissist))
+Declaration(Class(:Lonely))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Narcissist ObjectHasSelf(:loves))
+SubClassOf(:Lonely ObjectMaxCardinality(0 :loves owl:Thing))
+ClassAssertion(:Narcissist :alice)
+ClassAssertion(:Lonely :alice)
+)

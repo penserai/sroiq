@@ -1,0 +1,12 @@
+Prefix(:=<urn:negative-role-branch:>)
+Ontology(
+ Declaration(ObjectProperty(:r))
+ Declaration(NamedIndividual(:a))
+ Declaration(NamedIndividual(:b))
+ Declaration(NamedIndividual(:c))
+ Declaration(NamedIndividual(:target))
+ ClassAssertion(ObjectUnionOf(ObjectOneOf(:b) ObjectOneOf(:c)) :a)
+ ObjectPropertyAssertion(:r :a :target)
+ NegativeObjectPropertyAssertion(:r :b :target)
+ NegativeObjectPropertyAssertion(:r :c :target)
+)

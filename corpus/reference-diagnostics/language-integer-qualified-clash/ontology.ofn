@@ -1,0 +1,8 @@
+Prefix(:=<urn:language-integer:clash:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataMinCardinality(2 :p xsd:integer) :a)
+ ClassAssertion(DataMaxCardinality(1 :p DataUnionOf(xsd:integer DataOneOf("hello"@en))) :a)
+)

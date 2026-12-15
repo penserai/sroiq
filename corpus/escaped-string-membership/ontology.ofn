@@ -1,0 +1,7 @@
+Prefix(:=<urn:escaped-string-membership:>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ DataPropertyRange(:p DataOneOf("a\"b\\c"))
+ DataPropertyAssertion(:p :a "a\"b\\c")
+)

@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/data-oneof-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-oneof-clash>
+Declaration(DataProperty(:status))
+Declaration(NamedIndividual(:alice))
+DataPropertyRange(:status DataOneOf("active"^^xsd:string "inactive"^^xsd:string))
+DataPropertyAssertion(:status :alice "pending"^^xsd:string)
+)

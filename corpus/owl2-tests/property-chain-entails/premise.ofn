@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/property-chain#>)
+Ontology(<http://owl2-tests/property-chain>
+Declaration(ObjectProperty(:hasParent))
+Declaration(ObjectProperty(:hasBrother))
+Declaration(ObjectProperty(:hasUncle))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:charlie))
+SubObjectPropertyOf(ObjectPropertyChain(:hasParent :hasBrother) :hasUncle)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+ObjectPropertyAssertion(:hasBrother :bob :charlie)
+)

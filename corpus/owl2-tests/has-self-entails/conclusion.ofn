@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/has-self-entails#>)
+Ontology(<http://owl2-tests/has-self-entails-conclusion>
+ObjectPropertyAssertion(:loves :alice :alice)
+)

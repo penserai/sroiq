@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/same-individual-not-entailed#>)
+Ontology(<http://owl2-tests/same-individual-not-entailed>
+SameIndividual(:alice :bob)
+)

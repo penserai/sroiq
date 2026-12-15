@@ -1,0 +1,13 @@
+Prefix(:=<http://owl2-tests/object-property-domain-and-range#>)
+Ontology(<http://owl2-tests/object-property-domain-and-range>
+Declaration(Class(:Person))
+Declaration(Class(:Building))
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+ObjectPropertyDomain(:hasParent :Person)
+ObjectPropertyRange(:hasParent :Person)
+DisjointClasses(:Person :Building)
+ClassAssertion(:Building :a)
+ObjectPropertyAssertion(:hasParent :b :a)
+)

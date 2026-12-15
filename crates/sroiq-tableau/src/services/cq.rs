@@ -1,0 +1,2345 @@
+//! Conjunctive Query (SPARQL Basic Graph Pattern) answering engine over
+//! inferred SROIQ knowledge graphs.
+//!
+//! Supports answering conjunctive queries composed of:
+//! - Class membership atoms: `C(t)` (including arbitrary complex SROIQ concepts)
+//! - Object-property atoms: `r(t1, t2)` (including atomic, inverse, top,
+//!   transitive, and chain-entailed roles)
+//! - Data-property atoms: `p(t, d)` (over known ontology literals)
+//! - Individual equality / inequality atoms: `t1 ≈ t2`, `t1 ≠ t2`
+//!
+//! Execution strategy:
+//! 1. Validates all query symbols and variable typing up front.
+//! 2. Evaluates ground atoms immediately via exact SROIQ checks.
+//! 3. Pre-computes and intersects unary variable domains using
+//!    [`ReasonerSession::instances_of_with_cancel`] and grounded binary seeds.
+//! 4. Executes a Minimum-Remaining-Values (MRV) backtracking join that expands
+//!    connected binary atoms via cached [`ReasonerSession::object_property_values`],
+//!    [`ReasonerSession::data_property_values`], and
+//!    [`ReasonerSession::same_individuals`] lookups, verifying every newly
+//!    bound atom with exact SROIQ entailment checks.
+//! 5. Projects and deduplicates answers onto `query.distinguished` in a
+//!    deterministic sorted order, with cooperative [`CancellationToken`] checks.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use sroiq_syntax::{
+    Axiom, Concept, DataPropertyName, DataRange, FxMap, IndividualName, Literal, Role,
+};
+
+use super::{ReasonerSession, validate_query_concept, validate_query_individual};
+use crate::cancel::CancellationToken;
+use crate::reasoner::{Consistency, ReasonerError};
+
+/// A query variable identifier (e.g. `?0`, `?1`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueryVar(pub u32);
+
+/// An individual-position term in a conjunctive query atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IndividualTerm {
+    /// A query variable bound to a named individual.
+    Var(QueryVar),
+    /// A fixed named individual constant.
+    Constant(IndividualName),
+}
+
+/// A data-position term in a conjunctive query atom.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DataTerm {
+    /// A query variable bound to a literal value.
+    Var(QueryVar),
+    /// A fixed literal constant.
+    Constant(Literal),
+}
+
+/// An atomic conjunct in a [`ConjunctiveQuery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryAtom {
+    /// Class assertion atom: `concept(term)`.
+    Class(Concept, IndividualTerm),
+    /// Object-property atom: `role(subject, object)`.
+    ObjectProperty(Role, IndividualTerm, IndividualTerm),
+    /// Data-property atom: `property(subject, value)`.
+    DataProperty(DataPropertyName, IndividualTerm, DataTerm),
+    /// Individual equality atom: `lhs ≈ rhs`.
+    SameAs(IndividualTerm, IndividualTerm),
+    /// Individual inequality atom: `lhs ≠ rhs`.
+    DifferentFrom(IndividualTerm, IndividualTerm),
+}
+
+/// A conjunctive query (SPARQL Basic Graph Pattern) over an inferred SROIQ
+/// knowledge graph.
+///
+/// Variables listed in `distinguished` are projected into each returned answer
+/// binding; variables appearing only in `atoms` are treated as undistinguished
+/// (existential) variables over the named individual / known literal domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConjunctiveQuery {
+    /// Variables to project into returned answer rows.
+    pub distinguished: Vec<QueryVar>,
+    /// Conjunction of query atoms that must all be entailed under a binding.
+    pub atoms: Vec<QueryAtom>,
+}
+
+impl ConjunctiveQuery {
+    /// Construct a new conjunctive query with explicit distinguished variables.
+    #[must_use]
+    pub fn new(distinguished: Vec<QueryVar>, atoms: Vec<QueryAtom>) -> Self {
+        Self {
+            distinguished,
+            atoms,
+        }
+    }
+
+    /// Construct a boolean (`ASK`) conjunctive query with no distinguished
+    /// variables.
+    #[must_use]
+    pub fn ask(atoms: Vec<QueryAtom>) -> Self {
+        Self {
+            distinguished: Vec::new(),
+            atoms,
+        }
+    }
+}
+
+/// A bound value in a conjunctive query answer row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum QueryValue {
+    /// A named individual.
+    Individual(IndividualName),
+    /// A typed or language-tagged RDF literal.
+    Literal(Literal),
+}
+
+fn cmp_literal(a: &Literal, b: &Literal) -> Ordering {
+    (a.datatype.iri(), &a.lexical, &a.lang).cmp(&(b.datatype.iri(), &b.lexical, &b.lang))
+}
+
+impl Ord for QueryValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Individual(a), Self::Individual(b)) => a.cmp(b),
+            (Self::Individual(_), Self::Literal(_)) => Ordering::Less,
+            (Self::Literal(_), Self::Individual(_)) => Ordering::Greater,
+            (Self::Literal(a), Self::Literal(b)) => cmp_literal(a, b),
+        }
+    }
+}
+
+impl PartialOrd for QueryValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn check_cancelled(token: &CancellationToken) -> Result<(), ReasonerError> {
+    if token.is_cancelled() {
+        Err(ReasonerError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_role(
+    interner: &sroiq_syntax::Interner,
+    role: Role,
+    context: &str,
+) -> Result<(), ReasonerError> {
+    if let Some(name) = role.name()
+        && !interner.is_public_role(name)
+    {
+        return Err(ReasonerError::InvalidArgument(format!(
+            "{context}: unknown or private role id {}",
+            name.as_u32()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_data_property(
+    interner: &sroiq_syntax::Interner,
+    property: DataPropertyName,
+    context: &str,
+) -> Result<(), ReasonerError> {
+    if (property.as_u32() as usize) >= interner.data_property_count() {
+        return Err(ReasonerError::InvalidArgument(format!(
+            "{context}: unknown data property id {}",
+            property.as_u32()
+        )));
+    }
+    Ok(())
+}
+
+fn collect_concept_literals(concept: &Concept, out: &mut Vec<Literal>) {
+    match concept {
+        Concept::DataHasValue(_, lit) => out.push(lit.clone()),
+        Concept::DataSomeValuesFrom(_, dr)
+        | Concept::DataAllValuesFrom(_, dr)
+        | Concept::DataMinCardinality(_, _, dr)
+        | Concept::DataMaxCardinality(_, _, dr) => collect_datarange_literals(dr, out),
+        Concept::Not(inner)
+        | Concept::Exists(_, inner)
+        | Concept::Forall(_, inner)
+        | Concept::AtLeast(_, _, inner)
+        | Concept::AtMost(_, _, inner) => collect_concept_literals(inner, out),
+        Concept::And(parts) | Concept::Or(parts) => {
+            for p in parts {
+                collect_concept_literals(p, out);
+            }
+        }
+        Concept::Top
+        | Concept::Bottom
+        | Concept::Named(_)
+        | Concept::Nominal(_)
+        | Concept::HasSelf(_) => {}
+    }
+}
+
+fn collect_datarange_literals(dr: &DataRange, out: &mut Vec<Literal>) {
+    match dr {
+        DataRange::OneOf(lits) => out.extend(lits.iter().cloned()),
+        DataRange::Complement(inner) => collect_datarange_literals(inner, out),
+        DataRange::Intersection(parts) | DataRange::Union(parts) => {
+            for p in parts {
+                collect_datarange_literals(p, out);
+            }
+        }
+        DataRange::Datatype(_) | DataRange::Restriction { .. } => {}
+    }
+}
+
+/// Per-query evaluation cache so repeated binary/unary checks during
+/// backtracking never trigger duplicate tableau invocations.
+#[derive(Default)]
+struct CqEvalCache {
+    related: FxMap<(IndividualName, Role, IndividualName), bool>,
+    data_related: FxMap<(IndividualName, DataPropertyName, Literal), bool>,
+    same: FxMap<(IndividualName, IndividualName), bool>,
+    different: FxMap<(IndividualName, IndividualName), bool>,
+    obj_values: FxMap<(IndividualName, Role), BTreeSet<IndividualName>>,
+    data_values: FxMap<(IndividualName, DataPropertyName), Vec<Literal>>,
+    same_set: FxMap<IndividualName, BTreeSet<IndividualName>>,
+    instances: FxMap<usize, BTreeSet<IndividualName>>,
+}
+
+struct CqExecutor<'a> {
+    session: &'a ReasonerSession,
+    token: &'a CancellationToken,
+    atoms: &'a [QueryAtom],
+    distinguished: Vec<QueryVar>,
+    ind_vars: BTreeSet<QueryVar>,
+    data_vars: BTreeSet<QueryVar>,
+    ind_domains: BTreeMap<QueryVar, BTreeSet<IndividualName>>,
+    data_domains: BTreeMap<QueryVar, Vec<Literal>>,
+    all_individuals: Vec<IndividualName>,
+    all_literals: Option<Vec<Literal>>,
+    cache: CqEvalCache,
+    stop_after_first: bool,
+    results: BTreeSet<Vec<(QueryVar, QueryValue)>>,
+}
+
+impl<'a> CqExecutor<'a> {
+    fn check_related(
+        &mut self,
+        s: IndividualName,
+        r: Role,
+        o: IndividualName,
+    ) -> Result<bool, ReasonerError> {
+        check_cancelled(self.token)?;
+        let key = (s, r, o);
+        if let Some(&v) = self.cache.related.get(&key) {
+            return Ok(v);
+        }
+        let v = self.session.is_related(s, r, o)?;
+        self.cache.related.insert(key, v);
+        Ok(v)
+    }
+
+    fn check_data_related(
+        &mut self,
+        s: IndividualName,
+        p: DataPropertyName,
+        lit: &Literal,
+    ) -> Result<bool, ReasonerError> {
+        check_cancelled(self.token)?;
+        let key = (s, p, lit.clone());
+        if let Some(&v) = self.cache.data_related.get(&key) {
+            return Ok(v);
+        }
+        let v = self.session.is_data_related(s, p, lit)?;
+        self.cache.data_related.insert(key, v);
+        Ok(v)
+    }
+
+    fn check_same(&mut self, a: IndividualName, b: IndividualName) -> Result<bool, ReasonerError> {
+        check_cancelled(self.token)?;
+        if a == b {
+            return Ok(true);
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&v) = self.cache.same.get(&key) {
+            return Ok(v);
+        }
+        let v = self.session.is_same_individual(a, b)?;
+        self.cache.same.insert(key, v);
+        Ok(v)
+    }
+
+    fn check_different(
+        &mut self,
+        a: IndividualName,
+        b: IndividualName,
+    ) -> Result<bool, ReasonerError> {
+        check_cancelled(self.token)?;
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&v) = self.cache.different.get(&key) {
+            return Ok(v);
+        }
+        let v = self.session.is_different_individual(a, b)?;
+        self.cache.different.insert(key, v);
+        Ok(v)
+    }
+
+    fn get_object_values(
+        &mut self,
+        s: IndividualName,
+        r: Role,
+    ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
+        check_cancelled(self.token)?;
+        let key = (s, r);
+        if let Some(vals) = self.cache.obj_values.get(&key) {
+            return Ok(vals.clone());
+        }
+        let vals = self.session.object_property_values(s, r)?;
+        for &o in &vals {
+            self.cache.related.insert((s, r, o), true);
+        }
+        self.cache.obj_values.insert(key, vals.clone());
+        Ok(vals)
+    }
+
+    fn get_data_values(
+        &mut self,
+        s: IndividualName,
+        p: DataPropertyName,
+    ) -> Result<Vec<Literal>, ReasonerError> {
+        check_cancelled(self.token)?;
+        let key = (s, p);
+        if let Some(vals) = self.cache.data_values.get(&key) {
+            return Ok(vals.clone());
+        }
+        let vals = self.session.data_property_values(s, p)?;
+        for lit in &vals {
+            self.cache.data_related.insert((s, p, lit.clone()), true);
+        }
+        self.cache.data_values.insert(key, vals.clone());
+        Ok(vals)
+    }
+
+    fn get_same_set(
+        &mut self,
+        a: IndividualName,
+    ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
+        check_cancelled(self.token)?;
+        if let Some(vals) = self.cache.same_set.get(&a) {
+            return Ok(vals.clone());
+        }
+        let vals = self.session.same_individuals(a)?;
+        for &b in &vals {
+            let key = if a < b { (a, b) } else { (b, a) };
+            self.cache.same.insert(key, true);
+        }
+        self.cache.same_set.insert(a, vals.clone());
+        Ok(vals)
+    }
+
+    fn known_literals(&mut self) -> Vec<Literal> {
+        if let Some(lits) = &self.all_literals {
+            return lits.clone();
+        }
+        let mut lits = Vec::new();
+        for (_, axiom) in self.session.compiled().source_ontology.axioms() {
+            match axiom {
+                Axiom::DataPropertyAssertion(_, _, lit)
+                | Axiom::NegativeDataPropertyAssertion(_, _, lit) => lits.push(lit.clone()),
+                Axiom::ClassAssertion(c, _)
+                | Axiom::ObjectPropertyDomain(_, c)
+                | Axiom::ObjectPropertyRange(_, c)
+                | Axiom::DataPropertyDomain(_, c)
+                | Axiom::HasKey(c, _, _) => collect_concept_literals(c, &mut lits),
+                Axiom::SubClassOf(a, b) => {
+                    collect_concept_literals(a, &mut lits);
+                    collect_concept_literals(b, &mut lits);
+                }
+                Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
+                    for c in cs {
+                        collect_concept_literals(c, &mut lits);
+                    }
+                }
+                Axiom::DataPropertyRange(_, dr) | Axiom::DatatypeDefinition(_, dr) => {
+                    collect_datarange_literals(dr, &mut lits);
+                }
+                _ => {}
+            }
+        }
+        lits.sort_by(cmp_literal);
+        lits.dedup();
+        self.all_literals = Some(lits.clone());
+        lits
+    }
+
+    fn resolve_ind(
+        term: IndividualTerm,
+        env: &FxMap<QueryVar, QueryValue>,
+    ) -> Option<IndividualName> {
+        match term {
+            IndividualTerm::Constant(ind) => Some(ind),
+            IndividualTerm::Var(v) => match env.get(&v) {
+                Some(QueryValue::Individual(ind)) => Some(*ind),
+                _ => None,
+            },
+        }
+    }
+
+    fn resolve_data<'b>(
+        term: &'b DataTerm,
+        env: &'b FxMap<QueryVar, QueryValue>,
+    ) -> Option<&'b Literal> {
+        match term {
+            DataTerm::Constant(lit) => Some(lit),
+            DataTerm::Var(v) => match env.get(v) {
+                Some(QueryValue::Literal(lit)) => Some(lit),
+                _ => None,
+            },
+        }
+    }
+
+    /// Evaluate a fully-bound atom. Returns `Ok(None)` if the atom still has an
+    /// unbound variable, or `Ok(Some(bool))` if all of its terms are bound.
+    fn eval_bound_atom(
+        &mut self,
+        atom_idx: usize,
+        env: &FxMap<QueryVar, QueryValue>,
+    ) -> Result<Option<bool>, ReasonerError> {
+        match &self.atoms[atom_idx] {
+            QueryAtom::Class(concept, term) => {
+                let Some(ind) = Self::resolve_ind(*term, env) else {
+                    return Ok(None);
+                };
+                if let Some(inst_set) = self.cache.instances.get(&atom_idx) {
+                    return Ok(Some(inst_set.contains(&ind)));
+                }
+                check_cancelled(self.token)?;
+                Ok(Some(self.session.is_instance_of(ind, concept)?))
+            }
+            QueryAtom::ObjectProperty(role, s_term, o_term) => {
+                let (Some(s), Some(o)) = (
+                    Self::resolve_ind(*s_term, env),
+                    Self::resolve_ind(*o_term, env),
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(self.check_related(s, *role, o)?))
+            }
+            QueryAtom::DataProperty(prop, s_term, d_term) => {
+                let (Some(s), Some(lit)) = (
+                    Self::resolve_ind(*s_term, env),
+                    Self::resolve_data(d_term, env),
+                ) else {
+                    return Ok(None);
+                };
+                let lit = lit.clone();
+                Ok(Some(self.check_data_related(s, *prop, &lit)?))
+            }
+            QueryAtom::SameAs(a_term, b_term) => {
+                let (Some(a), Some(b)) = (
+                    Self::resolve_ind(*a_term, env),
+                    Self::resolve_ind(*b_term, env),
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(self.check_same(a, b)?))
+            }
+            QueryAtom::DifferentFrom(a_term, b_term) => {
+                let (Some(a), Some(b)) = (
+                    Self::resolve_ind(*a_term, env),
+                    Self::resolve_ind(*b_term, env),
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(self.check_different(a, b)?))
+            }
+        }
+    }
+
+    fn intersect_ind_domain(
+        &mut self,
+        var: QueryVar,
+        candidates: BTreeSet<IndividualName>,
+    ) -> bool {
+        match self.ind_domains.get_mut(&var) {
+            Some(existing) => {
+                existing.retain(|ind| candidates.contains(ind));
+                !existing.is_empty()
+            }
+            None => {
+                let non_empty = !candidates.is_empty();
+                self.ind_domains.insert(var, candidates);
+                non_empty
+            }
+        }
+    }
+
+    fn intersect_data_domain(&mut self, var: QueryVar, mut candidates: Vec<Literal>) -> bool {
+        candidates.sort_by(cmp_literal);
+        candidates.dedup();
+        match self.data_domains.get_mut(&var) {
+            Some(existing) => {
+                existing.retain(|lit| candidates.contains(lit));
+                !existing.is_empty()
+            }
+            None => {
+                let non_empty = !candidates.is_empty();
+                self.data_domains.insert(var, candidates);
+                non_empty
+            }
+        }
+    }
+
+    /// Pre-evaluate ground atoms and shrink variable domains using unary
+    /// `Class` atoms and single-variable grounded binary atoms.
+    fn preprocess(&mut self) -> Result<bool, ReasonerError> {
+        let empty_env = FxMap::default();
+        // 1. Evaluate all ground atoms first.
+        for idx in 0..self.atoms.len() {
+            if let Some(holds) = self.eval_bound_atom(idx, &empty_env)?
+                && !holds
+            {
+                return Ok(false);
+            }
+        }
+
+        // 2. Shrink domains from unary Class atoms and grounded binary atoms.
+        for idx in 0..self.atoms.len() {
+            check_cancelled(self.token)?;
+            match &self.atoms[idx] {
+                QueryAtom::Class(concept, IndividualTerm::Var(v)) => {
+                    let insts: BTreeSet<IndividualName> = self
+                        .session
+                        .instances_of_with_cancel(concept, self.token)?
+                        .into_iter()
+                        .collect();
+                    self.cache.instances.insert(idx, insts.clone());
+                    if !self.intersect_ind_domain(*v, insts) {
+                        return Ok(false);
+                    }
+                }
+                QueryAtom::ObjectProperty(
+                    role,
+                    IndividualTerm::Constant(s),
+                    IndividualTerm::Var(v),
+                ) => {
+                    let vals = self.get_object_values(*s, *role)?;
+                    if !self.intersect_ind_domain(*v, vals) {
+                        return Ok(false);
+                    }
+                }
+                QueryAtom::ObjectProperty(
+                    role,
+                    IndividualTerm::Var(v),
+                    IndividualTerm::Constant(o),
+                ) => {
+                    let vals = self.get_object_values(*o, role.invert())?;
+                    if !self.intersect_ind_domain(*v, vals) {
+                        return Ok(false);
+                    }
+                }
+                QueryAtom::SameAs(IndividualTerm::Constant(a), IndividualTerm::Var(v))
+                | QueryAtom::SameAs(IndividualTerm::Var(v), IndividualTerm::Constant(a)) => {
+                    let vals = self.get_same_set(*a)?;
+                    if !self.intersect_ind_domain(*v, vals) {
+                        return Ok(false);
+                    }
+                }
+                QueryAtom::DataProperty(prop, IndividualTerm::Constant(s), DataTerm::Var(v)) => {
+                    let vals = self.get_data_values(*s, *prop)?;
+                    if !self.intersect_data_domain(*v, vals) {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// Select the next unbound variable and its candidate values using the
+    /// Minimum Remaining Values (MRV) heuristic, preferring tightly constrained
+    /// neighbors of already-bound variables.
+    fn pick_next_var(
+        &mut self,
+        env: &FxMap<QueryVar, QueryValue>,
+    ) -> Result<Option<(QueryVar, Vec<QueryValue>)>, ReasonerError> {
+        let mut best: Option<(QueryVar, Vec<QueryValue>)> = None;
+
+        fn update_best(
+            best: &mut Option<(QueryVar, Vec<QueryValue>)>,
+            var: QueryVar,
+            cands: Vec<QueryValue>,
+        ) {
+            let better = match best {
+                None => true,
+                Some((best_var, best_cands)) => {
+                    cands.len() < best_cands.len()
+                        || (cands.len() == best_cands.len() && var < *best_var)
+                }
+            };
+            if better {
+                *best = Some((var, cands));
+            }
+        }
+
+        // 1. Try expanding unbound variables adjacent to already-bound terms.
+        for idx in 0..self.atoms.len() {
+            match &self.atoms[idx] {
+                QueryAtom::ObjectProperty(role, s_term, o_term) => {
+                    match (
+                        Self::resolve_ind(*s_term, env),
+                        Self::resolve_ind(*o_term, env),
+                    ) {
+                        (Some(s), None) => {
+                            if let IndividualTerm::Var(v) = *o_term {
+                                let mut vals = self.get_object_values(s, *role)?;
+                                if let Some(dom) = self.ind_domains.get(&v) {
+                                    vals.retain(|ind| dom.contains(ind));
+                                }
+                                let cands: Vec<QueryValue> =
+                                    vals.into_iter().map(QueryValue::Individual).collect();
+                                let empty = cands.is_empty();
+                                update_best(&mut best, v, cands);
+                                if empty {
+                                    return Ok(best);
+                                }
+                            }
+                        }
+                        (None, Some(o)) => {
+                            if let IndividualTerm::Var(v) = *s_term {
+                                let mut vals = self.get_object_values(o, role.invert())?;
+                                if let Some(dom) = self.ind_domains.get(&v) {
+                                    vals.retain(|ind| dom.contains(ind));
+                                }
+                                let cands: Vec<QueryValue> =
+                                    vals.into_iter().map(QueryValue::Individual).collect();
+                                let empty = cands.is_empty();
+                                update_best(&mut best, v, cands);
+                                if empty {
+                                    return Ok(best);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                QueryAtom::SameAs(a_term, b_term) => {
+                    match (
+                        Self::resolve_ind(*a_term, env),
+                        Self::resolve_ind(*b_term, env),
+                    ) {
+                        (Some(a), None) => {
+                            if let IndividualTerm::Var(v) = *b_term {
+                                let mut vals = self.get_same_set(a)?;
+                                if let Some(dom) = self.ind_domains.get(&v) {
+                                    vals.retain(|ind| dom.contains(ind));
+                                }
+                                let cands: Vec<QueryValue> =
+                                    vals.into_iter().map(QueryValue::Individual).collect();
+                                let empty = cands.is_empty();
+                                update_best(&mut best, v, cands);
+                                if empty {
+                                    return Ok(best);
+                                }
+                            }
+                        }
+                        (None, Some(b)) => {
+                            if let IndividualTerm::Var(v) = *a_term {
+                                let mut vals = self.get_same_set(b)?;
+                                if let Some(dom) = self.ind_domains.get(&v) {
+                                    vals.retain(|ind| dom.contains(ind));
+                                }
+                                let cands: Vec<QueryValue> =
+                                    vals.into_iter().map(QueryValue::Individual).collect();
+                                let empty = cands.is_empty();
+                                update_best(&mut best, v, cands);
+                                if empty {
+                                    return Ok(best);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                QueryAtom::DataProperty(prop, s_term, d_term) => {
+                    if let (Some(s), DataTerm::Var(v)) = (Self::resolve_ind(*s_term, env), d_term)
+                        && !env.contains_key(v)
+                    {
+                        let mut vals = self.get_data_values(s, *prop)?;
+                        if let Some(dom) = self.data_domains.get(v) {
+                            vals.retain(|lit| dom.contains(lit));
+                        }
+                        let cands: Vec<QueryValue> =
+                            vals.into_iter().map(QueryValue::Literal).collect();
+                        let empty = cands.is_empty();
+                        update_best(&mut best, *v, cands);
+                        if empty {
+                            return Ok(best);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Also consider pre-computed unary domains for unbound individual vars.
+        // Check domain cardinality BEFORE materializing `Vec<QueryValue>` so
+        // binding one variable with a small adjacency list never copies O(N)
+        // unary domains on every backtracking step (eliminates O(N^2) on cyclic
+        // joins such as LUBM-Q9).
+        for &v in &self.ind_vars {
+            if env.contains_key(&v) {
+                continue;
+            }
+            if let Some(dom) = self.ind_domains.get(&v) {
+                let dom_len = dom.len();
+                let better = match &best {
+                    None => true,
+                    Some((best_var, best_cands)) => {
+                        dom_len < best_cands.len()
+                            || (dom_len == best_cands.len() && v < *best_var)
+                    }
+                };
+                if better {
+                    let cands: Vec<QueryValue> =
+                        dom.iter().copied().map(QueryValue::Individual).collect();
+                    best = Some((v, cands));
+                }
+            } else if best.is_none() {
+                let cands: Vec<QueryValue> = self
+                    .all_individuals
+                    .iter()
+                    .copied()
+                    .map(QueryValue::Individual)
+                    .collect();
+                update_best(&mut best, v, cands);
+            }
+        }
+
+        if best.is_some() {
+            return Ok(best);
+        }
+
+        // 3. Fallback: unbound data variables (only when no individual vars remain).
+        let unbound_data: Vec<QueryVar> = self
+            .data_vars
+            .iter()
+            .copied()
+            .filter(|v| !env.contains_key(v))
+            .collect();
+        for v in unbound_data {
+            let lits = match self.data_domains.get(&v) {
+                Some(dom) => dom.clone(),
+                None => self.known_literals(),
+            };
+            let cands: Vec<QueryValue> = lits.into_iter().map(QueryValue::Literal).collect();
+            update_best(&mut best, v, cands);
+        }
+
+        Ok(best)
+    }
+
+    fn backtrack(
+        &mut self,
+        env: &mut FxMap<QueryVar, QueryValue>,
+        verified: &mut Vec<bool>,
+    ) -> Result<(), ReasonerError> {
+        check_cancelled(self.token)?;
+        if self.stop_after_first && !self.results.is_empty() {
+            return Ok(());
+        }
+
+        // Verify any newly-bound atoms.
+        let mut newly_verified = Vec::new();
+        for idx in 0..self.atoms.len() {
+            if verified[idx] {
+                continue;
+            }
+            if let Some(holds) = self.eval_bound_atom(idx, env)? {
+                if !holds {
+                    for prev in newly_verified {
+                        verified[prev] = false;
+                    }
+                    return Ok(());
+                }
+                verified[idx] = true;
+                newly_verified.push(idx);
+            }
+        }
+
+        // If all variables are bound, record the projected answer row.
+        let total_vars = self.ind_vars.len() + self.data_vars.len();
+        if env.len() == total_vars {
+            let mut row: Vec<(QueryVar, QueryValue)> = self
+                .distinguished
+                .iter()
+                .map(|&v| (v, env[&v].clone()))
+                .collect();
+            row.sort_by_key(|(v, _)| *v);
+            self.results.insert(row);
+            for prev in newly_verified {
+                verified[prev] = false;
+            }
+            return Ok(());
+        }
+
+        if let Some((var, candidates)) = self.pick_next_var(env)? {
+            for val in candidates {
+                check_cancelled(self.token)?;
+                env.insert(var, val);
+                self.backtrack(env, verified)?;
+                env.swap_remove(&var);
+                if self.stop_after_first && !self.results.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        for prev in newly_verified {
+            verified[prev] = false;
+        }
+        Ok(())
+    }
+}
+
+impl ReasonerSession {
+    /// Answer a conjunctive query (SPARQL Basic Graph Pattern) over the
+    /// inferred SROIQ knowledge graph.
+    ///
+    /// Returns deduplicated variable bindings projected onto
+    /// `query.distinguished` in deterministic sorted order.
+    pub fn answer_conjunctive_query(
+        &self,
+        query: &ConjunctiveQuery,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        let token = CancellationToken::new();
+        self.answer_conjunctive_query_with_cancel(query, &token)
+    }
+
+    /// Cooperative-cancellation variant of
+    /// [`ReasonerSession::answer_conjunctive_query`].
+    pub fn answer_conjunctive_query_with_cancel(
+        &self,
+        query: &ConjunctiveQuery,
+        token: &CancellationToken,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        self.run_conjunctive_query(query, token, false)
+    }
+
+    /// Evaluate a boolean (`ASK`) conjunctive query: returns `true` iff there
+    /// exists at least one satisfying binding of the query variables.
+    pub fn ask_conjunctive_query(&self, query: &ConjunctiveQuery) -> Result<bool, ReasonerError> {
+        let token = CancellationToken::new();
+        self.ask_conjunctive_query_with_cancel(query, &token)
+    }
+
+    /// Cooperative-cancellation variant of
+    /// [`ReasonerSession::ask_conjunctive_query`].
+    pub fn ask_conjunctive_query_with_cancel(
+        &self,
+        query: &ConjunctiveQuery,
+        token: &CancellationToken,
+    ) -> Result<bool, ReasonerError> {
+        Ok(!self.run_conjunctive_query(query, token, true)?.is_empty())
+    }
+
+    fn run_conjunctive_query(
+        &self,
+        query: &ConjunctiveQuery,
+        token: &CancellationToken,
+        stop_after_first: bool,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        check_cancelled(token)?;
+        let interner = self.compiled().source_ontology.interner();
+
+        // 1. Validate all query symbols and collect variable typing.
+        let mut ind_vars = BTreeSet::new();
+        let mut data_vars = BTreeSet::new();
+        let record_ind = |term: IndividualTerm,
+                          ind_vars: &mut BTreeSet<QueryVar>,
+                          ctx: &str|
+         -> Result<(), ReasonerError> {
+            match term {
+                IndividualTerm::Var(v) => {
+                    ind_vars.insert(v);
+                    Ok(())
+                }
+                IndividualTerm::Constant(ind) => validate_query_individual(interner, ind, ctx),
+            }
+        };
+
+        for atom in &query.atoms {
+            match atom {
+                QueryAtom::Class(concept, term) => {
+                    validate_query_concept(interner, concept, "conjunctive query concept")?;
+                    record_ind(*term, &mut ind_vars, "conjunctive query class term")?;
+                }
+                QueryAtom::ObjectProperty(role, s, o) => {
+                    validate_role(interner, *role, "conjunctive query role")?;
+                    record_ind(*s, &mut ind_vars, "conjunctive query subject")?;
+                    record_ind(*o, &mut ind_vars, "conjunctive query object")?;
+                }
+                QueryAtom::DataProperty(prop, s, d) => {
+                    validate_data_property(interner, *prop, "conjunctive query data property")?;
+                    record_ind(*s, &mut ind_vars, "conjunctive query data subject")?;
+                    if let DataTerm::Var(v) = d {
+                        data_vars.insert(*v);
+                    }
+                }
+                QueryAtom::SameAs(a, b) | QueryAtom::DifferentFrom(a, b) => {
+                    record_ind(*a, &mut ind_vars, "conjunctive query lhs")?;
+                    record_ind(*b, &mut ind_vars, "conjunctive query rhs")?;
+                }
+            }
+        }
+
+        if let Some(&mixed) = ind_vars.intersection(&data_vars).next() {
+            return Err(ReasonerError::InvalidArgument(format!(
+                "conjunctive query variable ?{} used as both individual and data variable",
+                mixed.0
+            )));
+        }
+
+        let mut distinguished: Vec<QueryVar> = Vec::new();
+        let mut seen_dist = BTreeSet::new();
+        for &v in &query.distinguished {
+            if !ind_vars.contains(&v) && !data_vars.contains(&v) {
+                return Err(ReasonerError::InvalidArgument(format!(
+                    "conjunctive query distinguished variable ?{} does not appear in any atom",
+                    v.0
+                )));
+            }
+            if seen_dist.insert(v) {
+                distinguished.push(v);
+            }
+        }
+
+        // 2. Check ontology consistency.
+        match self.check_consistency() {
+            Consistency::Unknown => return Err(ReasonerError::IncompleteReasoning),
+            Consistency::Inconsistent if distinguished.is_empty() => {
+                // Ex falso quodlibet: an inconsistent ontology entails every
+                // boolean query, even when no named individuals exist.
+                return Ok(vec![BTreeMap::new()]);
+            }
+            Consistency::Consistent | Consistency::Inconsistent => {}
+        }
+
+        // Empty query is trivially satisfied by the empty substitution.
+        if query.atoms.is_empty() {
+            return Ok(vec![BTreeMap::new()]);
+        }
+
+        // Dispatch cyclic pure-individual BGPs (e.g. triangles, LUBM-Q9,
+        // cliques) to Worst-Case Optimal Leapfrog Triejoin over RoleQueryIndex.
+        if super::wcoj::is_cyclic_wcoj_eligible(&query.atoms) {
+            let rows = super::wcoj::evaluate_wcoj(
+                self,
+                &query.atoms,
+                &distinguished,
+                stop_after_first,
+                token,
+            )?;
+            return Ok(rows
+                .into_iter()
+                .map(|row| row.into_iter().collect())
+                .collect());
+        }
+
+        let all_individuals: Vec<IndividualName> = (0..interner.individual_count())
+            .map(|raw| IndividualName::from_raw(raw as u32))
+            .filter(|&ind| interner.is_named_individual(ind))
+            .collect();
+
+        let mut executor = CqExecutor {
+            session: self,
+            token,
+            atoms: &query.atoms,
+            distinguished,
+            ind_vars,
+            data_vars,
+            ind_domains: BTreeMap::new(),
+            data_domains: BTreeMap::new(),
+            all_individuals,
+            all_literals: None,
+            cache: CqEvalCache::default(),
+            stop_after_first,
+            results: BTreeSet::new(),
+        };
+
+        if !executor.preprocess()? {
+            return Ok(Vec::new());
+        }
+
+        let mut env = FxMap::default();
+        let mut verified = vec![false; query.atoms.len()];
+        executor.backtrack(&mut env, &mut verified)?;
+
+        Ok(executor
+            .results
+            .into_iter()
+            .map(|row| row.into_iter().collect())
+            .collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended SPARQL-OWL 2 DL Algebra: FILTER, OPTIONAL, UNION, ORDER BY, LIMIT
+// ---------------------------------------------------------------------------
+
+/// An operand in a [`QueryFilter`] expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterExpr {
+    /// Reference to a bound query variable.
+    Var(QueryVar),
+    /// Constant individual or literal value.
+    Value(QueryValue),
+}
+
+/// Scalar expression evaluated over a query binding row (`BIND (expr AS ?v)`,
+/// `SELECT (expr AS ?v)`, and aggregate inputs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueExpr {
+    /// Reference to a bound query variable.
+    Var(QueryVar),
+    /// Constant individual or literal value.
+    Value(QueryValue),
+    /// Numeric addition (`a + b`).
+    Add(Box<ValueExpr>, Box<ValueExpr>),
+    /// Numeric subtraction (`a - b`).
+    Sub(Box<ValueExpr>, Box<ValueExpr>),
+    /// Numeric multiplication (`a * b`).
+    Mul(Box<ValueExpr>, Box<ValueExpr>),
+    /// Numeric division (`a / b`).
+    Div(Box<ValueExpr>, Box<ValueExpr>),
+    /// Unary numeric negation (`-a`).
+    Neg(Box<ValueExpr>),
+    /// `STR(e)` — lexical form of a literal or IRI string of an individual.
+    Str(Box<ValueExpr>),
+    /// `LANG(e)` — language tag of a language-tagged literal, or `""`.
+    Lang(Box<ValueExpr>),
+    /// `LCASE(e)` — lowercase string.
+    LCase(Box<ValueExpr>),
+    /// `UCASE(e)` — uppercase string.
+    UCase(Box<ValueExpr>),
+    /// `STRLEN(e)` — Unicode character count as `xsd:integer`.
+    StrLen(Box<ValueExpr>),
+    /// `CONCAT(e1, e2, ...)` — string concatenation.
+    Concat(Vec<ValueExpr>),
+    /// `COALESCE(e1, e2, ...)` — first non-error / bound expression value.
+    Coalesce(Vec<ValueExpr>),
+    /// `IF(cond, then_expr, else_expr)` — conditional expression.
+    If(Box<QueryFilter>, Box<ValueExpr>, Box<ValueExpr>),
+}
+
+/// SPARQL 1.1 aggregate operation evaluated over a group of binding rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AggregateOp {
+    /// `COUNT(*)` (`expr == None`) or `COUNT(expr)` (`expr == Some(...)`).
+    Count {
+        expr: Option<ValueExpr>,
+        distinct: bool,
+    },
+    /// `SUM(expr)` over numeric values.
+    Sum { expr: ValueExpr, distinct: bool },
+    /// `AVG(expr)` over numeric values.
+    Avg { expr: ValueExpr, distinct: bool },
+    /// `MIN(expr)` using SPARQL semantic ordering.
+    Min { expr: ValueExpr, distinct: bool },
+    /// `MAX(expr)` using SPARQL semantic ordering.
+    Max { expr: ValueExpr, distinct: bool },
+}
+
+/// Output variable binding for a single aggregate in `GraphPattern::Group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateBinding {
+    /// Target variable receiving the aggregate result.
+    pub var: QueryVar,
+    /// Aggregate operation to compute over each group.
+    pub op: AggregateOp,
+}
+
+/// Boolean filter expression evaluated over a query binding row (`FILTER (...)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryFilter {
+    /// `lhs = rhs` (numeric-aware for numeric XSD literals).
+    Equals(FilterExpr, FilterExpr),
+    /// `lhs != rhs`
+    NotEquals(FilterExpr, FilterExpr),
+    /// `lhs < rhs`
+    LessThan(FilterExpr, FilterExpr),
+    /// `lhs <= rhs`
+    LessOrEqual(FilterExpr, FilterExpr),
+    /// `lhs > rhs`
+    GreaterThan(FilterExpr, FilterExpr),
+    /// `lhs >= rhs`
+    GreaterOrEqual(FilterExpr, FilterExpr),
+    /// `BOUND(?v)` — true iff `?v` is bound in the current row.
+    Bound(QueryVar),
+    /// `isIRI(?v)` / `isURI(?v)` — true iff `?v` is bound to an individual.
+    IsIri(QueryVar),
+    /// `isLiteral(?v)` — true iff `?v` is bound to a literal.
+    IsLiteral(QueryVar),
+    /// `LANGMATCHES(LANG(?v), tag)` — case-insensitive language-tag prefix match.
+    LangMatches { var: QueryVar, tag: String },
+    /// `CONTAINS(?v, needle)` — substring match on a literal's lexical form or IRI.
+    Contains { var: QueryVar, needle: String },
+    /// `STRSTARTS(?v, prefix)` — prefix match on a literal's lexical form or IRI.
+    StartsWith { var: QueryVar, prefix: String },
+    /// Logical conjunction (`&&`).
+    And(Box<QueryFilter>, Box<QueryFilter>),
+    /// Logical disjunction (`||`).
+    Or(Box<QueryFilter>, Box<QueryFilter>),
+    /// Logical negation (`!`).
+    Not(Box<QueryFilter>),
+}
+
+/// Sort key for `ORDER BY` solution modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderBy {
+    /// Variable to order by.
+    pub var: QueryVar,
+    /// `true` for `DESC(?var)`, `false` for `ASC(?var)`.
+    pub descending: bool,
+}
+
+/// Composable SPARQL-OWL graph pattern algebra.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphPattern {
+    /// Basic Graph Pattern (conjunction of SROIQ query atoms).
+    Bgp(Vec<QueryAtom>),
+    /// Inner join of two graph patterns.
+    Join(Box<GraphPattern>, Box<GraphPattern>),
+    /// Left-outer join (`OPTIONAL { right }`), with an optional filter
+    /// applied to the combined extension.
+    LeftJoin {
+        left: Box<GraphPattern>,
+        right: Box<GraphPattern>,
+        filter: Option<QueryFilter>,
+    },
+    /// Disjunctive union (`{ p1 } UNION { p2 } ...`).
+    Union(Vec<GraphPattern>),
+    /// Filtered graph pattern (`pattern` restricted to rows satisfying `filter`).
+    Filter {
+        pattern: Box<GraphPattern>,
+        filter: QueryFilter,
+    },
+    /// Inline data table (`VALUES ?x { ... }` or `VALUES (?x ?y) { ... }`).
+    Values {
+        vars: Vec<QueryVar>,
+        rows: Vec<BTreeMap<QueryVar, QueryValue>>,
+    },
+    /// Computed binding (`BIND (expr AS ?var)` or `SELECT (expr AS ?var)`).
+    Extend {
+        pattern: Box<GraphPattern>,
+        var: QueryVar,
+        expr: ValueExpr,
+    },
+    /// Grouping and aggregation (`GROUP BY ...` with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+    Group {
+        pattern: Box<GraphPattern>,
+        group_vars: Vec<QueryVar>,
+        aggregates: Vec<AggregateBinding>,
+    },
+}
+
+/// Result shape and solution modifiers for a [`SparqlQuery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SparqlQueryKind {
+    /// `SELECT` query with projection, `DISTINCT`, `ORDER BY`, `OFFSET`, `LIMIT`.
+    Select {
+        projected: Vec<QueryVar>,
+        distinct: bool,
+        order_by: Vec<OrderBy>,
+        offset: usize,
+        limit: Option<usize>,
+    },
+    /// Boolean `ASK` query.
+    Ask,
+}
+
+/// A full SPARQL-OWL 2 DL query (`SELECT` or `ASK`) over an inferred SROIQ
+/// knowledge graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparqlQuery {
+    /// `SELECT` (with modifiers) or `ASK`.
+    pub kind: SparqlQueryKind,
+    /// Algebraic graph pattern (`Bgp`, `Join`, `LeftJoin`/`OPTIONAL`, `Union`, `Filter`).
+    pub pattern: GraphPattern,
+    /// Human-readable variable names (without leading `?`).
+    pub var_names: BTreeMap<QueryVar, String>,
+}
+
+/// Result of executing a [`SparqlQuery`] on a [`ReasonerSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SparqlResult {
+    /// Tabular bindings for a `SELECT` query.
+    Solutions {
+        /// Ordered projected `(QueryVar, name)` columns.
+        vars: Vec<(QueryVar, String)>,
+        /// Result binding rows after `FILTER`, `OPTIONAL`, `UNION`, `DISTINCT`,
+        /// `ORDER BY`, `OFFSET`, and `LIMIT`.
+        rows: Vec<BTreeMap<QueryVar, QueryValue>>,
+    },
+    /// Boolean result for an `ASK` query.
+    Boolean(bool),
+}
+
+fn is_integral_datatype(dt: &sroiq_syntax::Datatype) -> bool {
+    matches!(
+        dt,
+        sroiq_syntax::Datatype::Integer
+            | sroiq_syntax::Datatype::Int
+            | sroiq_syntax::Datatype::Long
+            | sroiq_syntax::Datatype::Short
+            | sroiq_syntax::Datatype::Byte
+            | sroiq_syntax::Datatype::NonNegativeInteger
+            | sroiq_syntax::Datatype::PositiveInteger
+            | sroiq_syntax::Datatype::NonPositiveInteger
+            | sroiq_syntax::Datatype::NegativeInteger
+            | sroiq_syntax::Datatype::UnsignedLong
+            | sroiq_syntax::Datatype::UnsignedInt
+            | sroiq_syntax::Datatype::UnsignedShort
+            | sroiq_syntax::Datatype::UnsignedByte
+    )
+}
+
+fn is_numeric_datatype(dt: &sroiq_syntax::Datatype) -> bool {
+    is_integral_datatype(dt)
+        || matches!(
+            dt,
+            sroiq_syntax::Datatype::Decimal
+                | sroiq_syntax::Datatype::Double
+                | sroiq_syntax::Datatype::Float
+        )
+}
+
+fn compare_query_values_semantic(
+    a: &QueryValue,
+    b: &QueryValue,
+    interner: &sroiq_syntax::Interner,
+) -> Option<Ordering> {
+    match (a, b) {
+        (QueryValue::Individual(ia), QueryValue::Individual(ib)) => {
+            if ia == ib {
+                Some(Ordering::Equal)
+            } else {
+                let sa = interner.resolve_individual(*ia).unwrap_or("");
+                let sb = interner.resolve_individual(*ib).unwrap_or("");
+                Some(sa.cmp(sb).then_with(|| ia.cmp(ib)))
+            }
+        }
+        (QueryValue::Literal(la), QueryValue::Literal(lb)) => {
+            if is_integral_datatype(&la.datatype) && is_integral_datatype(&lb.datatype) {
+                if let (Ok(na), Ok(nb)) = (
+                    la.lexical.trim().parse::<i128>(),
+                    lb.lexical.trim().parse::<i128>(),
+                ) {
+                    return Some(na.cmp(&nb));
+                }
+            }
+            if is_numeric_datatype(&la.datatype) && is_numeric_datatype(&lb.datatype) {
+                if let (Ok(fa), Ok(fb)) = (
+                    la.lexical.trim().parse::<f64>(),
+                    lb.lexical.trim().parse::<f64>(),
+                ) {
+                    return fa.partial_cmp(&fb);
+                }
+            }
+            Some(cmp_literal(la, lb))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_filter_expr<'a>(
+    expr: &'a FilterExpr,
+    row: &'a BTreeMap<QueryVar, QueryValue>,
+) -> Option<&'a QueryValue> {
+    match expr {
+        FilterExpr::Var(v) => row.get(v),
+        FilterExpr::Value(val) => Some(val),
+    }
+}
+
+fn eval_filter(
+    filter: &QueryFilter,
+    row: &BTreeMap<QueryVar, QueryValue>,
+    interner: &sroiq_syntax::Interner,
+) -> bool {
+    match filter {
+        QueryFilter::Equals(lhs, rhs) => {
+            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
+            else {
+                return false;
+            };
+            compare_query_values_semantic(a, b, interner) == Some(Ordering::Equal)
+        }
+        QueryFilter::NotEquals(lhs, rhs) => {
+            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
+            else {
+                return false;
+            };
+            compare_query_values_semantic(a, b, interner)
+                .is_some_and(|ord| ord != Ordering::Equal)
+        }
+        QueryFilter::LessThan(lhs, rhs) => {
+            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
+            else {
+                return false;
+            };
+            compare_query_values_semantic(a, b, interner) == Some(Ordering::Less)
+        }
+        QueryFilter::LessOrEqual(lhs, rhs) => {
+            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
+            else {
+                return false;
+            };
+            matches!(
+                compare_query_values_semantic(a, b, interner),
+                Some(Ordering::Less | Ordering::Equal)
+            )
+        }
+        QueryFilter::GreaterThan(lhs, rhs) => {
+            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
+            else {
+                return false;
+            };
+            compare_query_values_semantic(a, b, interner) == Some(Ordering::Greater)
+        }
+        QueryFilter::GreaterOrEqual(lhs, rhs) => {
+            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
+            else {
+                return false;
+            };
+            matches!(
+                compare_query_values_semantic(a, b, interner),
+                Some(Ordering::Greater | Ordering::Equal)
+            )
+        }
+        QueryFilter::Bound(v) => row.contains_key(v),
+        QueryFilter::IsIri(v) => matches!(row.get(v), Some(QueryValue::Individual(_))),
+        QueryFilter::IsLiteral(v) => matches!(row.get(v), Some(QueryValue::Literal(_))),
+        QueryFilter::LangMatches { var, tag } => match row.get(var) {
+            Some(QueryValue::Literal(lit)) => {
+                let lang_opt = lit.lang.as_deref().or_else(|| {
+                    (lit.datatype == sroiq_syntax::Datatype::PlainLiteral)
+                        .then(|| sroiq_syntax::datatype::plain_literal_parts(&lit.lexical))
+                        .flatten()
+                        .and_then(|(_, l)| l)
+                });
+                let Some(lang) = lang_opt else {
+                    return false;
+                };
+                if tag == "*" {
+                    !lang.is_empty()
+                } else {
+                    let lang_l = lang.to_ascii_lowercase();
+                    let tag_l = tag.to_ascii_lowercase();
+                    lang_l == tag_l || lang_l.starts_with(&format!("{tag_l}-"))
+                }
+            }
+            _ => false,
+        },
+        QueryFilter::Contains { var, needle } => match row.get(var) {
+            Some(QueryValue::Literal(lit)) => {
+                let text = if lit.datatype == sroiq_syntax::Datatype::PlainLiteral {
+                    sroiq_syntax::datatype::plain_literal_parts(&lit.lexical)
+                        .map(|(v, _)| v)
+                        .unwrap_or(&lit.lexical)
+                } else {
+                    &lit.lexical
+                };
+                text.contains(needle.as_str())
+            }
+            Some(QueryValue::Individual(ind)) => interner
+                .resolve_individual(*ind)
+                .is_some_and(|iri| iri.contains(needle.as_str())),
+            None => false,
+        },
+        QueryFilter::StartsWith { var, prefix } => match row.get(var) {
+            Some(QueryValue::Literal(lit)) => {
+                let text = if lit.datatype == sroiq_syntax::Datatype::PlainLiteral {
+                    sroiq_syntax::datatype::plain_literal_parts(&lit.lexical)
+                        .map(|(v, _)| v)
+                        .unwrap_or(&lit.lexical)
+                } else {
+                    &lit.lexical
+                };
+                text.starts_with(prefix.as_str())
+            }
+            Some(QueryValue::Individual(ind)) => interner
+                .resolve_individual(*ind)
+                .is_some_and(|iri| iri.starts_with(prefix.as_str())),
+            None => false,
+        },
+        QueryFilter::And(a, b) => eval_filter(a, row, interner) && eval_filter(b, row, interner),
+        QueryFilter::Or(a, b) => eval_filter(a, row, interner) || eval_filter(b, row, interner),
+        QueryFilter::Not(inner) => !eval_filter(inner, row, interner),
+    }
+}
+
+fn collect_atom_vars(atoms: &[QueryAtom]) -> Vec<QueryVar> {
+    let mut vars = BTreeSet::new();
+    for atom in atoms {
+        match atom {
+            QueryAtom::Class(_, IndividualTerm::Var(v)) => {
+                vars.insert(*v);
+            }
+            QueryAtom::ObjectProperty(_, s, o)
+            | QueryAtom::SameAs(s, o)
+            | QueryAtom::DifferentFrom(s, o) => {
+                if let IndividualTerm::Var(v) = s {
+                    vars.insert(*v);
+                }
+                if let IndividualTerm::Var(v) = o {
+                    vars.insert(*v);
+                }
+            }
+            QueryAtom::DataProperty(_, s, d) => {
+                if let IndividualTerm::Var(v) = s {
+                    vars.insert(*v);
+                }
+                if let DataTerm::Var(v) = d {
+                    vars.insert(*v);
+                }
+            }
+            QueryAtom::Class(_, IndividualTerm::Constant(_)) => {}
+        }
+    }
+    vars.into_iter().collect()
+}
+
+/// Substitute already-bound variables from `binding` into `pattern` so nested
+/// `Join` / `LeftJoin` (`OPTIONAL`) right-hand patterns only evaluate the
+/// concrete individuals/literals bound by the left side. Returns `None` if a
+/// type mismatch (individual vs. literal) makes `pattern` unsatisfiable under
+/// `binding`.
+fn substitute_pattern(
+    pattern: &GraphPattern,
+    binding: &BTreeMap<QueryVar, QueryValue>,
+) -> Option<GraphPattern> {
+    let sub_ind = |term: IndividualTerm| -> Option<IndividualTerm> {
+        match term {
+            IndividualTerm::Constant(c) => Some(IndividualTerm::Constant(c)),
+            IndividualTerm::Var(v) => match binding.get(&v) {
+                None => Some(IndividualTerm::Var(v)),
+                Some(QueryValue::Individual(ind)) => Some(IndividualTerm::Constant(*ind)),
+                Some(QueryValue::Literal(_)) => None,
+            },
+        }
+    };
+    let sub_data = |term: &DataTerm| -> Option<DataTerm> {
+        match term {
+            DataTerm::Constant(lit) => Some(DataTerm::Constant(lit.clone())),
+            DataTerm::Var(v) => match binding.get(v) {
+                None => Some(DataTerm::Var(*v)),
+                Some(QueryValue::Literal(lit)) => Some(DataTerm::Constant(lit.clone())),
+                Some(QueryValue::Individual(_)) => None,
+            },
+        }
+    };
+
+    match pattern {
+        GraphPattern::Bgp(atoms) => {
+            let mut out = Vec::with_capacity(atoms.len());
+            for atom in atoms {
+                match atom {
+                    QueryAtom::Class(c, t) => {
+                        out.push(QueryAtom::Class(c.clone(), sub_ind(*t)?));
+                    }
+                    QueryAtom::ObjectProperty(r, s, o) => {
+                        out.push(QueryAtom::ObjectProperty(*r, sub_ind(*s)?, sub_ind(*o)?));
+                    }
+                    QueryAtom::DataProperty(p, s, d) => {
+                        out.push(QueryAtom::DataProperty(*p, sub_ind(*s)?, sub_data(d)?));
+                    }
+                    QueryAtom::SameAs(a, b) => {
+                        out.push(QueryAtom::SameAs(sub_ind(*a)?, sub_ind(*b)?));
+                    }
+                    QueryAtom::DifferentFrom(a, b) => {
+                        out.push(QueryAtom::DifferentFrom(sub_ind(*a)?, sub_ind(*b)?));
+                    }
+                }
+            }
+            Some(GraphPattern::Bgp(out))
+        }
+        GraphPattern::Join(l, r) => Some(GraphPattern::Join(
+            Box::new(substitute_pattern(l, binding)?),
+            Box::new(substitute_pattern(r, binding)?),
+        )),
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            filter,
+        } => {
+            let new_left = substitute_pattern(left, binding)?;
+            // If `right` has a type mismatch under `binding`, the optional
+            // branch simply produces no extension rather than failing `left`.
+            match substitute_pattern(right, binding) {
+                Some(new_right) => Some(GraphPattern::LeftJoin {
+                    left: Box::new(new_left),
+                    right: Box::new(new_right),
+                    filter: filter.clone(),
+                }),
+                None => Some(new_left),
+            }
+        }
+        GraphPattern::Union(branches) => {
+            let kept: Vec<GraphPattern> = branches
+                .iter()
+                .filter_map(|b| substitute_pattern(b, binding))
+                .collect();
+            Some(GraphPattern::Union(kept))
+        }
+        GraphPattern::Filter { pattern, filter } => Some(GraphPattern::Filter {
+            pattern: Box::new(substitute_pattern(pattern, binding)?),
+            filter: filter.clone(),
+        }),
+        GraphPattern::Values { vars, rows } => {
+            let compatible: Vec<BTreeMap<QueryVar, QueryValue>> = rows
+                .iter()
+                .filter(|r| merge_compatible(binding, r).is_some())
+                .cloned()
+                .collect();
+            Some(GraphPattern::Values {
+                vars: vars.clone(),
+                rows: compatible,
+            })
+        }
+        GraphPattern::Extend { pattern, var, expr } => Some(GraphPattern::Extend {
+            pattern: Box::new(substitute_pattern(pattern, binding)?),
+            var: *var,
+            expr: expr.clone(),
+        }),
+        GraphPattern::Group {
+            pattern,
+            group_vars,
+            aggregates,
+        } => Some(GraphPattern::Group {
+            pattern: Box::new(substitute_pattern(pattern, binding)?),
+            group_vars: group_vars.clone(),
+            aggregates: aggregates.clone(),
+        }),
+    }
+}
+
+fn format_decimal_clean(val: f64) -> String {
+    if val.fract() == 0.0 && val.abs() < 1e15 {
+        format!("{val:.1}")
+    } else {
+        format!("{val}")
+    }
+}
+
+fn query_value_as_string(val: &QueryValue, interner: &sroiq_syntax::Interner) -> String {
+    match val {
+        QueryValue::Individual(i) => interner.resolve_individual(*i).unwrap_or("").to_string(),
+        QueryValue::Literal(l) => {
+            if l.datatype == sroiq_syntax::Datatype::PlainLiteral
+                && let Some((lex, _)) = l.lexical.rsplit_once('@')
+            {
+                lex.to_string()
+            } else {
+                l.lexical.clone()
+            }
+        }
+    }
+}
+
+fn query_value_as_lang(val: &QueryValue) -> Option<String> {
+    let QueryValue::Literal(l) = val else {
+        return None;
+    };
+    if let Some(tag) = &l.lang {
+        return Some(tag.clone());
+    }
+    if l.datatype == sroiq_syntax::Datatype::PlainLiteral
+        && let Some((_, tag)) = l.lexical.rsplit_once('@')
+    {
+        return Some(tag.to_string());
+    }
+    Some(String::new())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NumericVal {
+    Int(i128),
+    Float(f64),
+}
+
+impl NumericVal {
+    fn from_value(val: &QueryValue) -> Option<Self> {
+        let QueryValue::Literal(lit) = val else {
+            return None;
+        };
+        if is_integral_datatype(&lit.datatype)
+            && let Ok(n) = lit.lexical.trim().parse::<i128>()
+        {
+            return Some(Self::Int(n));
+        }
+        if is_numeric_datatype(&lit.datatype)
+            && let Ok(f) = lit.lexical.trim().parse::<f64>()
+            && f.is_finite()
+        {
+            return Some(Self::Float(f));
+        }
+        None
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(n) => n as f64,
+            Self::Float(f) => f,
+        }
+    }
+
+    fn to_query_value(self) -> QueryValue {
+        match self {
+            Self::Int(n) => QueryValue::Literal(Literal::int_literal(n.to_string())),
+            Self::Float(f) => QueryValue::Literal(Literal::typed(
+                format_decimal_clean(f),
+                sroiq_syntax::Datatype::Decimal,
+            )),
+        }
+    }
+}
+
+fn eval_value_expr(
+    expr: &ValueExpr,
+    row: &BTreeMap<QueryVar, QueryValue>,
+    interner: &sroiq_syntax::Interner,
+) -> Option<QueryValue> {
+    match expr {
+        ValueExpr::Var(v) => row.get(v).cloned(),
+        ValueExpr::Value(val) => Some(val.clone()),
+        ValueExpr::Neg(inner) => {
+            let n = NumericVal::from_value(&eval_value_expr(inner, row, interner)?)?;
+            match n {
+                NumericVal::Int(i) => i.checked_neg().map(|v| NumericVal::Int(v).to_query_value()),
+                NumericVal::Float(f) => Some(NumericVal::Float(-f).to_query_value()),
+            }
+        }
+        ValueExpr::Add(a, b) => {
+            let na = NumericVal::from_value(&eval_value_expr(a, row, interner)?)?;
+            let nb = NumericVal::from_value(&eval_value_expr(b, row, interner)?)?;
+            match (na, nb) {
+                (NumericVal::Int(x), NumericVal::Int(y)) => {
+                    x.checked_add(y).map(|v| NumericVal::Int(v).to_query_value())
+                }
+                _ => Some(NumericVal::Float(na.as_f64() + nb.as_f64()).to_query_value()),
+            }
+        }
+        ValueExpr::Sub(a, b) => {
+            let na = NumericVal::from_value(&eval_value_expr(a, row, interner)?)?;
+            let nb = NumericVal::from_value(&eval_value_expr(b, row, interner)?)?;
+            match (na, nb) {
+                (NumericVal::Int(x), NumericVal::Int(y)) => {
+                    x.checked_sub(y).map(|v| NumericVal::Int(v).to_query_value())
+                }
+                _ => Some(NumericVal::Float(na.as_f64() - nb.as_f64()).to_query_value()),
+            }
+        }
+        ValueExpr::Mul(a, b) => {
+            let na = NumericVal::from_value(&eval_value_expr(a, row, interner)?)?;
+            let nb = NumericVal::from_value(&eval_value_expr(b, row, interner)?)?;
+            match (na, nb) {
+                (NumericVal::Int(x), NumericVal::Int(y)) => {
+                    x.checked_mul(y).map(|v| NumericVal::Int(v).to_query_value())
+                }
+                _ => Some(NumericVal::Float(na.as_f64() * nb.as_f64()).to_query_value()),
+            }
+        }
+        ValueExpr::Div(a, b) => {
+            let na = NumericVal::from_value(&eval_value_expr(a, row, interner)?)?;
+            let nb = NumericVal::from_value(&eval_value_expr(b, row, interner)?)?;
+            let denom = nb.as_f64();
+            if denom == 0.0 {
+                return None;
+            }
+            let res = na.as_f64() / denom;
+            if !res.is_finite() {
+                return None;
+            }
+            Some(NumericVal::Float(res).to_query_value())
+        }
+        ValueExpr::Str(inner) => {
+            let v = eval_value_expr(inner, row, interner)?;
+            Some(QueryValue::Literal(Literal::string_literal(
+                query_value_as_string(&v, interner),
+            )))
+        }
+        ValueExpr::Lang(inner) => {
+            let v = eval_value_expr(inner, row, interner)?;
+            Some(QueryValue::Literal(Literal::string_literal(
+                query_value_as_lang(&v)?,
+            )))
+        }
+        ValueExpr::LCase(inner) => {
+            let v = eval_value_expr(inner, row, interner)?;
+            Some(QueryValue::Literal(Literal::string_literal(
+                query_value_as_string(&v, interner).to_lowercase(),
+            )))
+        }
+        ValueExpr::UCase(inner) => {
+            let v = eval_value_expr(inner, row, interner)?;
+            Some(QueryValue::Literal(Literal::string_literal(
+                query_value_as_string(&v, interner).to_uppercase(),
+            )))
+        }
+        ValueExpr::StrLen(inner) => {
+            let v = eval_value_expr(inner, row, interner)?;
+            let len = query_value_as_string(&v, interner).chars().count();
+            Some(QueryValue::Literal(Literal::int_literal(len.to_string())))
+        }
+        ValueExpr::Concat(parts) => {
+            let mut buf = String::new();
+            for p in parts {
+                let v = eval_value_expr(p, row, interner)?;
+                buf.push_str(&query_value_as_string(&v, interner));
+            }
+            Some(QueryValue::Literal(Literal::string_literal(buf)))
+        }
+        ValueExpr::Coalesce(parts) => {
+            for p in parts {
+                if let Some(v) = eval_value_expr(p, row, interner) {
+                    return Some(v);
+                }
+            }
+            None
+        }
+        ValueExpr::If(cond, then_expr, else_expr) => {
+            if eval_filter(cond, row, interner) {
+                eval_value_expr(then_expr, row, interner)
+            } else {
+                eval_value_expr(else_expr, row, interner)
+            }
+        }
+    }
+}
+
+fn eval_aggregate(
+    op: &AggregateOp,
+    group_rows: &[BTreeMap<QueryVar, QueryValue>],
+    interner: &sroiq_syntax::Interner,
+) -> Option<QueryValue> {
+    match op {
+        AggregateOp::Count { expr, distinct } => {
+            let count = match expr {
+                None => {
+                    if *distinct {
+                        let uniq: BTreeSet<Vec<(QueryVar, QueryValue)>> = group_rows
+                            .iter()
+                            .map(|r| r.iter().map(|(&k, v)| (k, v.clone())).collect())
+                            .collect();
+                        uniq.len()
+                    } else {
+                        group_rows.len()
+                    }
+                }
+                Some(e) => {
+                    let mut vals: Vec<QueryValue> = group_rows
+                        .iter()
+                        .filter_map(|r| eval_value_expr(e, r, interner))
+                        .collect();
+                    if *distinct {
+                        let uniq: BTreeSet<QueryValue> = vals.drain(..).collect();
+                        uniq.len()
+                    } else {
+                        vals.len()
+                    }
+                }
+            };
+            Some(QueryValue::Literal(Literal::int_literal(count.to_string())))
+        }
+        AggregateOp::Sum { expr, distinct } => {
+            let mut vals: Vec<QueryValue> = group_rows
+                .iter()
+                .filter_map(|r| eval_value_expr(expr, r, interner))
+                .collect();
+            if *distinct {
+                let uniq: BTreeSet<QueryValue> = vals.drain(..).collect();
+                vals = uniq.into_iter().collect();
+            }
+            if vals.is_empty() {
+                return Some(QueryValue::Literal(Literal::int_literal("0")));
+            }
+            let mut int_sum: Option<i128> = Some(0);
+            let mut float_sum = 0.0f64;
+            for v in &vals {
+                let num = NumericVal::from_value(v)?;
+                match (int_sum, num) {
+                    (Some(acc), NumericVal::Int(n)) => {
+                        int_sum = acc.checked_add(n);
+                        float_sum += n as f64;
+                    }
+                    _ => {
+                        int_sum = None;
+                        float_sum += num.as_f64();
+                    }
+                }
+            }
+            match int_sum {
+                Some(n) => Some(NumericVal::Int(n).to_query_value()),
+                None => Some(NumericVal::Float(float_sum).to_query_value()),
+            }
+        }
+        AggregateOp::Avg { expr, distinct } => {
+            let mut vals: Vec<QueryValue> = group_rows
+                .iter()
+                .filter_map(|r| eval_value_expr(expr, r, interner))
+                .collect();
+            if *distinct {
+                let uniq: BTreeSet<QueryValue> = vals.drain(..).collect();
+                vals = uniq.into_iter().collect();
+            }
+            if vals.is_empty() {
+                return Some(QueryValue::Literal(Literal::int_literal("0")));
+            }
+            let mut sum = 0.0f64;
+            for v in &vals {
+                sum += NumericVal::from_value(v)?.as_f64();
+            }
+            Some(NumericVal::Float(sum / vals.len() as f64).to_query_value())
+        }
+        AggregateOp::Min { expr, distinct } => {
+            let mut vals: Vec<QueryValue> = group_rows
+                .iter()
+                .filter_map(|r| eval_value_expr(expr, r, interner))
+                .collect();
+            if *distinct {
+                let uniq: BTreeSet<QueryValue> = vals.drain(..).collect();
+                vals = uniq.into_iter().collect();
+            }
+            vals.into_iter().min_by(|a, b| {
+                compare_query_values_semantic(a, b, interner).unwrap_or_else(|| a.cmp(b))
+            })
+        }
+        AggregateOp::Max { expr, distinct } => {
+            let mut vals: Vec<QueryValue> = group_rows
+                .iter()
+                .filter_map(|r| eval_value_expr(expr, r, interner))
+                .collect();
+            if *distinct {
+                let uniq: BTreeSet<QueryValue> = vals.drain(..).collect();
+                vals = uniq.into_iter().collect();
+            }
+            vals.into_iter().max_by(|a, b| {
+                compare_query_values_semantic(a, b, interner).unwrap_or_else(|| a.cmp(b))
+            })
+        }
+    }
+}
+
+fn merge_compatible(
+    left: &BTreeMap<QueryVar, QueryValue>,
+    right: &BTreeMap<QueryVar, QueryValue>,
+) -> Option<BTreeMap<QueryVar, QueryValue>> {
+    for (k, v) in right {
+        if let Some(existing) = left.get(k)
+            && existing != v
+        {
+            return None;
+        }
+    }
+    let mut merged = left.clone();
+    for (k, v) in right {
+        merged.entry(*k).or_insert_with(|| v.clone());
+    }
+    Some(merged)
+}
+
+impl ReasonerSession {
+    /// Execute a structured [`SparqlQuery`] (`SELECT` or `ASK` with `FILTER`,
+    /// `OPTIONAL`, `UNION`, `DISTINCT`, `ORDER BY`, `OFFSET`, `LIMIT`) over the
+    /// inferred SROIQ knowledge graph.
+    pub fn execute_sparql_query(
+        &self,
+        query: &SparqlQuery,
+    ) -> Result<SparqlResult, ReasonerError> {
+        self.execute_sparql_query_with_cancel(query, &CancellationToken::new())
+    }
+
+    /// Cooperative-cancellation variant of
+    /// [`ReasonerSession::execute_sparql_query`].
+    pub fn execute_sparql_query_with_cancel(
+        &self,
+        query: &SparqlQuery,
+        token: &CancellationToken,
+    ) -> Result<SparqlResult, ReasonerError> {
+        check_cancelled(token)?;
+        let rows = self.eval_graph_pattern(&query.pattern, token)?;
+        match &query.kind {
+            SparqlQueryKind::Ask => Ok(SparqlResult::Boolean(!rows.is_empty())),
+            SparqlQueryKind::Select {
+                projected,
+                distinct,
+                order_by,
+                offset,
+                limit,
+            } => {
+                let interner = self.compiled().source_ontology.interner();
+                let mut rows = rows;
+
+                // ORDER BY before projection so ordering can reference any
+                // variable bound in the pattern.
+                if !order_by.is_empty() {
+                    rows.sort_by(|a, b| {
+                        for key in order_by {
+                            let ord = match (a.get(&key.var), b.get(&key.var)) {
+                                (None, None) => Ordering::Equal,
+                                (None, Some(_)) => Ordering::Less,
+                                (Some(_), None) => Ordering::Greater,
+                                (Some(va), Some(vb)) => {
+                                    compare_query_values_semantic(va, vb, interner)
+                                        .unwrap_or_else(|| va.cmp(vb))
+                                }
+                            };
+                            let ord = if key.descending { ord.reverse() } else { ord };
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
+
+                // Project onto `projected` variables.
+                let mut projected_rows: Vec<BTreeMap<QueryVar, QueryValue>> = rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut out = BTreeMap::new();
+                        for &v in projected {
+                            if let Some(val) = row.get(&v) {
+                                out.insert(v, val.clone());
+                            }
+                        }
+                        out
+                    })
+                    .collect();
+
+                if *distinct {
+                    let mut seen: BTreeSet<Vec<(QueryVar, QueryValue)>> = BTreeSet::new();
+                    projected_rows.retain(|row| {
+                        let key: Vec<(QueryVar, QueryValue)> =
+                            row.iter().map(|(&k, v)| (k, v.clone())).collect();
+                        seen.insert(key)
+                    });
+                }
+
+                if *offset > 0 {
+                    if *offset >= projected_rows.len() {
+                        projected_rows.clear();
+                    } else {
+                        projected_rows.drain(0..*offset);
+                    }
+                }
+                if let Some(lim) = limit {
+                    projected_rows.truncate(*lim);
+                }
+
+                let vars: Vec<(QueryVar, String)> = projected
+                    .iter()
+                    .map(|&v| {
+                        let name = query
+                            .var_names
+                            .get(&v)
+                            .cloned()
+                            .unwrap_or_else(|| format!("v{}", v.0));
+                        (v, name)
+                    })
+                    .collect();
+
+                Ok(SparqlResult::Solutions {
+                    vars,
+                    rows: projected_rows,
+                })
+            }
+        }
+    }
+
+    /// Parse and execute a SPARQL-OWL 2 DL query string (`SELECT` or `ASK`)
+    /// directly against this session's inferred SROIQ knowledge graph.
+    pub fn query_sparql(&self, sparql: &str) -> Result<SparqlResult, ReasonerError> {
+        self.query_sparql_with_cancel(sparql, &CancellationToken::new())
+    }
+
+    /// Cooperative-cancellation variant of [`ReasonerSession::query_sparql`].
+    pub fn query_sparql_with_cancel(
+        &self,
+        sparql: &str,
+        token: &CancellationToken,
+    ) -> Result<SparqlResult, ReasonerError> {
+        check_cancelled(token)?;
+        let interner = self.compiled().source_ontology.interner();
+        let parsed = super::sparql::parse_sparql_owl(sparql, interner)?;
+        self.execute_sparql_query_with_cancel(&parsed, token)
+    }
+
+    fn eval_graph_pattern(
+        &self,
+        pattern: &GraphPattern,
+        token: &CancellationToken,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        check_cancelled(token)?;
+        let interner = self.compiled().source_ontology.interner();
+        match pattern {
+            GraphPattern::Bgp(atoms) => {
+                let vars = collect_atom_vars(atoms);
+                let cq = ConjunctiveQuery::new(vars, atoms.clone());
+                self.answer_conjunctive_query_with_cancel(&cq, token)
+            }
+            GraphPattern::Join(left, right) => {
+                let left_rows = self.eval_graph_pattern(left, token)?;
+                let mut out = Vec::new();
+                for lrow in &left_rows {
+                    check_cancelled(token)?;
+                    let Some(sub_right) = substitute_pattern(right, lrow) else {
+                        continue;
+                    };
+                    let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                    for rrow in &right_rows {
+                        if let Some(merged) = merge_compatible(lrow, rrow) {
+                            out.push(merged);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            GraphPattern::LeftJoin {
+                left,
+                right,
+                filter,
+            } => {
+                let left_rows = self.eval_graph_pattern(left, token)?;
+                let mut out = Vec::new();
+                for lrow in &left_rows {
+                    check_cancelled(token)?;
+                    let mut matched_any = false;
+                    if let Some(sub_right) = substitute_pattern(right, lrow) {
+                        let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                        for rrow in &right_rows {
+                            if let Some(merged) = merge_compatible(lrow, rrow) {
+                                let passes = filter
+                                    .as_ref()
+                                    .is_none_or(|f| eval_filter(f, &merged, interner));
+                                if passes {
+                                    out.push(merged);
+                                    matched_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if !matched_any {
+                        out.push(lrow.clone());
+                    }
+                }
+                Ok(out)
+            }
+            GraphPattern::Union(branches) => {
+                let mut out = Vec::new();
+                for branch in branches {
+                    check_cancelled(token)?;
+                    out.extend(self.eval_graph_pattern(branch, token)?);
+                }
+                Ok(out)
+            }
+            GraphPattern::Filter { pattern, filter } => {
+                let rows = self.eval_graph_pattern(pattern, token)?;
+                Ok(rows
+                    .into_iter()
+                    .filter(|row| eval_filter(filter, row, interner))
+                    .collect())
+            }
+            GraphPattern::Values { rows, .. } => Ok(rows.clone()),
+            GraphPattern::Extend { pattern, var, expr } => {
+                let rows = self.eval_graph_pattern(pattern, token)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    check_cancelled(token)?;
+                    if let Some(val) = eval_value_expr(expr, &row, interner) {
+                        if let Some(existing) = row.get(var) {
+                            if existing != &val {
+                                continue;
+                            }
+                        } else {
+                            row.insert(*var, val);
+                        }
+                    }
+                    out.push(row);
+                }
+                Ok(out)
+            }
+            GraphPattern::Group {
+                pattern,
+                group_vars,
+                aggregates,
+            } => {
+                let rows = self.eval_graph_pattern(pattern, token)?;
+                let mut groups: BTreeMap<Vec<Option<QueryValue>>, Vec<BTreeMap<QueryVar, QueryValue>>> =
+                    BTreeMap::new();
+                for row in rows {
+                    let key: Vec<Option<QueryValue>> =
+                        group_vars.iter().map(|v| row.get(v).cloned()).collect();
+                    groups.entry(key).or_default().push(row);
+                }
+                // W3C SPARQL 1.1 §18.2.4: an aggregate query with no GROUP BY
+                // over an empty solution multiset still yields one empty group.
+                if groups.is_empty() && group_vars.is_empty() {
+                    groups.insert(Vec::new(), Vec::new());
+                }
+                let mut out = Vec::with_capacity(groups.len());
+                for (key, group_rows) in groups {
+                    check_cancelled(token)?;
+                    let mut row = BTreeMap::new();
+                    for (&gv, val) in group_vars.iter().zip(key) {
+                        if let Some(v) = val {
+                            row.insert(gv, v);
+                        }
+                    }
+                    for agg in aggregates {
+                        if let Some(val) = eval_aggregate(&agg.op, &group_rows, interner) {
+                            row.insert(agg.var, val);
+                        }
+                    }
+                    out.push(row);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sroiq_syntax::{Axiom, Datatype, Ontology, SubRoleExpression};
+
+    #[test]
+    fn cq_multi_hop_role_chain_inverse_functional_equality_and_data_join() {
+        let mut o = Ontology::new();
+        let person = o.interner_mut().intern_concept("Person");
+        let elder = o.interner_mut().intern_concept("Elder");
+        let has_father = o.interner_mut().intern_role("hasFather");
+        let has_parent = o.interner_mut().intern_role("hasParent");
+        let has_grandparent = o.interner_mut().intern_role("hasGrandparent");
+        let is_parent_of = o.interner_mut().intern_role("isParentOf");
+        let has_age = o.interner_mut().intern_data_property("hasAge");
+        let alice = o.interner_mut().intern_individual("alice");
+        let bob = o.interner_mut().intern_individual("bob");
+        let robert = o.interner_mut().intern_individual("robert");
+        let charlie = o.interner_mut().intern_individual("charlie");
+        let age_70 = Literal::typed("70", Datatype::Integer);
+
+        o.extend_axioms([
+            Axiom::SubClassOf(Concept::named(elder), Concept::named(person)),
+            Axiom::FunctionalObjectProperty(Role::Atomic(has_father)),
+            Axiom::SubObjectPropertyOf(
+                SubRoleExpression::Role(Role::Atomic(has_father)),
+                Role::Atomic(has_parent),
+            ),
+            Axiom::SubObjectPropertyOf(
+                SubRoleExpression::Chain(vec![
+                    Role::Atomic(has_parent),
+                    Role::Atomic(has_parent),
+                ]),
+                Role::Atomic(has_grandparent),
+            ),
+            Axiom::InverseObjectProperties(Role::Atomic(has_parent), Role::Atomic(is_parent_of)),
+            Axiom::ObjectPropertyDomain(Role::Atomic(has_parent), Concept::named(person)),
+            Axiom::ClassAssertion(Concept::named(elder), charlie),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(has_father), alice, bob),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(has_father), alice, robert),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(has_parent), robert, charlie),
+            Axiom::DataPropertyAssertion(has_age, charlie, age_70.clone()),
+        ]);
+
+        let session = ReasonerSession::from_ontology(o).unwrap();
+
+        // SELECT ?x ?gp ?age WHERE {
+        //   Person(?x) . hasGrandparent(?x, ?gp) . Elder(?gp) . hasAge(?gp, ?age)
+        // }
+        let x = QueryVar(0);
+        let gp = QueryVar(1);
+        let age = QueryVar(2);
+        let query = ConjunctiveQuery::new(
+            vec![x, gp, age],
+            vec![
+                QueryAtom::Class(Concept::named(person), IndividualTerm::Var(x)),
+                QueryAtom::ObjectProperty(
+                    Role::Atomic(has_grandparent),
+                    IndividualTerm::Var(x),
+                    IndividualTerm::Var(gp),
+                ),
+                QueryAtom::Class(Concept::named(elder), IndividualTerm::Var(gp)),
+                QueryAtom::DataProperty(has_age, IndividualTerm::Var(gp), DataTerm::Var(age)),
+            ],
+        );
+
+        let rows = session.answer_conjunctive_query(&query).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][&x], QueryValue::Individual(alice));
+        assert_eq!(rows[0][&gp], QueryValue::Individual(charlie));
+        assert_eq!(rows[0][&age], QueryValue::Literal(age_70));
+
+        // Undistinguished existential variable + inverse role + SameAs deduplication:
+        // SELECT ?child WHERE { isParentOf(?p, ?child) . SameAs(?p, bob) }
+        // Both ?p = bob and ?p = robert satisfy the body, projecting to 1 unique ?child = alice.
+        let p = QueryVar(10);
+        let child = QueryVar(11);
+        let proj_query = ConjunctiveQuery::new(
+            vec![child],
+            vec![
+                QueryAtom::ObjectProperty(
+                    Role::Atomic(is_parent_of),
+                    IndividualTerm::Var(p),
+                    IndividualTerm::Var(child),
+                ),
+                QueryAtom::SameAs(IndividualTerm::Var(p), IndividualTerm::Constant(bob)),
+            ],
+        );
+        let proj_rows = session.answer_conjunctive_query(&proj_query).unwrap();
+        assert_eq!(proj_rows.len(), 1);
+        assert_eq!(proj_rows[0][&child], QueryValue::Individual(alice));
+        assert!(session.ask_conjunctive_query(&proj_query).unwrap());
+    }
+
+    #[test]
+    fn cq_handles_complex_concepts_different_from_empty_and_inconsistent() {
+        let mut o = Ontology::new();
+        let cat = o.interner_mut().intern_concept("Cat");
+        let dog = o.interner_mut().intern_concept("Dog");
+        let pet = o.interner_mut().intern_concept("Pet");
+        let owns = o.interner_mut().intern_role("owns");
+        let alice = o.interner_mut().intern_individual("alice");
+        let fido = o.interner_mut().intern_individual("fido");
+        let whiskers = o.interner_mut().intern_individual("whiskers");
+
+        o.extend_axioms([
+            Axiom::SubClassOf(Concept::named(cat), Concept::named(pet)),
+            Axiom::SubClassOf(Concept::named(dog), Concept::named(pet)),
+            Axiom::DisjointClasses(vec![Concept::named(cat), Concept::named(dog)]),
+            Axiom::ClassAssertion(Concept::named(dog), fido),
+            Axiom::ClassAssertion(Concept::named(cat), whiskers),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(owns), alice, fido),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(owns), alice, whiskers),
+        ]);
+
+        let session = ReasonerSession::from_ontology(o).unwrap();
+
+        // Complex concept atom (∃owns.Dog)(?owner) + DifferentFrom(?p1, ?p2)
+        let owner = QueryVar(0);
+        let p1 = QueryVar(1);
+        let p2 = QueryVar(2);
+        let query = ConjunctiveQuery::new(
+            vec![owner, p1, p2],
+            vec![
+                QueryAtom::Class(
+                    Concept::exists(Role::Atomic(owns), Concept::named(dog)),
+                    IndividualTerm::Var(owner),
+                ),
+                QueryAtom::ObjectProperty(
+                    Role::Atomic(owns),
+                    IndividualTerm::Var(owner),
+                    IndividualTerm::Var(p1),
+                ),
+                QueryAtom::ObjectProperty(
+                    Role::Atomic(owns),
+                    IndividualTerm::Var(owner),
+                    IndividualTerm::Var(p2),
+                ),
+                QueryAtom::DifferentFrom(IndividualTerm::Var(p1), IndividualTerm::Var(p2)),
+            ],
+        );
+
+        let rows = session.answer_conjunctive_query(&query).unwrap();
+        // Ordered pairs (fido, whiskers) and (whiskers, fido)
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r[&owner] == QueryValue::Individual(alice)));
+
+        // Unsatisfiable query returns empty and ask == false
+        let impossible = ConjunctiveQuery::ask(vec![
+            QueryAtom::Class(Concept::named(cat), IndividualTerm::Var(p1)),
+            QueryAtom::Class(Concept::named(dog), IndividualTerm::Var(p1)),
+        ]);
+        assert!(!session.ask_conjunctive_query(&impossible).unwrap());
+        assert!(session.answer_conjunctive_query(&impossible).unwrap().is_empty());
+
+        // Cancellation returns ReasonerError::Cancelled
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            session.answer_conjunctive_query_with_cancel(&query, &token),
+            Err(ReasonerError::Cancelled)
+        ));
+
+        // Inconsistent ontology entails boolean ASK queries (ex falso quodlibet)
+        let mut inc = Ontology::new();
+        let a = inc.interner_mut().intern_concept("A");
+        let x_ind = inc.interner_mut().intern_individual("x");
+        inc.extend_axioms([
+            Axiom::ClassAssertion(Concept::named(a), x_ind),
+            Axiom::ClassAssertion(Concept::not(Concept::named(a)), x_ind),
+        ]);
+        let inc_session = ReasonerSession::from_ontology(inc).unwrap();
+        let ask_q = ConjunctiveQuery::ask(vec![QueryAtom::Class(
+            Concept::named(a),
+            IndividualTerm::Var(QueryVar(0)),
+        )]);
+        assert!(inc_session.ask_conjunctive_query(&ask_q).unwrap());
+    }
+
+    #[test]
+    fn cq_rejects_invalid_mixed_or_unbound_distinguished_variables() {
+        let mut o = Ontology::new();
+        let a = o.interner_mut().intern_concept("A");
+        let p = o.interner_mut().intern_data_property("p");
+        let session = ReasonerSession::from_ontology(o).unwrap();
+
+        // Mixed individual + data variable
+        let v = QueryVar(0);
+        let mixed = ConjunctiveQuery::new(
+            vec![v],
+            vec![
+                QueryAtom::Class(Concept::named(a), IndividualTerm::Var(v)),
+                QueryAtom::DataProperty(p, IndividualTerm::Var(QueryVar(1)), DataTerm::Var(v)),
+            ],
+        );
+        assert!(matches!(
+            session.answer_conjunctive_query(&mixed),
+            Err(ReasonerError::InvalidArgument(_))
+        ));
+
+        // Distinguished variable not present in any atom
+        let unbound = ConjunctiveQuery::new(
+            vec![QueryVar(99)],
+            vec![QueryAtom::Class(
+                Concept::named(a),
+                IndividualTerm::Var(QueryVar(0)),
+            )],
+        );
+        assert!(matches!(
+            session.answer_conjunctive_query(&unbound),
+            Err(ReasonerError::InvalidArgument(_))
+        ));
+    }
+}

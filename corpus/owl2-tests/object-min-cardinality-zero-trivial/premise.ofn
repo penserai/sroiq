@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/object-min-cardinality-zero-trivial#>)
+Ontology(<http://owl2-tests/object-min-cardinality-zero-trivial>
+Declaration(Class(:Anything))
+Declaration(ObjectProperty(:R))
+Declaration(NamedIndividual(:alice))
+SubClassOf(:Anything ObjectMinCardinality(0 :R))
+ClassAssertion(:Anything :alice)
+)

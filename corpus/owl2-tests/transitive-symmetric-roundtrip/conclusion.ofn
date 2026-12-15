@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/transitive-symmetric-roundtrip#>)
+Ontology(<http://owl2-tests/transitive-symmetric-roundtrip>
+ObjectPropertyAssertion(:connectedTo :c :a)
+)

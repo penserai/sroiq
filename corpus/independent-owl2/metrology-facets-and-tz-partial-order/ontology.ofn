@@ -1,0 +1,130 @@
+Prefix(:=<urn:independent-owl2:metrology-facets-tz:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+
+Ontology(
+ Declaration(Class(:CalibrationCertificate))
+ Declaration(Class(:DecimalSample))
+ Declaration(Class(:RationalTraceable))
+ Declaration(Class(:IsoInstrumentRecord))
+ Declaration(Class(:TokenSerialRecord))
+ Declaration(Class(:ValidSerialWindow))
+ Declaration(Class(:PlainSerialRecord))
+ Declaration(Class(:EnglishAudited))
+ Declaration(Class(:LocalizedAuditCertificate))
+ Declaration(Class(:PlainAudited))
+ Declaration(Class(:MorningWindowCertificate))
+ Declaration(Class(:PostEpoch20260919Utc))
+ Declaration(Class(:LocalMidnight20260919))
+
+ Declaration(DataProperty(:uncertaintyMv))
+ Declaration(DataProperty(:serialCode))
+ Declaration(DataProperty(:auditNote))
+ Declaration(DataProperty(:issuedAt))
+
+ Declaration(NamedIndividual(:cert_iso))
+ Declaration(NamedIndividual(:cert_morning))
+
+ FunctionalDataProperty(:issuedAt)
+
+ SubClassOf(
+  :DecimalSample
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :uncertaintyMv
+    DatatypeRestriction(xsd:decimal xsd:minInclusive "0.05"^^xsd:decimal xsd:maxInclusive "0.45"^^xsd:decimal)
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(:uncertaintyMv owl:rational)
+  :RationalTraceable
+ )
+
+ SubClassOf(
+  :IsoInstrumentRecord
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :serialCode
+    DatatypeRestriction(xsd:NCName xsd:length "6"^^xsd:integer xsd:pattern "cal[0-9]{3}"^^xsd:string)
+   )
+   DataSomeValuesFrom(
+    :auditNote
+    DatatypeRestriction(rdf:PlainLiteral rdf:langRange "en-US"^^xsd:string)
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(:serialCode xsd:token)
+  :TokenSerialRecord
+ )
+ SubClassOf(
+  DataSomeValuesFrom(
+   :serialCode
+   DatatypeRestriction(xsd:string xsd:minLength "4"^^xsd:integer xsd:maxLength "8"^^xsd:integer xsd:pattern "cal[0-9]{3}"^^xsd:string)
+  )
+  :ValidSerialWindow
+ )
+ SubClassOf(
+  DataSomeValuesFrom(:serialCode rdf:PlainLiteral)
+  :PlainSerialRecord
+ )
+ SubClassOf(
+  DataSomeValuesFrom(
+   :auditNote
+   DatatypeRestriction(rdf:PlainLiteral rdf:langRange "en"^^xsd:string)
+  )
+  :EnglishAudited
+ )
+
+ SubClassOf(
+  :LocalizedAuditCertificate
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :auditNote
+    DatatypeRestriction(rdf:PlainLiteral rdf:langRange "*"^^xsd:string)
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(:auditNote rdf:PlainLiteral)
+  :PlainAudited
+ )
+
+ SubClassOf(
+  :MorningWindowCertificate
+  ObjectIntersectionOf(
+   :CalibrationCertificate
+   DataSomeValuesFrom(
+    :issuedAt
+    DatatypeRestriction(
+     xsd:dateTimeStamp
+     xsd:minInclusive "2026-09-19T08:00:00Z"^^xsd:dateTimeStamp
+     xsd:maxExclusive "2026-09-19T12:00:00Z"^^xsd:dateTimeStamp
+    )
+   )
+  )
+ )
+ SubClassOf(
+  DataSomeValuesFrom(
+   :issuedAt
+   DatatypeRestriction(xsd:dateTime xsd:minInclusive "2026-09-19T00:00:00Z"^^xsd:dateTime)
+  )
+  :PostEpoch20260919Utc
+ )
+ EquivalentClasses(
+  :LocalMidnight20260919
+  DataSomeValuesFrom(
+   :issuedAt
+   DatatypeRestriction(xsd:dateTime xsd:minInclusive "2026-09-19T00:00:00"^^xsd:dateTime)
+  )
+ )
+
+ ClassAssertion(:IsoInstrumentRecord :cert_iso)
+ ClassAssertion(:MorningWindowCertificate :cert_morning)
+ DifferentIndividuals(:cert_iso :cert_morning)
+)

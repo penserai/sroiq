@@ -1,0 +1,9 @@
+[consistency]
+consistent
+
+[unsatisfiable]
+
+[subsumptions]
+
+[realization]
+urn:data-delta:domain:Seen urn:data-delta:domain:a

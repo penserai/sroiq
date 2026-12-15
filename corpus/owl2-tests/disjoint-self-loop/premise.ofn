@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/disjoint-self-loop#>)
+Ontology(<http://owl2-tests/disjoint-self-loop>
+Declaration(ObjectProperty(:knows))
+Declaration(ObjectProperty(:hates))
+Declaration(NamedIndividual(:alice))
+DisjointObjectProperties(:knows :hates)
+ObjectPropertyAssertion(:knows :alice :alice)
+ObjectPropertyAssertion(:hates :alice :alice)
+)

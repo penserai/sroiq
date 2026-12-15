@@ -1,0 +1,34 @@
+Prefix(:=<urn:independent-owl2:grid-nominals:>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+
+Ontology(
+ Declaration(Class(:Zone))
+ Declaration(Class(:PrimaryZone))
+ Declaration(Class(:IsolatedNode))
+ Declaration(Class(:SingleNeighborNode))
+ Declaration(Class(:DualNeighborNode))
+ Declaration(Class(:TripleNeighborNode))
+ Declaration(Class(:ZoneBoundedNode))
+ Declaration(ObjectProperty(:adjacentTo))
+ Declaration(NamedIndividual(:z1))
+ Declaration(NamedIndividual(:z2))
+ Declaration(NamedIndividual(:hub))
+
+ DifferentIndividuals(:z1 :z2)
+ EquivalentClasses(:Zone ObjectOneOf(:z1 :z2))
+ SubClassOf(:PrimaryZone ObjectOneOf(:z1))
+
+ SymmetricObjectProperty(:adjacentTo)
+ IrreflexiveObjectProperty(:adjacentTo)
+
+ EquivalentClasses(:ZoneBoundedNode ObjectAllValuesFrom(:adjacentTo :Zone))
+ EquivalentClasses(:SingleNeighborNode ObjectMinCardinality(1 :adjacentTo :Zone))
+ EquivalentClasses(:DualNeighborNode ObjectMinCardinality(2 :adjacentTo :Zone))
+ EquivalentClasses(:TripleNeighborNode ObjectMinCardinality(3 :adjacentTo :Zone))
+ EquivalentClasses(:IsolatedNode ObjectMaxCardinality(0 :adjacentTo :Zone))
+ DisjointClasses(:IsolatedNode :SingleNeighborNode)
+
+ ClassAssertion(:DualNeighborNode :hub)
+ ClassAssertion(:ZoneBoundedNode :hub)
+ ObjectPropertyAssertion(:adjacentTo :z1 :z2)
+)

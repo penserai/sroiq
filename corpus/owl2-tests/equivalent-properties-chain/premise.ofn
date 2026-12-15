@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/equivalent-properties-chain#>)
+Ontology(<http://owl2-tests/equivalent-properties-chain>
+Declaration(ObjectProperty(:R))
+Declaration(ObjectProperty(:S))
+Declaration(ObjectProperty(:T))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+EquivalentObjectProperties(:R :S :T)
+ObjectPropertyAssertion(:R :alice :bob)
+)

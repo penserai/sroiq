@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/max-cardinality-zero#>)
+Ontology(<http://owl2-tests/max-cardinality-zero>
+Declaration(Class(:Childless))
+Declaration(ObjectProperty(:hasChild))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+SubClassOf(:Childless ObjectMaxCardinality(0 :hasChild))
+ClassAssertion(:Childless :alice)
+ObjectPropertyAssertion(:hasChild :alice :bob)
+)

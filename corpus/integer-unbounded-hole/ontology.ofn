@@ -1,0 +1,10 @@
+Prefix(:=<urn:integer:unbounded-hole:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataMinCardinality(3 :p DataIntersectionOf(
+  xsd:integer
+  DataComplementOf(DatatypeRestriction(xsd:integer xsd:minInclusive "-100000000000000000000000000000000000000000000000000"^^xsd:integer xsd:maxInclusive "100000000000000000000000000000000000000000000000000"^^xsd:integer))
+ )) :a)
+)

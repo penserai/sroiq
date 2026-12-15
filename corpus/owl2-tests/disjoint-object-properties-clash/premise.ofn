@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/disjoint-object-properties-clash#>)
+Ontology(<http://owl2-tests/disjoint-object-properties-clash>
+Declaration(ObjectProperty(:hasParent))
+Declaration(ObjectProperty(:hasSibling))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+DisjointObjectProperties(:hasParent :hasSibling)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+ObjectPropertyAssertion(:hasSibling :alice :bob)
+)

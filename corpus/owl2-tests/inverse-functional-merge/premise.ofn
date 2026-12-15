@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/inverse-functional-merge#>)
+Ontology(<http://owl2-tests/inverse-functional-merge>
+Declaration(ObjectProperty(:hasPassport))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:passport_42))
+InverseFunctionalObjectProperty(:hasPassport)
+ObjectPropertyAssertion(:hasPassport :alice :passport_42)
+ObjectPropertyAssertion(:hasPassport :bob :passport_42)
+DifferentIndividuals(:alice :bob)
+)

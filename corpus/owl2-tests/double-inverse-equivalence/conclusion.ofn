@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/double-inverse-equivalence#>)
+Ontology(<http://owl2-tests/double-inverse-equivalence-conclusion>
+ObjectPropertyAssertion(:S :bob :alice)
+)

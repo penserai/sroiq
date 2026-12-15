@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/equivalent-properties-entails#>)
+Ontology(<http://owl2-tests/equivalent-properties-entails>
+Declaration(ObjectProperty(:hasSpouse))
+Declaration(ObjectProperty(:isMarriedTo))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+EquivalentObjectProperties(:hasSpouse :isMarriedTo)
+ObjectPropertyAssertion(:hasSpouse :alice :bob)
+)

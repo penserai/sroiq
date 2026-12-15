@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/cardinality-via-functional#>)
+Ontology(<http://owl2-tests/cardinality-via-functional>
+Declaration(Class(:Person))
+Declaration(ObjectProperty(:hasFavouriteFood))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:pizza))
+Declaration(NamedIndividual(:sushi))
+FunctionalObjectProperty(:hasFavouriteFood)
+ObjectPropertyAssertion(:hasFavouriteFood :alice :pizza)
+ObjectPropertyAssertion(:hasFavouriteFood :alice :sushi)
+DifferentIndividuals(:pizza :sushi)
+)

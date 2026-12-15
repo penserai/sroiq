@@ -1,0 +1,9 @@
+Prefix(:=<urn:named-object-negative-merge:>)
+Ontology(
+ Declaration(ObjectProperty(:r))
+ Declaration(NamedIndividual(:a))
+ Declaration(NamedIndividual(:b))
+ ObjectPropertyAssertion(:r :a :a)
+ SameIndividual(:a :b)
+ NegativeObjectPropertyAssertion(:r :b :b)
+)

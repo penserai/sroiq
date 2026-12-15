@@ -1,0 +1,14 @@
+{
+  "test_iri": "http://owl.semanticweb.org/id/TestCase-3AWebOnt-2Ddescription-2Dlogic-2D601",
+  "identifier": "WebOnt-description-logic-601",
+  "official_type": "http://www.w3.org/2007/OWL/testOntology#InconsistencyTest",
+  "expected": "inconsistent",
+  "source_url": "https://www.w3.org/2009/11/owl-test/approved/all.rdf",
+  "archive_sha256": "6236dab71c2264903131042808e79e4aa41afab528f7cf6e633d2e3926b89b04",
+  "premise_sha256": "e23fd92ef9a7ff9aa835492b59a5902d4669aecaa37ff2cdacfb10ecfa4751bc",
+  "status": "Approved",
+  "semantics": "DIRECT",
+  "species": "DL",
+  "encoding": "RDFXML",
+  "extraction": "Original rdfXmlPremiseOntology literal, unchanged; not an OFN translation."
+}

@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "generator": "sroiq/crates/sroiq-bench/src/agenda_branch_family.rs",
+  "individuals_per_gadget": 4,
+  "cases": [
+    {
+      "path": "sat-512.ofn",
+      "sha256": "5cd950fe7dc622f5bc5a4b14436f5a58f1ba2eb2d7919dc6d8dabb75f9e38421",
+      "bytes": 40992,
+      "original_individuals": 512,
+      "expected": "Consistent",
+      "source_axioms": 384,
+      "saturation_iterations": 257,
+      "branch_points": 128,
+      "alternatives_tried": 256,
+      "support_axioms": []
+    },
+    {
+      "path": "sat-1024.ofn",
+      "sha256": "5ea89dac406bcc367f38f624d6a62e82c0ba5de7a82de67c7c83cbc6cd0fcebe",
+      "bytes": 83105,
+      "original_individuals": 1024,
+      "expected": "Consistent",
+      "source_axioms": 768,
+      "saturation_iterations": 513,
+      "branch_points": 256,
+      "alternatives_tried": 512,
+      "support_axioms": []
+    },
+    {
+      "path": "sat-2048.ofn",
+      "sha256": "e8ff2d748f957e3abe67c2e6f38b0994498ccb3680ce03a647f1e50e07d0c8ec",
+      "bytes": 167329,
+      "original_individuals": 2048,
+      "expected": "Consistent",
+      "source_axioms": 1536,
+      "saturation_iterations": 1025,
+      "branch_points": 512,
+      "alternatives_tried": 1024,
+      "support_axioms": []
+    },
+    {
+      "path": "late-unsat-512.ofn",
+      "sha256": "3eb812ed0f1e9caafa3fadef004a3f35d554f02f5d8b7f929b653e659daf010e",
+      "bytes": 41053,
+      "original_individuals": 512,
+      "expected": "Inconsistent",
+      "source_axioms": 385,
+      "saturation_iterations": 257,
+      "branch_points": 128,
+      "alternatives_tried": 256,
+      "support_axioms": [381, 382, 383, 384]
+    },
+    {
+      "path": "late-unsat-1024.ofn",
+      "sha256": "77188ed0cc41b09dceb8c8d49a06cfc5e4560f0d8d0532be7481c487f58625b6",
+      "bytes": 83166,
+      "original_individuals": 1024,
+      "expected": "Inconsistent",
+      "source_axioms": 769,
+      "saturation_iterations": 513,
+      "branch_points": 256,
+      "alternatives_tried": 512,
+      "support_axioms": [765, 766, 767, 768]
+    },
+    {
+      "path": "late-unsat-2048.ofn",
+      "sha256": "9e14bc104f13defd0a687beac1efb28e344cc9ae04d94df22cd237f5a11d9a84",
+      "bytes": 167390,
+      "original_individuals": 2048,
+      "expected": "Inconsistent",
+      "source_axioms": 1537,
+      "saturation_iterations": 1025,
+      "branch_points": 512,
+      "alternatives_tried": 1024,
+      "support_axioms": [1533, 1534, 1535, 1536]
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/equiv-data-properties-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/equiv-data-properties-clash>
+Declaration(DataProperty(:age))
+Declaration(DataProperty(:yearsAlive))
+Declaration(NamedIndividual(:alice))
+EquivalentDataProperties(:age :yearsAlive)
+FunctionalDataProperty(:age)
+DataPropertyAssertion(:yearsAlive :alice "30"^^xsd:integer)
+DataPropertyAssertion(:age :alice "31"^^xsd:integer)
+)

@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/data-property-domain-clash#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-domain-clash>
+Declaration(DataProperty(:age))
+Declaration(Class(:Person))
+Declaration(Class(:Building))
+Declaration(NamedIndividual(:tower))
+DataPropertyDomain(:age :Person)
+DisjointClasses(:Person :Building)
+ClassAssertion(:Building :tower)
+DataPropertyAssertion(:age :tower "100"^^xsd:integer)
+)

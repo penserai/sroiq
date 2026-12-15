@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/reflexive-named-individual#>)
+Ontology(<http://owl2-tests/reflexive-named-individual-conclusion>
+ObjectPropertyAssertion(:partOf :alice :alice)
+)

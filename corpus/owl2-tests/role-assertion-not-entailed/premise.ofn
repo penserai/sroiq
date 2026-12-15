@@ -1,0 +1,6 @@
+Prefix(:=<http://owl2-tests/role-assertion-not-entailed#>)
+Ontology(<http://owl2-tests/role-assertion-not-entailed>
+Declaration(ObjectProperty(:knows))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+)

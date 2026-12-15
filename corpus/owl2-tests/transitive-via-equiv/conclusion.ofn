@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/transitive-via-equiv#>)
+Ontology(<http://owl2-tests/transitive-via-equiv>
+ObjectPropertyAssertion(:S :a :c)
+)

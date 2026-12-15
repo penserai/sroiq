@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-in-property-chain#>)
+Ontology(<http://owl2-tests/inverse-in-property-chain>
+ObjectPropertyAssertion(:hasSibling :alice :bob)
+)

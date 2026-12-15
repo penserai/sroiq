@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/inverse-functional-equiv#>)
+Ontology(<http://owl2-tests/inverse-functional-equiv>
+Declaration(ObjectProperty(:hasFingerprint))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+Declaration(NamedIndividual(:print_42))
+InverseFunctionalObjectProperty(:hasFingerprint)
+ObjectPropertyAssertion(:hasFingerprint :alice :print_42)
+ObjectPropertyAssertion(:hasFingerprint :bob :print_42)
+)

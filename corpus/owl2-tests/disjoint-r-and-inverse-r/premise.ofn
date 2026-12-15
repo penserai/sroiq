@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/disjoint-r-and-inverse-r#>)
+Ontology(<http://owl2-tests/disjoint-r-and-inverse-r>
+Declaration(ObjectProperty(:before))
+Declaration(NamedIndividual(:t))
+DisjointObjectProperties(:before ObjectInverseOf(:before))
+ObjectPropertyAssertion(:before :t :t)
+)

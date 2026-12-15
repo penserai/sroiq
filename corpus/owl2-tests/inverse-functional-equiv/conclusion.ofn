@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-functional-equiv#>)
+Ontology(<http://owl2-tests/inverse-functional-equiv-conclusion>
+SameIndividual(:alice :bob)
+)

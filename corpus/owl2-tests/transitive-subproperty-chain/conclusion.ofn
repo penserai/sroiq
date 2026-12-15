@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/transitive-subproperty-chain#>)
+Ontology(<http://owl2-tests/transitive-subproperty-chain-conclusion>
+ObjectPropertyAssertion(:T :alice :bob)
+)

@@ -1,0 +1,10 @@
+Prefix(:=<urn:integer:large-alias:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ FunctionalDataProperty(:p)
+ DataPropertyRange(:p xsd:integer)
+ DataPropertyAssertion(:p :a "100000000000000000000000000000000000000000000000000"^^xsd:integer)
+ DataPropertyAssertion(:p :a "100000000000000000000000000000000000000000000000000.0"^^xsd:decimal)
+)

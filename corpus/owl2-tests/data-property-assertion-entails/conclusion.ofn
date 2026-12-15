@@ -1,0 +1,5 @@
+Prefix(:=<http://owl2-tests/data-property-assertion-entails#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/data-property-assertion-entails-conclusion>
+DataPropertyAssertion(:hasName :alice "Alice"^^xsd:string)
+)

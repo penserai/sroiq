@@ -1,0 +1,11 @@
+Prefix(:=<http://owl2-tests/transitive-symmetric-roundtrip#>)
+Ontology(<http://owl2-tests/transitive-symmetric-roundtrip>
+Declaration(ObjectProperty(:connectedTo))
+Declaration(NamedIndividual(:a))
+Declaration(NamedIndividual(:b))
+Declaration(NamedIndividual(:c))
+TransitiveObjectProperty(:connectedTo)
+SymmetricObjectProperty(:connectedTo)
+ObjectPropertyAssertion(:connectedTo :a :b)
+ObjectPropertyAssertion(:connectedTo :b :c)
+)

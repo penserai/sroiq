@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/intersection-disjoint-bottom#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/intersection-disjoint-bottom>
+Declaration(Class(:Cat))
+Declaration(Class(:Dog))
+Declaration(NamedIndividual(:fido))
+SubClassOf(ObjectIntersectionOf(:Cat :Dog) owl:Nothing)
+ClassAssertion(:Cat :fido)
+ClassAssertion(:Dog :fido)
+)

@@ -1,0 +1,10 @@
+Prefix(:=<http://owl2-tests/all-disjoint-three#>)
+Ontology(<http://owl2-tests/all-disjoint-three>
+Declaration(Class(:Mammal))
+Declaration(Class(:Bird))
+Declaration(Class(:Fish))
+Declaration(NamedIndividual(:nemo))
+DisjointClasses(:Mammal :Bird :Fish)
+ClassAssertion(:Mammal :nemo)
+ClassAssertion(:Fish :nemo)
+)

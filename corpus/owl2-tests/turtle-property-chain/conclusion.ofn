@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/turtle-property-chain#>)
+Ontology(<http://owl2-tests/turtle-property-chain-conclusion>
+ObjectPropertyAssertion(:hasUncle :alice :charlie)
+)

@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<Ontology xmlns="http://www.w3.org/2002/07/owl#">
+  <Declaration><Class IRI="http://owl2-tests/owlxml-subclass-entails#Person"/></Declaration>
+  <Declaration><Class IRI="http://owl2-tests/owlxml-subclass-entails#Mortal"/></Declaration>
+  <Declaration><NamedIndividual IRI="http://owl2-tests/owlxml-subclass-entails#alice"/></Declaration>
+  <SubClassOf>
+    <Class IRI="http://owl2-tests/owlxml-subclass-entails#Person"/>
+    <Class IRI="http://owl2-tests/owlxml-subclass-entails#Mortal"/>
+  </SubClassOf>
+  <ClassAssertion>
+    <Class IRI="http://owl2-tests/owlxml-subclass-entails#Person"/>
+    <NamedIndividual IRI="http://owl2-tests/owlxml-subclass-entails#alice"/>
+  </ClassAssertion>
+</Ontology>

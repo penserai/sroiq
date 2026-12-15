@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/disjoint-classes-entails-clash#>)
+Ontology(<http://owl2-tests/disjoint-classes-entails-clash>
+Declaration(Class(:Cat))
+Declaration(Class(:Dog))
+Declaration(Class(:Pet))
+SubClassOf(:Cat :Pet)
+SubClassOf(:Dog :Pet)
+DisjointClasses(:Cat :Dog)
+)

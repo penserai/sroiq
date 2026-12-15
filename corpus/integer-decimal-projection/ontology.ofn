@@ -1,0 +1,10 @@
+Prefix(:=<urn:integer:decimal-projection:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ ClassAssertion(DataMinCardinality(3 :p DataIntersectionOf(
+  xsd:integer
+  DatatypeRestriction(xsd:decimal xsd:minExclusive "-1.1"^^xsd:decimal xsd:maxExclusive "1.1"^^xsd:decimal)
+ )) :a)
+)

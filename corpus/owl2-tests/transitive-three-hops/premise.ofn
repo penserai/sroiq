@@ -1,0 +1,12 @@
+Prefix(:=<http://owl2-tests/transitive-three-hops#>)
+Ontology(<http://owl2-tests/transitive-three-hops>
+Declaration(ObjectProperty(:ancestorOf))
+Declaration(NamedIndividual(:adam))
+Declaration(NamedIndividual(:isaac))
+Declaration(NamedIndividual(:jacob))
+Declaration(NamedIndividual(:joseph))
+TransitiveObjectProperty(:ancestorOf)
+ObjectPropertyAssertion(:ancestorOf :adam :isaac)
+ObjectPropertyAssertion(:ancestorOf :isaac :jacob)
+ObjectPropertyAssertion(:ancestorOf :jacob :joseph)
+)

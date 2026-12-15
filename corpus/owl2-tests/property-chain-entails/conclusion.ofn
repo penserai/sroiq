@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/property-chain#>)
+Ontology(<http://owl2-tests/property-chain-conclusion>
+ObjectPropertyAssertion(:hasUncle :alice :charlie)
+)

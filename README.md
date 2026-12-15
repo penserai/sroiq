@@ -1,0 +1,97 @@
+# SROIQ
+
+A byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
+
+## Highlights
+
+- **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$)**: Hybrid architecture combining Horn-$\mathcal{SHIF}$ consequence saturation with multi-residue projection, $\mathcal{EL}$/RL/QL fast paths, full hypertableau expansion with anywhere blocking and NI-rule, and source-certified finite-model & population-cancellation refutation.
+- **Byte-deterministic**: Insertion-ordered `FxMap` / `BTreeSet` containers throughout (`std::collections::HashMap` denied via Clippy), verified by a 100× byte-identical determinism harness.
+- **Sub-millisecond localized incremental ABox reasoning**: Two-tier localized updates combining disjoint-union connected-component isolation and intra-component directed influence-cone isolation.
+- **Worst-case optimal SPARQL-OWL joins**: `RoleQueryIndex` two-sided sandwich indexing with Leapfrog Triejoin (WCOJ).
+- **Explainable & concurrent**: Proof DAG, minimal-justification extraction, locality-based $\bot$-modules, rayon-parallel classify/realize, cooperative cancellation, and `ReasonerSession` over `Arc<CompiledOntology>`.
+- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
+
+## Quick Start
+
+```rust
+use sroiq_io::ofn;
+use sroiq_tableau::ReasonerSession;
+
+let text = std::fs::read_to_string("ontology.ofn")?;
+let ontology = ofn::parse(&text).map_err(|errs| errs[0].clone())?;
+
+let session = ReasonerSession::from_ontology(ontology)?;
+let hierarchy = session.classify()?;
+
+for (sub, supers) in hierarchy.direct_supers_iter() {
+    println!("{sub:?} ⊑ {supers:?}");
+}
+```
+
+`Cargo.toml`:
+
+```toml
+[dependencies]
+sroiq-io      = { git = "https://github.com/penserai/sroiq" }
+sroiq-tableau = { git = "https://github.com/penserai/sroiq" }
+sroiq-syntax  = { git = "https://github.com/penserai/sroiq" }
+```
+
+## Workspace Layout
+
+| Crate               | Role |
+|---------------------|------|
+| `sroiq-syntax`      | AST: classes, properties, individuals, axioms, datatypes, IRI interner. |
+| `sroiq-normalize`   | NNF, structural transformation, clausifier (DL-clauses), absorption recogniser. |
+| `sroiq-rbox`        | Role hierarchy, simple-role analysis, role NFAs (Brzozowski-determinised). |
+| `sroiq-tableau`     | Hypertableau core, EL/RL/QL/Horn-SHIF fast paths, localized incremental ABox, RoleQueryIndex & WCOJ, proof certificates, services API. |
+| `sroiq-io`          | Parsers and emitters for OWL 2 Functional Syntax (OFN), OWL/XML, RDF/XML, and Turtle. |
+| `sroiq-conformance` | Differential conformance harness (HermiT & Openllet oracles), OWL 2 corpus runner, canonical-fact diff. |
+| `sroiq-bench`       | Criterion microbenchmarks, scale stress tests, incremental churn benches, and head-to-head runners vs. Konclude, HermiT, and ELK. |
+| `sroiq-planning`    | PDDL ↔ SROIQ atom mapping and `OracleSession` for inferred-fact preconditions. |
+
+The `sroiq-fuzz` crate lives outside the workspace in [`fuzz/`](./fuzz) for nightly `cargo-fuzz` targets.
+
+## Research Paper & Lean 4 Verification
+
+The preprint manuscript, compiled PDF, raw empirical benchmark datasets, SHA-256 manifest, and Lean 4 formalization live in [`paper/`](./paper/README.md):
+
+```bash
+# Machine-verify all 36 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
+cd paper/lean && ./verify.sh
+
+# Or inside the pinned Docker container
+cd paper/lean && ./verify.sh --docker
+
+# Verify cryptographic checksums
+cd paper && shasum -a 256 -c SHA256SUMS.txt
+```
+
+## Building & Testing
+
+Requires Rust `1.88` or newer (`edition = "2024"`):
+
+```bash
+# Build all crates
+cargo build --locked --workspace
+
+# Run full workspace test suite (unit, conformance, proptest, determinism)
+cargo test --locked --workspace --tests
+
+# Lint (enforces disallowed_types = "deny")
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+## Documentation
+
+- [`docs/USING.md`](./docs/USING.md) — library API, format support, CLI binaries, and worked examples.
+- [`docs/DEVELOPING.md`](./docs/DEVELOPING.md) — architecture, determinism conventions, tracing, and troubleshooting.
+- [`docs/TESTING.md`](./docs/TESTING.md) — test pyramid, conformance corpus, differential testing, and benchmarks.
+- [`docs/SCALE_AND_INCREMENTAL_ROADMAP.md`](./docs/SCALE_AND_INCREMENTAL_ROADMAP.md) — 4-phase engineering and formal-verification roadmap for high-scale materialization (FBF incremental RL, columnar CSR storage, stratified Datalog/SHACL/SPARQL 1.1, and Lean 4 proofs).
+- [`paper/README.md`](./paper/README.md) — arXiv preprint, Lean 4 proof verification, and empirical reproduction commands.
+
+## License
+
+Copyright (c) 2026 Renzo Sanchez-Silva. All rights reserved.
+
+Licensed under the Apache License, Version 2.0 (Apache-2.0) - see [LICENSE](LICENSE) for details.

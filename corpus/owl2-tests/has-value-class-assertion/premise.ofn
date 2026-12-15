@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/has-value-class-assertion#>)
+Ontology(<http://owl2-tests/has-value-class-assertion>
+Declaration(Class(:CanadianResident))
+Declaration(ObjectProperty(:livesIn))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:Canada))
+SubClassOf(:CanadianResident ObjectHasValue(:livesIn :Canada))
+ClassAssertion(:CanadianResident :alice)
+)

@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/existential-cycle-consistent#>)
+Ontology(<http://owl2-tests/existential-cycle-consistent>
+Declaration(Class(:Process))
+Declaration(ObjectProperty(:dependsOn))
+Declaration(NamedIndividual(:bootstrap))
+SubClassOf(:Process ObjectSomeValuesFrom(:dependsOn :Process))
+ClassAssertion(:Process :bootstrap)
+)

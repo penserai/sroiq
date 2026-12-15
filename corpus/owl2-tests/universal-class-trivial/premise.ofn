@@ -1,0 +1,7 @@
+Prefix(:=<http://owl2-tests/universal-class-trivial#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(<http://owl2-tests/universal-class-trivial>
+Declaration(Class(:Mortal))
+Declaration(NamedIndividual(:alice))
+SubClassOf(owl:Thing :Mortal)
+)

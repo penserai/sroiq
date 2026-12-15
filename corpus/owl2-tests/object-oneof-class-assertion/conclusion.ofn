@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/object-oneof-class-assertion#>)
+Ontology(<http://owl2-tests/object-oneof-class-assertion-conclusion>
+ClassAssertion(:Color :red)
+)

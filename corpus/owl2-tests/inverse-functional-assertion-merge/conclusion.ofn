@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-functional-assertion-merge#>)
+Ontology(<http://owl2-tests/inverse-functional-assertion-merge>
+SameIndividual(:alice :bob)
+)

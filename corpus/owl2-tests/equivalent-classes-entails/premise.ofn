@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/equivalent-classes-entails#>)
+Ontology(<http://owl2-tests/equivalent-classes-entails>
+Declaration(Class(:Person))
+Declaration(Class(:Human))
+Declaration(NamedIndividual(:alice))
+EquivalentClasses(:Person :Human)
+ClassAssertion(:Person :alice)
+)

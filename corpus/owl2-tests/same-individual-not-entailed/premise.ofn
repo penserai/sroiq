@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/same-individual-not-entailed#>)
+Ontology(<http://owl2-tests/same-individual-not-entailed>
+Declaration(Class(:Person))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+ClassAssertion(:Person :alice)
+ClassAssertion(:Person :bob)
+)

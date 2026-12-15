@@ -1,0 +1,8 @@
+Prefix(:=<http://owl2-tests/datatype-datetime-min#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(<http://owl2-tests/datatype-datetime-min>
+Declaration(DataProperty(:eventTime))
+Declaration(NamedIndividual(:event))
+DataPropertyRange(:eventTime DatatypeRestriction(xsd:dateTime xsd:minInclusive "2020-01-01T00:00:00Z"^^xsd:dateTime))
+DataPropertyAssertion(:eventTime :event "2019-06-15T12:00:00Z"^^xsd:dateTime)
+)

@@ -1,0 +1,5 @@
+engine,inference_mode,triples_loaded,load_materialize_ms,q1_student_rows,q1_student_ms,q2_busystudent_rows,q2_busystudent_ms,q3_deptchair_rows,q3_deptchair_ms,dl_completeness
+SROIQ (Rust),Full SROIQ(D) tableau,2011,719.0,160,0.4,14,0.2,5,0.2,100% Complete
+GraphDB Free 10.8.1 (Docker),owl2-rl-optimized,2011,1385.1,160,94.8,0,10.0,0,5.8,Incomplete (misses >=3 and EquivalentClasses)
+Virtuoso Open-Source 7 (Docker),rdfs_rule_set (DEFINE input:inference),2011,117.6,160,4.0,0,2.1,0,1.7,Incomplete (misses >=3 and EquivalentClasses)
+Virtuoso Open-Source 7 (Docker),SPARQL 1.1 default (no inference),2011,117.6,0,1.9,0,1.1,0,0.9,No inference

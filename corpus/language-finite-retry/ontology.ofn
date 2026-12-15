@@ -1,0 +1,8 @@
+Prefix(:=<urn:language-finite-retry:>)
+Ontology(
+ Declaration(DataProperty(:p))
+ Declaration(NamedIndividual(:a))
+ FunctionalDataProperty(:p)
+ ClassAssertion(DataSomeValuesFrom(:p DataOneOf("hello"@en "hello"@fr)) :a)
+ NegativeDataPropertyAssertion(:p :a "hello"@EN)
+)

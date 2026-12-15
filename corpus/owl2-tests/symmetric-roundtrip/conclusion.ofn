@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/symmetric-roundtrip#>)
+Ontology(<http://owl2-tests/symmetric-roundtrip-conclusion>
+ObjectPropertyAssertion(:knows :bob :alice)
+)

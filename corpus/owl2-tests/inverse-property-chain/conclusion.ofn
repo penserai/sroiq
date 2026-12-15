@@ -1,0 +1,4 @@
+Prefix(:=<http://owl2-tests/inverse-property-chain#>)
+Ontology(<http://owl2-tests/inverse-property-chain-conclusion>
+ObjectPropertyAssertion(:hasGrandparent :alice :granddad)
+)

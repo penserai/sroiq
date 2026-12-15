@@ -1,0 +1,9 @@
+Prefix(:=<http://owl2-tests/object-property-range-entails#>)
+Ontology(<http://owl2-tests/object-property-range-entails>
+Declaration(Class(:Person))
+Declaration(ObjectProperty(:hasParent))
+Declaration(NamedIndividual(:alice))
+Declaration(NamedIndividual(:bob))
+ObjectPropertyRange(:hasParent :Person)
+ObjectPropertyAssertion(:hasParent :alice :bob)
+)

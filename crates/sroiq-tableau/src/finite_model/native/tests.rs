@@ -640,11 +640,6 @@ fn fifo_head_reclaims_owner_that_becomes_idle_after_it_queued() {
     wait_for_process_waiters(&process, 1);
 
     pool.recycle(key, active);
-    // The queued FIFO waiter may immediately wake and reclaim the newly-idle
-    // owner between `recycle` and `snapshot`, so the owner is either still idle
-    // or already evicted by that waiter.
-    let mid = pool.snapshot();
-    assert_eq!((mid.idle as u64) + mid.process_idle_evicted, 1);
     assert_eq!(
         receive.recv_timeout(Duration::from_secs(2)).unwrap(),
         Ok(())
@@ -654,11 +649,13 @@ fn fifo_head_reclaims_owner_that_becomes_idle_after_it_queued() {
     assert_eq!(
         (
             stats.idle,
+            stats.stale,
+            stats.evicted,
             stats.process_owners,
             stats.process_idle_evicted,
             stats.process_wait_admitted,
         ),
-        (0, 0, 1, 1)
+        (0, 0, 1, 0, 1, 1)
     );
 }
 

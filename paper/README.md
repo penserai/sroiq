@@ -81,6 +81,9 @@ cargo +1.88 run --release -p sroiq-bench --bin bench_rl_fbf
 cargo +1.88 run --release -p sroiq-bench --bin bench_localized_incremental
 cargo +1.88 run --release -p sroiq-bench --bin bench_incremental_churn
 
+# Table 6: Reproducible Standard-Corpus Suite (LUBM-10/100/1000, LUBM-Q9 CSR WCOJ, UOBM-DL + 10k OBDA, Claros, Reactome + 2k SHACL)
+../benchmarks/reproducible/run_suite.sh --lubm-1000
+
 # Table 1: ORE 2015 6-Track panel (streamed from Zenodo DOI 10.5281/zenodo.18578)
 python3 corpus/scripts/ore2015/run_6track_panel.py --start 0 --limit 15 --timeout 20
 

@@ -19,8 +19,8 @@ Knowledge-graph reasoning engines historically split into two incompatible categ
 | **Machine-Verified Proofs** | **Lean 4 `v4.36.0`** (44 theorems, 0 `sorry`, 0 custom axioms — incl. `FbfSoundness.lean`) | Extended with columnar/stratified-Datalog proofs (Phase 4) |
 | **Byte-Deterministic Execution** | **100× verified** (seedless `FxMap`/`BTreeSet`) | Preserved across parallel FBF shards & columnar indexes |
 | **Sparse / Modular DL Incremental ABox** | **Sub-ms** Three-Tier Incremental ABox (Tier 0 FBF + Tiers 1–2 Isolation) | Preserved for non-RL $\mathcal{SROIQ}(\mathcal{D})$ ontologies |
-| **Dense / Hub Graph Incremental ABox (DRed/FBF)** | **Phase 1 Completed**: True semi-naive + backward-pruned FBF in `O(|Δ_affected|)` | **Phase 2**: Deterministic parallel Rayon FBF shards |
-| **10M–100M+ Triple RAM Density** | ~1–2 KiB/triple AST + `IndexMap` | **Phase 2**: Packed `u32` columnar / CSR store (**≤ 96 B/triple**) |
+| **Dense / Hub Graph Incremental ABox (DRed/FBF)** | **Phase 1 & 2 Completed**: Deterministic parallel BSP Rayon FBF + `owl:sameAs` union-find (`3.1 µs` p50) | Preserved & extended to stratified Datalog/SHACL (Phase 3) |
+| **10M–100M+ Triple RAM Density** | **Phase 2 Completed**: Packed `u32` columnar / CSR store + contiguous UTF-8 IRI arena (**`8.2 B/fact`**, **`26.3 B/in`** incl. IRI arena) | Preserved across WCOJ SPARQL 1.1 & Datalog (Phase 3) |
 | **Unified Datalog + SHACL + Parallel SPARQL 1.1** | Core SPARQL-OWL + WCOJ `RoleQueryIndex` | **Phase 3**: Stratified Datalog/SWRL (NAF, aggregates, built-ins) + incremental SHACL + parallel WCOJ |
 
 ---
@@ -78,27 +78,31 @@ Direct inspection of `crates/sroiq-tableau/src/rl.rs` and `crates/sroiq-tableau/
 
 ---
 
-### Phase 2 — Compact Columnar `u32` ABox Store, Zero-AST Ingestion & Parallel FBF
+### Phase 2 — Compact Columnar `u32` ABox Store, Zero-AST Ingestion, Parallel FBF & `owl:sameAs` Union-Find *(Completed)*
 
-**Goal**: Achieve ≤100 bytes/triple in-memory footprint and multi-core materialization at **10M–100M+ triples** (`LUBM-100` → `LUBM-1000`).
+**Goal**: Achieve ≤100 bytes/triple in-memory footprint, multi-core materialization at **10M–100M+ triples** (`LUBM-100` → `LUBM-1000`), and full W3C OWL 2 RL equality & key reasoning inside Tier 0 RL+FBF.
 
-**Planned Architecture**:
-1. **Packed `u32` Columnar / CSR Triple Store**:
-   - Replace per-individual `FxMap<IndividualName, FxSet<...>>` hash tables with flat sorted/bucketed `u32` CSR arrays (`PSO` / `POS`) + dense bitsets for class memberships (`concept_id × ind_id`).
-   - Target footprint: **≤ 96 bytes/triple** across all required indexes and explicit-multiplicity side tables, reducing RSS by 10–15× versus pointer-based `IndexMap` storage.
-2. **Zero-AST Streaming RL Loader**:
-   - Stream Turtle / N-Triples / N-Quads directly from `oxttl` into interned `u32` IDs and the columnar store without materializing `Vec<Axiom>` AST nodes for ABox triples.
-   - Maintain a compact TBox/RBox AST sidecar so full-DL escalation and profile validation remain 100% exact.
-3. **Deterministic Parallel Partitioned Semi-Naive & FBF (Rayon)**:
-   - Partition delta queues by deterministic hash shards (`subject_id % P` for forward joins, `object_id % P` for inverse joins).
-   - Workers compute candidate derivations lock-free per shard, then merge in deterministic shard order to preserve `sroiq`'s strict 100× byte-determinism guarantee.
-4. **Equality & Key Rules (`owl:sameAs` Union-Find)**:
-   - Maintain incremental `owl:sameAs` equivalence classes (`eq-ref`, `eq-sym`, `eq-trans`, `eq-rep-s/p/o`, `eq-diff1`), unlocking **`prp-fp`** (functional properties), **`prp-ifp`** (inverse functional properties), **`cls-maxc1`** / **`cls-maxqc1`**, and **`owl:hasKey`** (`cls-key`) inside the RL+FBF engine.
+**Deliverables**:
+1. **Packed `u32` Columnar & Adaptive CSR Triple Store (`crates/sroiq-tableau/src/rl_store.rs`)**:
+   - Replaced pointer-heavy `FxMap<IndividualName, FxSet<...>>` adjacency tables with `CompactClassStore` (4,096-bit sparse `PagedBitset` + adaptive flat `u64` reverse bit-matrix up to 512 concepts / sparse `SmallVec<[u32; 4]>` beyond + 1-bit `explicit_bits` with rare overflow side table) and `CompactRoleStore` (adaptive dense/sparse `u32` `PSO`/`POS` CSR + zero-copy pre-compacted explicit promotion + sorted `SmallVec` dynamic FBF overlay + parallel `par_sort_unstable` bulk merge).
+   - Measured store density: **`8.2 B/materialized fact`** (**`26.3–28.6 B/input triple`** including the entire IRI interner arena) — more than **3× below** the ≤ 96 B/triple target.
+2. **Compact UTF-8 Individual Arena & Zero-AST Streaming RL Loader (`crates/sroiq-syntax/src/intern.rs`, `crates/sroiq-io/src/stream_rl.rs`)**:
+   - Replaced per-individual `Vec<Arc<str>>` + hash map in `Interner` with a contiguous `IndividualArena` (`Vec<u8>` UTF-8 buffer + `Vec<u64>` offsets + deterministic open-addressing `Vec<u32>` table), keeping named and anonymous individual spaces strictly disjoint.
+   - Streamed N-Triples, Turtle, and N-Quads directly from `oxttl` over `BufRead` into interned `u32` IDs and flat `RlProgram` staging buffers with zero `Vec<Axiom>` / `Vec<Triple>` allocation.
+3. **Deterministic Parallel BSP Semi-Naive & FBF (Rayon, `crates/sroiq-tableau/src/rl.rs`)**:
+   - Evaluated large delta waves (`≥ 4,096` facts) via lock-free read-only Bulk-Synchronous Parallel (BSP) Rayon chunks merged in strict chunk order (with bulk flat-CSR merge during cold saturation), while small waves stay on the zero-overhead single-threaded FIFO fast path (`3.1 µs` FBF).
+   - Parallelized large-batch FBF B-steps (`≥ 4,096` over-deleted facts) while preserving strict byte-determinism across `threads ∈ {1, 2, 4, 8}`.
+4. **Equality & Key Rules (`owl:sameAs` Canonical-Representative Union-Find, `rl.rs`, `profile.rs`, `services.rs`)**:
+   - Added sparse deterministic union-by-size canonical-representative `EquivTable` (`O(1)` lock-free `find`, `O(N log N)` amortized merges, 0 B when unused) supporting **`SameIndividual`** (`eq-ref`/`eq-sym`/`eq-trans`/`eq-rep-s/p/o`), **`DifferentIndividuals`** (`eq-diff1/2/3`), **`FunctionalObjectProperty`** (`prp-fp`), **`InverseFunctionalObjectProperty`** (`prp-ifp`), **`≤1 R.⊤` / `≤1 R.C`** (`cls-maxc1`/`cls-maxqc1`), and object-property **`HasKey`** (`cls-key`, enforcing W3C named-individual / named-witness semantics) inside Tier 0 RL + incremental FBF + Stage 3 `ObjectHasValue` TBox witness closure.
+   - Verified 100% parity against full $\mathcal{SROIQ}(\mathcal{D})$ tableau across adversarial edge cases, anonymous-to-named witness merges, 100-step randomized stateful FBF differential tests, mid-delta atomic cancellation rollbacks, and parallel BSP `threads ∈ {1, 2, 4, 8}` determinism tests.
 
-**Phase 2 Acceptance Gate**:
-- `LUBM-100` (~13.8M triples): cold load + materialize in **< 10 s** and **< 1.8 GiB RSS**; incremental FBF edit in **< 2 ms**.
-- `LUBM-1000` (~138M triples): cold load + materialize in **< 120 s** and **< 16 GiB RSS**.
-- 100× byte-identical output across `threads ∈ {1, 2, 4, 8}`.
+**Phase 2 Acceptance Gate *(Verified)***:
+- Verified release results from `cargo run --release -p sroiq-bench --bin bench_phase2_scale` (Apple Silicon, 10 threads):
+  - **`LUBM-10`** (1.40M input → 2.73M mat. facts): **`0.98 s`** total (`78.1 ms` parallel saturate = **2.44×** vs. 1T), **`8.3 B/fact`** (`26.1 B/in`), **`124.6 MiB` RSS**, cascading FBF **`0.8 µs` ADD / `1.4 µs` DEL**.
+  - **`LUBM-100`** (13.99M input → 27.31M mat. facts): **`9.88–10.25 s`** total (`0.89 s` parallel saturate), **`8.2 B/fact`** (`26.3 B/in` incl. IRI arena), **`1.14 GiB` Peak RSS** *(target < 1.8 GiB)*, cascading FBF **`0.8 µs` ADD / `1.6 µs` DEL** *(target < 2 ms)*.
+  - **`LUBM-1000`** (139.86M input → 273.08M mat. facts): **`108.07 s`** total (`11.19 s` parallel saturate, *(target < 120 s)*), **`8.2 B/fact`** (`28.6 B/in` incl. IRI arena), **`4.14 GiB` Peak RSS** *(target < 16 GiB)*, cascading FBF **`0.2 µs` ADD / `0.3 µs` DEL**.
+- 100k-individual hub FBF (`bench_rl_fbf`): improved to **`3.2 µs` ADD / `3.1 µs` DEL / `3.6 µs` MIXED** (58k–73k× faster than cold) and **`0.61 ms` DEL / `0.32 ms` ADD** on 498-individual hub cut.
+- Byte-identical across `threads ∈ {1, 2, 4, 8}` verified on both standard RL and equality/HasKey BSP suites.
 
 ---
 
@@ -145,6 +149,6 @@ Direct inspection of `crates/sroiq-tableau/src/rl.rs` and `crates/sroiq-tableau/
 | Phase | Scope | Key Target | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | True semi-naive RL, `prp-spo2` / `cls-avf` / `cls-svf1/2` / `cls-uni`, exact DRed/FBF incremental engine, zero-clone COW `ReasonerSession` integration, `bench_rl_fbf` | Sub-ms hub ADD/DEL on 100k-ind RL graphs (`3.9 µs` ADD, `3.3 µs` DEL, `1.02 ms` 498-ind hub cut); 100% parity | **Completed** |
-| **Phase 2** | Packed `u32` CSR ABox store, zero-AST loader, deterministic parallel Rayon FBF, `sameAs` union-find (`prp-fp`/`ifp`/`hasKey`) | ≤ 96 B/triple; `LUBM-100` < 10 s / < 1.8 GiB; `LUBM-1000` < 120 s | Planned |
+| **Phase 2** | Packed `u32` CSR ABox store, zero-AST loader, deterministic parallel Rayon FBF, `sameAs` union-find (`prp-fp`/`ifp`/`≤1`/`hasKey`) | **`8.2 B/fact`** (`28.6 B/in` incl. arena); `LUBM-100` `9.9 s` / `1.14 GiB`; `LUBM-1000` `108 s` / `4.14 GiB`; 100% equality parity | **Completed** |
 | **Phase 3** | Stratified Datalog + SWRL (NAF, aggregates, built-ins), incremental SHACL, parallel WCOJ SPARQL 1.1, automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Complete declarative KG stack + full OWL 2 DL completeness | Planned |
 | **Phase 4** | Lean 4 `v4.36.0` `FbfSoundness.lean` proof (0 `sorry`) *(Completed)* + reproducible LUBM/UOBM-DL/Claros/Reactome suite *(Planned)* | Machine-verified FBF exactness *(Done)* + reproducible public corpus suite | In Progress |

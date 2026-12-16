@@ -60,6 +60,7 @@ pub mod pseudo_model;
 pub mod ql;
 pub mod reasoner;
 pub mod rl;
+pub mod rl_store;
 pub mod rules;
 pub mod services;
 pub mod shif;

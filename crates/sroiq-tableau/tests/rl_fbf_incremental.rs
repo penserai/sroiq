@@ -1094,16 +1094,17 @@ fn adversarial_inconsistent_rl_and_ql_classify_all_concepts_unsat_matches_sroiq_
         assert!(h_rec.direct_subsumptions.contains(&(c, d)));
     }
 
-    // 2. Inconsistent OWL 2 QL ontology (QL-only via DifferentIndividuals + DisjointClasses clash).
+    // 2. Inconsistent OWL 2 QL ontology (QL-only via inverse ObjectPropertyAssertion + DisjointClasses clash).
     {
         let mut ont = Ontology::new();
         let a = ont.interner_mut().intern_concept("A");
         let b = ont.interner_mut().intern_concept("B");
         let c = ont.interner_mut().intern_concept("C");
         let d = ont.interner_mut().intern_concept("D");
+        let r = ont.interner_mut().intern_role("ql_only_rel");
         let x = ont.interner_mut().intern_individual("x");
         let y = ont.interner_mut().intern_individual("y");
-        ont.add_axiom(Axiom::DifferentIndividuals(vec![x, y]));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Inverse(r), x, y));
         ont.add_axiom(Axiom::SubClassOf(Concept::named(c), Concept::named(d)));
         ont.add_axiom(Axiom::DisjointClasses(vec![
             Concept::named(a),
@@ -1186,4 +1187,703 @@ fn adversarial_sliding_window_overlay_cancellation_fast_path_exact() {
     );
     assert_eq!(session.realize().unwrap().assertions, expected_assertions);
     assert_eq!(session.check_consistency(), Consistency::Consistent);
+}
+
+#[test]
+fn parallel_bsp_fbf_byte_identical_across_thread_counts_1_2_4_8() {
+    // 6,000-individual graph (> PARALLEL_WAVE_THRESHOLD = 4,096) exercising
+    // property chains, inverse, transitive, domain, range, cls-avf, cls-svf1,
+    // and large batch FBF deletions/additions (> PARALLEL_BSTEP_THRESHOLD).
+    let mut ont = Ontology::new();
+    let worker = ont.interner_mut().intern_concept("Worker");
+    let employee = ont.interner_mut().intern_concept("Employee");
+    let dept = ont.interner_mut().intern_concept("Department");
+    let org = ont.interner_mut().intern_concept("Organization");
+    let active = ont.interner_mut().intern_concept("Active");
+    let senior = ont.interner_mut().intern_concept("Senior");
+    let works_in = ont.interner_mut().intern_role("worksIn");
+    let part_of = ont.interner_mut().intern_role("partOf");
+    let member_of = ont.interner_mut().intern_role("memberOf");
+    let has_member = ont.interner_mut().intern_role("hasMember");
+
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(worker),
+        Concept::named(employee),
+    ));
+    ont.add_axiom(Axiom::ObjectPropertyDomain(
+        Role::Atomic(works_in),
+        Concept::named(worker),
+    ));
+    ont.add_axiom(Axiom::ObjectPropertyRange(
+        Role::Atomic(works_in),
+        Concept::named(dept),
+    ));
+    ont.add_axiom(Axiom::SubObjectPropertyOf(
+        SubRoleExpression::Chain(vec![Role::Atomic(works_in), Role::Atomic(part_of)]),
+        Role::Atomic(member_of),
+    ));
+    ont.add_axiom(Axiom::InverseObjectProperties(
+        Role::Atomic(member_of),
+        Role::Atomic(has_member),
+    ));
+    ont.add_axiom(Axiom::TransitiveObjectProperty(Role::Atomic(part_of)));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(worker),
+        Concept::forall(Role::Atomic(works_in), Concept::named(active)),
+    ));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::exists(Role::Atomic(works_in), Concept::named(dept)),
+        Concept::named(senior),
+    ));
+    ont.add_axiom(Axiom::ObjectPropertyRange(
+        Role::Atomic(part_of),
+        Concept::named(org),
+    ));
+
+    let hub = ont.interner_mut().intern_individual("univ0");
+    let mut depts = Vec::with_capacity(20);
+    for d in 0..20 {
+        let ind = ont.interner_mut().intern_individual(&format!("dept_{d}"));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(part_of),
+            ind,
+            hub,
+        ));
+        depts.push(ind);
+    }
+    let mut edges = Vec::with_capacity(6000);
+    for i in 0..6000 {
+        let u = ont.interner_mut().intern_individual(&format!("u_{i}"));
+        let d = depts[i % depts.len()];
+        let ax = Axiom::ObjectPropertyAssertion(Role::Atomic(works_in), u, d);
+        ont.add_axiom(ax.clone());
+        edges.push(ax);
+    }
+
+    let del_batch: Vec<Axiom> = edges.iter().take(2500).cloned().collect();
+    let add_batch: Vec<Axiom> = edges.iter().take(1000).cloned().collect();
+
+    let run_with_threads = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut prog = RlProgram::from_ontology(&ont).unwrap();
+            prog.saturate();
+            let cold_cls = prog.class_membership_btree();
+            let cold_role = prog.role_assertions_btree();
+            let del_out = prog.apply_delta(&[], &del_batch);
+            let post_del_cls = prog.class_membership_btree();
+            let post_del_role = prog.role_assertions_btree();
+            let add_out = prog.apply_delta(&add_batch, &[]);
+            let post_add_cls = prog.class_membership_btree();
+            let post_add_role = prog.role_assertions_btree();
+            (
+                cold_cls,
+                cold_role,
+                del_out.net_removed_class.len(),
+                post_del_cls,
+                post_del_role,
+                add_out.net_added_class.len(),
+                post_add_cls,
+                post_add_role,
+            )
+        })
+    };
+
+    let baseline = run_with_threads(1);
+    for threads in [2, 4, 8] {
+        let got = run_with_threads(threads);
+        assert_eq!(
+            got, baseline,
+            "parallel BSP FBF diverged between 1 thread and {threads} threads"
+        );
+    }
+}
+
+#[test]
+fn pillar2_4_equality_and_key_rules_match_full_sroiq_oracle() {
+    // 1. Functional, InverseFunctional, <=1 R.D (cls-maxqc1), HasKey (composite +
+    //    inverse + anonymous witness rules), SameIndividual, and DifferentIndividuals.
+    {
+        let mut ont = Ontology::new();
+        let person = ont.interner_mut().intern_concept("Person");
+        let vip = ont.interner_mut().intern_concept("VIP");
+        let reviewer = ont.interner_mut().intern_concept("Reviewer");
+        let badge = ont.interner_mut().intern_concept("Badge");
+        let tag = ont.interner_mut().intern_concept("Tag");
+        let citizen = ont.interner_mut().intern_concept("Citizen");
+        let special = ont.interner_mut().intern_concept("Special");
+        let has_boss = ont.interner_mut().intern_role("hasBoss");
+        let has_ssn = ont.interner_mut().intern_role("hasSsn");
+        let has_item = ont.interner_mut().intern_role("hasItem");
+        let k1 = ont.interner_mut().intern_role("k1");
+        let k2 = ont.interner_mut().intern_role("k2");
+        let inv_key = ont.interner_mut().intern_role("invKey");
+        let sub_k1 = ont.interner_mut().intern_role("subK1");
+
+        // prp-fp: Functional(hasBoss)
+        ont.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(has_boss)));
+        // prp-ifp: InverseFunctional(hasSsn)
+        ont.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(
+            has_ssn,
+        )));
+        // cls-maxqc1: Reviewer ⊑ <=1 hasItem.Badge
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(reviewer),
+            Concept::at_most(1, Role::Atomic(has_item), Concept::named(badge)),
+        ));
+        // cls-key (composite with sub-property): HasKey(Citizen, [k1, k2], [])
+        ont.add_axiom(Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(sub_k1)),
+            Role::Atomic(k1),
+        ));
+        ont.add_axiom(Axiom::HasKey(
+            Concept::named(citizen),
+            vec![Role::Atomic(k1), Role::Atomic(k2)],
+            vec![],
+        ));
+        // cls-key (inverse role): HasKey(Special, [invKey^-], [])
+        ont.add_axiom(Axiom::HasKey(
+            Concept::named(special),
+            vec![Role::Inverse(inv_key)],
+            vec![],
+        ));
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(vip),
+            Concept::named(person),
+        ));
+
+        let alice = ont.interner_mut().intern_individual("alice");
+        let boss1 = ont.interner_mut().intern_individual("boss1");
+        let boss2 = ont.interner_mut().intern_individual("boss2");
+        let ssn1 = ont.interner_mut().intern_individual("ssn1");
+        let p1 = ont.interner_mut().intern_individual("p1");
+        let p2 = ont.interner_mut().intern_individual("p2");
+        let rev = ont.interner_mut().intern_individual("rev");
+        let b1 = ont.interner_mut().intern_individual("b1");
+        let b2 = ont.interner_mut().intern_individual("b2");
+        let t_other = ont.interner_mut().intern_individual("t_other");
+        let c1 = ont.interner_mut().intern_individual("c1");
+        let c2 = ont.interner_mut().intern_individual("c2");
+        let c3 = ont.interner_mut().intern_individual("c3");
+        let w1 = ont.interner_mut().intern_individual("w1");
+        let w2 = ont.interner_mut().intern_individual("w2");
+        let sp1 = ont.interner_mut().intern_individual("sp1");
+        let sp2 = ont.interner_mut().intern_individual("sp2");
+        let inv_w = ont.interner_mut().intern_individual("inv_w");
+        let anon_w = ont.interner_mut().intern_anonymous_individual();
+        let c_anon1 = ont.interner_mut().intern_individual("c_anon1");
+        let c_anon2 = ont.interner_mut().intern_individual("c_anon2");
+
+        // Functional merges boss1 = boss2; VIP(boss1) transfers to boss2.
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_boss),
+            alice,
+            boss1,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_boss),
+            alice,
+            boss2,
+        ));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(vip), boss1));
+
+        // InverseFunctional merges p1 = p2; Person(p2) transfers to p1.
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_ssn),
+            p1,
+            ssn1,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_ssn),
+            p2,
+            ssn1,
+        ));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(person), p2));
+
+        // <=1 hasItem.Badge merges b1 = b2 (both Badge), NOT t_other (Tag only).
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(reviewer), rev));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_item),
+            rev,
+            b1,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_item),
+            rev,
+            b2,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(has_item),
+            rev,
+            t_other,
+        ));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(badge), b1));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(badge), b2));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(vip), b1));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(tag), t_other));
+
+        // Composite HasKey: c1 and c2 share BOTH k1 (via subK1!) and k2 -> merge!
+        // c3 only shares k1 -> MUST NOT merge!
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), c1));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), c2));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), c3));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(sub_k1),
+            c1,
+            w1,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(k1), c2, w1));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(k1), c3, w1));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(k2), c1, w2));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(k2), c2, w2));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(vip), c1));
+
+        // Inverse-role HasKey: invKey(inv_w, sp1) and invKey(inv_w, sp2) -> sp1 = sp2!
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(special), sp1));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(special), sp2));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(inv_key),
+            inv_w,
+            sp1,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(inv_key),
+            inv_w,
+            sp2,
+        ));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(vip), sp1));
+
+        // Anonymous witness MUST NOT trigger HasKey until merged with a named individual.
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), c_anon1));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), c_anon2));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(k1),
+            c_anon1,
+            anon_w,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(k1),
+            c_anon2,
+            anon_w,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(k2),
+            c_anon1,
+            w2,
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(k2),
+            c_anon2,
+            w2,
+        ));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(vip), c_anon1));
+
+        assert!(rl::classify_supported(&ont));
+        let mut prog = RlProgram::from_ontology(&ont).unwrap();
+        prog.saturate();
+        assert!(!prog.is_inconsistent());
+        assert!(prog.are_same_individual(boss1, boss2));
+        assert!(prog.are_same_individual(p1, p2));
+        assert!(prog.are_same_individual(b1, b2));
+        assert!(!prog.are_same_individual(b1, t_other));
+        assert!(prog.are_same_individual(c1, c2));
+        assert!(!prog.are_same_individual(c1, c3));
+        assert!(prog.are_same_individual(sp1, sp2));
+        assert!(
+            !prog.are_same_individual(c_anon1, c_anon2),
+            "exclusively anonymous witness must not trigger HasKey"
+        );
+
+        let h = prog.classify_now(ont.interner().concept_count());
+        let r = prog.realize_now(&h, ont.interner().concept_count());
+        assert_hierarchy_matches_oracle("pillar2.4-equality-rich", &ont, &h);
+        assert_realization_matches_oracle("pillar2.4-equality-rich", &ont, &r);
+
+        // Now merge `anon_w` with a named individual -> HasKey MUST fire!
+        let named_z = ont.interner_mut().intern_individual("named_z");
+        let same_ax = Axiom::SameIndividual(vec![anon_w, named_z]);
+        ont.add_axiom(same_ax.clone());
+        let mut prog2 = RlProgram::from_ontology(&ont).unwrap();
+        prog2.saturate();
+        assert!(
+            prog2.are_same_individual(c_anon1, c_anon2),
+            "merging anonymous witness with named individual must trigger HasKey"
+        );
+        let h2 = prog2.classify_now(ont.interner().concept_count());
+        let r2 = prog2.realize_now(&h2, ont.interner().concept_count());
+        assert_realization_matches_oracle("pillar2.4-anon-to-named-key", &ont, &r2);
+    }
+
+    // 2. Duplicate individual in DifferentIndividuals([a, a]) -> immediate clash!
+    {
+        let mut ont = Ontology::new();
+        let a = ont.interner_mut().intern_concept("A");
+        let x = ont.interner_mut().intern_individual("x");
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(a), x));
+        ont.add_axiom(Axiom::DifferentIndividuals(vec![x, x]));
+        assert!(rl::classify_supported(&ont));
+        let mut prog = RlProgram::from_ontology(&ont).unwrap();
+        prog.saturate();
+        assert!(prog.is_inconsistent());
+        let h = prog.classify_now(ont.interner().concept_count());
+        let r = prog.realize_now(&h, ont.interner().concept_count());
+        assert_hierarchy_matches_oracle("pillar2.4-self-diff-clash", &ont, &h);
+        assert_realization_matches_oracle("pillar2.4-self-diff-clash", &ont, &r);
+    }
+
+    // 3. Stage 3 ObjectHasValue TBox witness closure interacting with Functional,
+    //    InverseFunctional, SameIndividual, and DifferentIndividuals!
+    {
+        let mut ont = Ontology::new();
+        let c_unsat = ont.interner_mut().intern_concept("CUnsat");
+        let d_sub = ont.interner_mut().intern_concept("DSub");
+        let vip = ont.interner_mut().intern_concept("VIP");
+        let eq_a = ont.interner_mut().intern_concept("EqA");
+        let eq_b = ont.interner_mut().intern_concept("EqB");
+        let r_fp = ont.interner_mut().intern_role("rFp");
+        let r_ifp = ont.interner_mut().intern_role("rIfp");
+        let r_hv = ont.interner_mut().intern_role("rHv");
+        let n1 = ont.interner_mut().intern_individual("n1");
+        let n2 = ont.interner_mut().intern_individual("n2");
+        let bob = ont.interner_mut().intern_individual("bob");
+        let k_a = ont.interner_mut().intern_individual("kA");
+        let k_b = ont.interner_mut().intern_individual("kB");
+
+        // CUnsat ⊑ ∃rFp.{n1} ⊓ ∃rFp.{n2}, Functional(rFp), n1 != n2 => CUnsat ⊑ ⊥!
+        ont.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(r_fp)));
+        ont.add_axiom(Axiom::DifferentIndividuals(vec![n1, n2]));
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(c_unsat),
+            Concept::exists(Role::Atomic(r_fp), Concept::nominal(n1)),
+        ));
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(c_unsat),
+            Concept::exists(Role::Atomic(r_fp), Concept::nominal(n2)),
+        ));
+
+        // DSub ⊑ ∃rIfp.{n1}, InverseFunctional(rIfp), rIfp(bob, n1), VIP(bob) => DSub ⊑ VIP!
+        ont.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(r_ifp)));
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(d_sub),
+            Concept::exists(Role::Atomic(r_ifp), Concept::nominal(n1)),
+        ));
+        ont.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Atomic(r_ifp),
+            bob,
+            n1,
+        ));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(vip), bob));
+
+        // EqA ≡ ∃rHv.{kA}, EqB ≡ ∃rHv.{kB}, SameIndividual(kA, kB) => EqA ≡ EqB!
+        ont.add_axiom(Axiom::SameIndividual(vec![k_a, k_b]));
+        ont.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::named(eq_a),
+            Concept::exists(Role::Atomic(r_hv), Concept::nominal(k_a)),
+        ]));
+        ont.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::named(eq_b),
+            Concept::exists(Role::Atomic(r_hv), Concept::nominal(k_b)),
+        ]));
+
+        assert!(rl::classify_supported(&ont));
+        let mut prog = RlProgram::from_ontology(&ont).unwrap();
+        prog.saturate();
+        assert!(!prog.is_inconsistent());
+        let h = prog.classify_now(ont.interner().concept_count());
+        let r = prog.realize_now(&h, ont.interner().concept_count());
+        assert!(h.unsatisfiable.contains(&c_unsat));
+        assert_hierarchy_matches_oracle("pillar2.4-hv-equality-tbox", &ont, &h);
+        assert_realization_matches_oracle("pillar2.4-hv-equality-tbox", &ont, &r);
+    }
+
+    // 4. Empty-key HasKey(SingletonClass, [], []) merges all named members.
+    {
+        let mut ont = Ontology::new();
+        let sc = ont.interner_mut().intern_concept("SingletonClass");
+        let tag = ont.interner_mut().intern_concept("Tag");
+        let a = ont.interner_mut().intern_individual("a");
+        let b = ont.interner_mut().intern_individual("b");
+        let anon = ont.interner_mut().intern_anonymous_individual();
+        ont.add_axiom(Axiom::HasKey(Concept::named(sc), vec![], vec![]));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(sc), a));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(sc), b));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(sc), anon));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(tag), a));
+        assert!(rl::classify_supported(&ont));
+        let mut prog = RlProgram::from_ontology(&ont).unwrap();
+        prog.saturate();
+        assert!(prog.are_same_individual(a, b));
+        assert!(!prog.are_same_individual(a, anon));
+        let h = prog.classify_now(ont.interner().concept_count());
+        let r = prog.realize_now(&h, ont.interner().concept_count());
+        assert_hierarchy_matches_oracle("pillar2.4-empty-haskey", &ont, &h);
+        assert_realization_matches_oracle("pillar2.4-empty-haskey", &ont, &r);
+    }
+}
+
+#[test]
+fn randomized_stateful_equality_fbf_differential_parity_100_steps() {
+    let mut base_tbox = Ontology::new();
+    let person = base_tbox.interner_mut().intern_concept("Person");
+    let worker = base_tbox.interner_mut().intern_concept("Worker");
+    let manager = base_tbox.interner_mut().intern_concept("Manager");
+    let badge = base_tbox.interner_mut().intern_concept("Badge");
+    let citizen = base_tbox.interner_mut().intern_concept("Citizen");
+    let alien = base_tbox.interner_mut().intern_concept("Alien");
+    let vip = base_tbox.interner_mut().intern_concept("VIP");
+
+    let reports_to = base_tbox.interner_mut().intern_role("reportsTo");
+    let has_ssn = base_tbox.interner_mut().intern_role("hasSsn");
+    let has_badge = base_tbox.interner_mut().intern_role("hasBadge");
+    let k1 = base_tbox.interner_mut().intern_role("k1");
+    let k2 = base_tbox.interner_mut().intern_role("k2");
+    let enemy_of = base_tbox.interner_mut().intern_role("enemyOf");
+
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::named(worker),
+        Concept::named(person),
+    ));
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::named(manager),
+        Concept::named(worker),
+    ));
+    base_tbox.add_axiom(Axiom::DisjointClasses(vec![
+        Concept::named(person),
+        Concept::named(alien),
+    ]));
+    base_tbox.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(reports_to)));
+    base_tbox.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(
+        has_ssn,
+    )));
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::named(worker),
+        Concept::at_most(1, Role::Atomic(has_badge), Concept::named(badge)),
+    ));
+    base_tbox.add_axiom(Axiom::HasKey(
+        Concept::named(citizen),
+        vec![Role::Atomic(k1), Role::Atomic(k2)],
+        vec![],
+    ));
+    base_tbox.add_axiom(Axiom::IrreflexiveObjectProperty(Role::Atomic(enemy_of)));
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::named(manager),
+        Concept::forall(Role::Atomic(reports_to), Concept::named(vip)),
+    ));
+    base_tbox.add_axiom(Axiom::ObjectPropertyDomain(
+        Role::Atomic(reports_to),
+        Concept::named(worker),
+    ));
+
+    let mut inds = Vec::new();
+    for i in 0..8 {
+        inds.push(base_tbox.interner_mut().intern_individual(&format!("n{i}")));
+    }
+    // Include 2 anonymous blank nodes to test anon/named HasKey & realization parity!
+    inds.push(base_tbox.interner_mut().intern_anonymous_individual());
+    inds.push(base_tbox.interner_mut().intern_anonymous_individual());
+
+    let classes = [person, worker, manager, badge, citizen, alien, vip];
+    let roles = [reports_to, has_ssn, has_badge, k1, k2, enemy_of];
+
+    assert!(rl::realize_supported(&base_tbox));
+
+    let mut session = ReasonerSession::from_ontology(base_tbox.clone()).unwrap();
+    let _ = session.realize().unwrap();
+    let mut live_abox: Vec<Axiom> = Vec::new();
+    let mut seed: u64 = 0x5A17_E041_1724_9001;
+    let mut next_rand = || -> usize {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+
+    for step in 0..100 {
+        let mut adds = Vec::new();
+        let mut removes = Vec::new();
+
+        // Add 1-3 random assertions (class, role, SameIndividual, or DifferentIndividuals).
+        let n_add = (next_rand() % 3) + 1;
+        for _ in 0..n_add {
+            let kind = next_rand() % 10;
+            let ax = if kind < 4 {
+                let c = classes[next_rand() % classes.len()];
+                let a = inds[next_rand() % inds.len()];
+                Axiom::ClassAssertion(Concept::named(c), a)
+            } else if kind < 8 {
+                let r = roles[next_rand() % roles.len()];
+                let a = inds[next_rand() % inds.len()];
+                let b = inds[next_rand() % inds.len()];
+                Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b)
+            } else if kind == 8 {
+                let a = inds[next_rand() % inds.len()];
+                let b = inds[next_rand() % inds.len()];
+                if next_rand() % 3 == 0 {
+                    let c = inds[next_rand() % inds.len()];
+                    Axiom::SameIndividual(vec![a, b, c])
+                } else {
+                    Axiom::SameIndividual(vec![a, b])
+                }
+            } else {
+                let a = inds[next_rand() % inds.len()];
+                let b = inds[next_rand() % inds.len()];
+                Axiom::DifferentIndividuals(vec![a, b])
+            };
+            adds.push(ax);
+        }
+
+        // Remove 0-2 existing assertions to test un-merging, clash recovery, and duplicates.
+        if !live_abox.is_empty() && (next_rand() % 5) < 4 {
+            let n_rem = ((next_rand() % 2) + 1).min(live_abox.len());
+            for _ in 0..n_rem {
+                let idx = next_rand() % live_abox.len();
+                removes.push(live_abox[idx].clone());
+            }
+        }
+
+        let delta = AboxDelta {
+            adds: adds.clone(),
+            removes: removes.clone(),
+        };
+
+        // Every 15th step, test pre-cancelled delta rollback before committing!
+        if step % 15 == 7 {
+            let before_real = session.realize().unwrap().assertions;
+            let before_cons = session.check_consistency();
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            assert!(
+                matches!(
+                    session.apply_abox_delta_with_cancel(&delta, &cancel),
+                    Err(ReasonerError::Cancelled)
+                ),
+                "step {step}: cancelled equality delta must return Cancelled"
+            );
+            assert_eq!(
+                session.realize().unwrap().assertions,
+                before_real,
+                "step {step}: cancelled equality delta must preserve realization"
+            );
+            assert_eq!(
+                session.check_consistency(),
+                before_cons,
+                "step {step}: cancelled equality delta must preserve consistency"
+            );
+        }
+
+        let _ = session.apply_abox_delta(&delta).unwrap();
+        for ax in &removes {
+            if let Some(pos) = live_abox.iter().position(|x| x == ax) {
+                live_abox.swap_remove(pos);
+            }
+        }
+        live_abox.extend(adds);
+
+        let expected_ont = rebuild_from_multiset(&base_tbox, &live_abox);
+        let actual_real = session.realize().unwrap();
+        let actual_cls = session.classify().unwrap();
+        let baseline_real = session.incremental_baseline().unwrap().clone();
+
+        assert_eq!(
+            baseline_real.assertions, actual_real.assertions,
+            "step {step}: incremental_baseline diverged from session.realize()"
+        );
+        assert_realization_matches_oracle(
+            &format!("eq-rand-step-{step}"),
+            &expected_ont,
+            &actual_real,
+        );
+        assert_hierarchy_matches_oracle(
+            &format!("eq-rand-step-{step}"),
+            &expected_ont,
+            &actual_cls,
+        );
+
+        let twin = make_sroiq_oracle_twin(&expected_ont);
+        let oracle_cons = ReasonerSession::from_ontology(twin)
+            .unwrap()
+            .check_consistency();
+        assert_eq!(
+            session.check_consistency(),
+            oracle_cons,
+            "step {step}: consistency mismatch vs SROIQ oracle"
+        );
+    }
+}
+
+#[test]
+fn parallel_bsp_equality_byte_identical_across_thread_counts_1_2_4_8() {
+    // 5,000-individual graph (> PARALLEL_WAVE_THRESHOLD = 4,096) exercising
+    // Functional, InverseFunctional, <=1 R.D, HasKey, and SameIndividual in
+    // parallel BSP saturation + incremental adds & deletes.
+    let mut ont = Ontology::new();
+    let entity = ont.interner_mut().intern_concept("Entity");
+    let citizen = ont.interner_mut().intern_concept("Citizen");
+    let verified = ont.interner_mut().intern_concept("Verified");
+    let has_rep = ont.interner_mut().intern_role("hasRep");
+    let has_id = ont.interner_mut().intern_role("hasId");
+    let key_p = ont.interner_mut().intern_role("keyP");
+
+    ont.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(has_rep)));
+    ont.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(has_id)));
+    ont.add_axiom(Axiom::HasKey(
+        Concept::named(citizen),
+        vec![Role::Atomic(key_p)],
+        vec![],
+    ));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(citizen),
+        Concept::named(entity),
+    ));
+
+    let mut add_delta = Vec::new();
+    let mut del_delta = Vec::new();
+    for i in 0..2500usize {
+        let a = ont.interner_mut().intern_individual(&format!("a_{i}"));
+        let b = ont.interner_mut().intern_individual(&format!("b_{i}"));
+        let w = ont.interner_mut().intern_individual(&format!("w_{i}"));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), a));
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(citizen), b));
+        let edge_a = Axiom::ObjectPropertyAssertion(Role::Atomic(key_p), a, w);
+        let edge_b = Axiom::ObjectPropertyAssertion(Role::Atomic(key_p), b, w);
+        ont.add_axiom(edge_a);
+        ont.add_axiom(edge_b.clone());
+        if i % 3 == 0 {
+            ont.add_axiom(Axiom::ClassAssertion(Concept::named(verified), a));
+        }
+        if i < 20 {
+            del_delta.push(edge_b);
+            add_delta.push(Axiom::SameIndividual(vec![a, b]));
+        }
+    }
+
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut prog = RlProgram::from_ontology(&ont).unwrap();
+            prog.saturate();
+            let c1 = prog.class_membership_btree();
+            let r1 = prog.role_assertions_btree();
+            let _ = prog.apply_delta(&[], &del_delta);
+            let c2 = prog.class_membership_btree();
+            let _ = prog.apply_delta(&add_delta, &[]);
+            let c3 = prog.class_membership_btree();
+            let h = prog.classify_now(ont.interner().concept_count());
+            let real = prog.realize_now(&h, ont.interner().concept_count());
+            (c1, r1, c2, c3, real.assertions, prog.is_inconsistent())
+        })
+    };
+
+    let baseline = run(1);
+    for threads in [2, 4, 8] {
+        let got = run(threads);
+        assert_eq!(
+            got, baseline,
+            "parallel BSP equality diverged between 1 thread and {threads} threads"
+        );
+    }
 }

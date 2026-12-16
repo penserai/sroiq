@@ -77,9 +77,14 @@ fn projection_fixture(ql_only: bool) -> (Ontology, ClassHierarchy, Realization) 
     }
 
     if ql_only {
-        // QL accepts this equality-free assertion as a semantic no-op;
-        // EL and RL reject it. Coupled SHIF may also classify the source.
-        ontology.add_axiom(Axiom::DifferentIndividuals(vec![x, y]));
+        // QL accepts inverse ObjectPropertyAssertion natively; EL and RL
+        // restrict assertions to atomic roles.
+        let ql_inert = ontology.interner_mut().intern_role("ql_inert");
+        ontology.add_axiom(Axiom::ObjectPropertyAssertion(
+            Role::Inverse(ql_inert),
+            x,
+            y,
+        ));
     } else {
         // RL and SHIF implement symmetry; EL rejects it. Public projection
         // must agree independently of which supported engine dispatch selects.

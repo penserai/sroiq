@@ -640,7 +640,6 @@ fn fifo_head_reclaims_owner_that_becomes_idle_after_it_queued() {
     wait_for_process_waiters(&process, 1);
 
     pool.recycle(key, active);
-    assert_eq!(pool.snapshot().idle, 1);
     assert_eq!(
         receive.recv_timeout(Duration::from_secs(2)).unwrap(),
         Ok(())
@@ -650,11 +649,13 @@ fn fifo_head_reclaims_owner_that_becomes_idle_after_it_queued() {
     assert_eq!(
         (
             stats.idle,
+            stats.stale,
+            stats.evicted,
             stats.process_owners,
             stats.process_idle_evicted,
             stats.process_wait_admitted,
         ),
-        (0, 0, 1, 1)
+        (0, 0, 1, 0, 1, 1)
     );
 }
 

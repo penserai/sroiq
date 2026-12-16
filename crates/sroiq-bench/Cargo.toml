@@ -14,6 +14,7 @@ description = "Criterion-based microbenchmarks for the SROIQ reasoner. Exercises
 path = "src/lib.rs"
 
 [dependencies]
+rayon = { workspace = true }
 sroiq-conformance = { path = "../sroiq-conformance" }
 sroiq-io = { path = "../sroiq-io" }
 sroiq-syntax = { path = "../sroiq-syntax" }

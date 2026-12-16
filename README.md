@@ -2,16 +2,17 @@
 
 **SROIQ**[^1] is a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
 
-**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 44 Lean 4 Proofs](./paper/README.md)**
+**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 53 Lean 4 Proofs](./paper/README.md)** · **[Reproducible Corpus Suite](./benchmarks/reproducible/README.md)**
 
 ## Highlights
 
-- **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$)**: Hybrid architecture combining Horn-$\mathcal{SHIF}$ consequence saturation with multi-residue projection, $\mathcal{EL}$/RL/QL fast paths, full hypertableau expansion with anywhere blocking and NI-rule, and source-certified finite-model & population-cancellation refutation.
+- **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) + Automatic Hybrid Escalation**: Hybrid architecture combining Horn-$\mathcal{SHIF}$ consequence saturation, $\mathcal{EL}$/RL/QL fast paths, full hypertableau expansion with anywhere blocking and NI-rule, source-certified finite-model & population-cancellation refutation, and automatic $\bot$-locality RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation (`HybridReasoner`).
+- **Compact Columnar Storage & High-Scale Materialization**: Packed `u32` columnar/CSR storage (`8.36 B/fact`, `32.2 B/in` incl. contiguous UTF-8 IRI arena), zero-AST streaming RDF ingestion, deterministic parallel BSP Rayon saturation (`LUBM-1000`: 250M+ facts in `94.6 s` / `3.69 GiB` RSS), and canonical-representative `owl:sameAs` union-find.
+- **Unified Stratified Datalog, SWRL, Incremental SHACL Core & Parallel CSR WCOJ SPARQL 1.1**: Tarjan-SCC stratified Datalog/SWRL (`NOT`, grouped `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`, arithmetic/string/NFA-regex/temporal built-ins), W3C SHACL Core incremental validation (`11.25 µs` p50 diffs), and deterministic parallel zero-copy CSR Leapfrog Triejoin SPARQL 1.1 (`MINUS`, full property paths, subqueries, `GROUP BY`, byte-identical across `threads ∈ {1, 2, 4, 8}`).
 - **Byte-deterministic**: Insertion-ordered `FxMap` / `BTreeSet` containers throughout (`std::collections::HashMap` denied via Clippy), verified by a 100× byte-identical determinism harness.
-- **Three-tier incremental ABox reasoning**: Backward-pruned FBF/DRed for microsecond updates (`3.3 µs` p50) on dense and hub-centric OWL 2 RL graphs, paired with sub-millisecond disjoint-union connected-component isolation and intra-component directed influence-cone isolation for full OWL 2 DL.
-- **Worst-case optimal SPARQL-OWL joins**: `RoleQueryIndex` two-sided sandwich indexing with Leapfrog Triejoin (WCOJ).
+- **Three-tier incremental ABox reasoning**: Backward-pruned FBF/DRed for microsecond updates (`0.3–3.8 µs` p50) on dense and hub-centric OWL 2 RL graphs, paired with sub-millisecond disjoint-union connected-component isolation and intra-component directed influence-cone isolation for full OWL 2 DL.
 - **Explainable & concurrent**: Proof DAG, minimal-justification extraction, locality-based $\bot$-modules, rayon-parallel classify/realize, cooperative cancellation, and `ReasonerSession` over `Arc<CompiledOntology>`.
-- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all **44** propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
+- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all **53** propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
 
 ## Quick Start
 
@@ -59,7 +60,7 @@ The `sroiq-fuzz` crate lives outside the workspace in [`fuzz/`](./fuzz) for nigh
 The preprint manuscript, compiled PDF, raw empirical benchmark datasets, SHA-256 manifest, and Lean 4 formalization live in [`paper/`](./paper/README.md):
 
 ```bash
-# Machine-verify all 44 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
+# Machine-verify all 53 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
 cd paper/lean && ./verify.sh
 
 # Or inside the pinned Docker container

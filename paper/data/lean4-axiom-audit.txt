@@ -1,8 +1,8 @@
 ==> Lean toolchain:
-Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
+Lean (version 4.36.0, aarch64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
 ==> Checking source files for forbidden sorry/axiom declarations...
 ==> Building SroiqProofs library (pure core Init, zero external deps)...
-Build completed successfully (20 jobs).
+Build completed successfully (22 jobs).
 ==> Running #print axioms kernel audit on all paper theorems...
 'SroiqProofs.countermodel_certifies_consistency' depends on axioms: [propext]
 'SroiqProofs.countermodel_refutes_subsumption' depends on axioms: [propext]
@@ -41,6 +41,15 @@ Build completed successfully (20 jobs).
 'SroiqProofs.leapfrogIntersect_mem_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqProofs.leapfrogIntersect_strictlySorted' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqProofs.wcoj_triangle_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.stratified_model_unique' does not depend on any axioms
+'SroiqProofs.stratified_skip_invariant' does not depend on any axioms
+'SroiqProofs.stratified_fbf_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.key_local_stratum_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.canonFact_idempotent' depends on axioms: [propext]
+'SroiqProofs.equiv_quotient_sound' depends on axioms: [propext]
+'SroiqProofs.equiv_quotient_complete' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.equiv_quotient_iff' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.hybrid_rl_pure_sound' does not depend on any axioms
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -48,4 +57,4 @@ Build completed successfully (20 jobs).
 'SroiqModel_b_not_sub_a.b_not_sub_a_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqConstructive_a_sub_c.a_sub_c' does not depend on any axioms
 'SroiqProofs.sample_b_not_sub_a_semantically_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
-==> PASS: 44 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 53 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).

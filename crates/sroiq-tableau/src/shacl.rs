@@ -2055,7 +2055,7 @@ fn term_key(t: &RdfTerm) -> Option<String> {
     match t {
         RdfTerm::NamedNode(nn) => Some(nn.as_str().to_owned()),
         RdfTerm::BlankNode(bn) => Some(format!("_:{}", bn.as_str())),
-        RdfTerm::Literal(_) => None,
+        _ => None,
     }
 }
 
@@ -2103,6 +2103,7 @@ fn rdf_literal_to_sroiq(lit: &oxrdf::Literal) -> Literal {
     }
 }
 
+#[allow(unreachable_patterns)]
 fn rdf_term_to_datalog_value(term: &RdfTerm, interner: &mut Interner) -> Result<DatalogValue, ShaclError> {
     match term {
         RdfTerm::NamedNode(nn) => Ok(DatalogValue::Individual(
@@ -2112,6 +2113,9 @@ fn rdf_term_to_datalog_value(term: &RdfTerm, interner: &mut Interner) -> Result<
             interner.intern_anonymous_individual_with_label(bn.as_str()),
         )),
         RdfTerm::Literal(lit) => Ok(DatalogValue::Literal(rdf_literal_to_sroiq(lit))),
+        other => Err(ShaclError::Parse(format!(
+            "unsupported RDF term in SHACL shape: {other}"
+        ))),
     }
 }
 
@@ -2129,6 +2133,7 @@ fn resolve_shacl_predicate(iri: &str, interner: &mut Interner, prefer_data: bool
     }
 }
 
+#[allow(unreachable_patterns)]
 fn parse_shacl_path(
     term: &RdfTerm,
     by_subj: &BTreeMap<String, BTreeMap<String, Vec<RdfTerm>>>,
@@ -2206,6 +2211,9 @@ fn parse_shacl_path(
         }
         RdfTerm::Literal(l) => Err(ShaclError::Parse(format!(
             "SHACL sh:path cannot be a literal: {l}"
+        ))),
+        other => Err(ShaclError::Parse(format!(
+            "unsupported RDF term in SHACL sh:path: {other}"
         ))),
     }
 }

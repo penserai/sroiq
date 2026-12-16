@@ -16,12 +16,12 @@ Knowledge-graph reasoning engines historically split into two incompatible categ
 | Dimension | `sroiq` Baseline | Target Architecture |
 | :--- | :--- | :--- |
 | **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$)** | **100% complete** (hybrid Horn-$\mathcal{SHIF}$ + hypertableau + finite-model refutation) | Preserved with seamless escalation from RL/Datalog |
-| **Machine-Verified Proofs** | **Lean 4 `v4.36.0`** (44 theorems, 0 `sorry`, 0 custom axioms — incl. `FbfSoundness.lean`) | Extended with columnar/stratified-Datalog proofs (Phase 4) |
-| **Byte-Deterministic Execution** | **100× verified** (seedless `FxMap`/`BTreeSet`) | Preserved across parallel FBF shards & columnar indexes |
-| **Sparse / Modular DL Incremental ABox** | **Sub-ms** Three-Tier Incremental ABox (Tier 0 FBF + Tiers 1–2 Isolation) | Preserved for non-RL $\mathcal{SROIQ}(\mathcal{D})$ ontologies |
-| **Dense / Hub Graph Incremental ABox (DRed/FBF)** | **Phase 1–3 Completed**: Deterministic parallel BSP Rayon FBF + `owl:sameAs` union-find (`3.1 µs` p50) + stratified Datalog/SHACL FBF | Extended with stratified-Datalog/quotient Lean 4 proofs (Phase 4) |
-| **10M–100M+ Triple RAM Density** | **Phase 2–3 Completed**: Packed `u32` columnar / CSR store + contiguous UTF-8 IRI arena (**`8.2 B/fact`**, **`26.3 B/in`** incl. IRI arena) + zero-copy CSR WCOJ | Preserved across reproducible standard corpora (Phase 4) |
-| **Unified Datalog + SHACL + Parallel SPARQL 1.1** | **Phase 3 Completed**: Stratified Datalog/SWRL (Tarjan SCC, NAF, aggregates, built-ins) + incremental SHACL Core (Turtle + Rust API) + parallel zero-copy CSR WCOJ SPARQL 1.1 + automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Published with reproducible standard-corpus evidence (Phase 4) |
+| **Machine-Verified Proofs** | **Phase 4 Completed**: **Lean 4 `v4.36.0`** (**53 theorems**, 0 `sorry`, 0 custom axioms — incl. `FbfSoundness.lean` & `StratifiedDatalog.lean`) | Achieved |
+| **Byte-Deterministic Execution** | **100× verified** (seedless `FxMap`/`BTreeSet`) | Achieved across parallel BSP FBF, CSR WCOJ (`1/2/4/8T`), & stratified Datalog |
+| **Sparse / Modular DL Incremental ABox** | **Sub-ms** Three-Tier Incremental ABox (Tier 0 FBF + Tiers 1–2 Isolation) | Achieved for full $\mathcal{SROIQ}(\mathcal{D})$ ontologies |
+| **Dense / Hub Graph Incremental ABox (DRed/FBF)** | **Phase 1–4 Completed**: Deterministic parallel BSP Rayon FBF + `owl:sameAs` union-find (`1.8–3.8 µs` p50 up to 250M+ facts) + stratified Datalog/SHACL FBF | Achieved & Lean 4 machine-verified (`FbfSoundness.lean`, `StratifiedDatalog.lean`) |
+| **10M–100M+ Triple RAM Density** | **Phase 2–4 Completed**: Packed `u32` columnar / CSR store + contiguous UTF-8 IRI arena (**`8.36 B/fact`**, **`29.4–32.2 B/in`** incl. IRI arena; `3.69 GiB` RSS at `LUBM-1000`) + zero-copy CSR WCOJ | Achieved & published in `benchmarks/reproducible/` |
+| **Unified Datalog + SHACL + Parallel SPARQL 1.1** | **Phase 3–4 Completed**: Stratified Datalog/SWRL (Tarjan SCC, NAF, aggregates, built-ins) + incremental SHACL Core (`11.25 µs` p50 on 2k nodes) + parallel zero-copy CSR WCOJ SPARQL 1.1 + automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Achieved & published with reproducible standard-corpus evidence |
 
 ---
 
@@ -131,20 +131,23 @@ Direct inspection of `crates/sroiq-tableau/src/rl.rs` and `crates/sroiq-tableau/
 
 ---
 
-### Phase 4 — Lean 4 Formal Verification of FBF & Reproducible Standard-Corpus Publication
+### Phase 4 — Extended Lean 4 Formal Verification & Reproducible Standard-Corpus Publication *(Completed)*
 
-**Goal**: Machine-verify the incremental FBF/DRed engine and publish fully reproducible empirical results on standard open benchmarks.
+**Goal**: Machine-verify the incremental FBF/DRed, stratified Datalog, key-local SHACL, `owl:sameAs` quotient, and hybrid escalation engines, and publish fully reproducible empirical results on standard open benchmarks.
 
 **Deliverables**:
-1. **Machine-Checked Lean 4 Proof (`paper/lean/SroiqProofs/FbfSoundness.lean`) *(Completed)***:
-   - Formalized the immediate consequence operator $T_P$, inductive least fixpoint `Lfp`, backward explicit-proof pruning `E' ∪ T_P(E')`, backward-pruned over-deletion closure `ValidOverdeletion`, one-step re-derivation `BStep`, and forward saturation `FbfResult` in zero-Mathlib Lean 4 `v4.36.0` (0 `sorry`, 0 custom axioms).
-   - Proved **Exactness (`fbf_exact`)**, **Cancellation Rollback Atomicity (`fbf_rollback_exact`, `rollbackCounts_exact`)**, and **`O(|net_added|)` Incremental Clash Soundness (`fbf_clash_delta_exact`)** (8 theorems added; 44 total verified in `paper/lean/verify.sh`).
-2. **Reproducible Standard-Corpus Benchmark Suite**:
-   - Publish automated, Dockerized reproduction scripts, SHA-256 manifests, and compressed JSONL evidence on canonical open corpora:
-     - **LUBM-100 & LUBM-1000** (materialization throughput, peak RSS, p50/p99 FBF add/delete latency),
-     - **UOBM-DL** (full $\mathcal{SROIQ}(\mathcal{D})$ completeness + realization),
-     - **Claros** (dense inverse/symmetric/domain/range/chain rules),
-     - **Reactome** (biomedical pathway graphs with high-degree hub updates).
+1. **Machine-Checked Lean 4 Proofs (`paper/lean/SroiqProofs/FbfSoundness.lean` & `StratifiedDatalog.lean`) *(Completed)***:
+   - **`FbfSoundness.lean`**: Formalized $T_P$, inductive least fixpoint `Lfp`, backward explicit-proof pruning `E' ∪ T_P(E')`, backward-pruned over-deletion closure `ValidOverdeletion`, one-step re-derivation `BStep`, and `FbfResult` in pure core `Init` Lean 4 `v4.36.0` (0 `sorry`, 0 custom axioms), proving **Exactness (`fbf_exact`)**, **Cancellation Rollback Atomicity (`fbf_rollback_exact`, `rollbackCounts_exact`)**, and **`O(|net_added|)` Incremental Clash Soundness (`fbf_clash_delta_exact`)**.
+   - **`StratifiedDatalog.lean`**: Extended the pure core `Init` Lean 4 `v4.36.0` suite with **9 additional theorems** (**53 total kernel-verified theorems & exported certificates** in `paper/lean/verify.sh` and `paper/data/lean4-axiom-audit.txt`): **Stratified Model Uniqueness (`stratified_model_unique`)**, **`O(1)` Unchanged-Stratum Skip Soundness (`stratified_skip_invariant`)**, **Stratum-by-Stratum Incremental FBF Exactness (`stratified_fbf_exact`)**, **Key-Local Incremental SHACL / NAF Exactness (`key_local_stratum_exact`)**, **Canonical-Representative `owl:sameAs` Quotient Soundness, Completeness & Equivalence (`canonFact_idempotent`, `equiv_quotient_sound`, `equiv_quotient_complete`, `equiv_quotient_iff`)**, and **Hybrid $\bot$-Locality RL-Pure Non-Interference (`hybrid_rl_pure_sound`)**.
+2. **Reproducible Standard-Corpus Benchmark Suite (`benchmarks/reproducible/`, `bench_reproducible_corpus`) *(Completed)***:
+   - Published automated native & Dockerized reproduction scripts (`benchmarks/reproducible/run_suite.sh`, `Dockerfile`, `README.md`), SHA-256 manifest (`evidence/SHA256SUMS.txt`), compact compressed JSONL evidence (`evidence/results.jsonl.gz`, 826 B), and verified release summary (`evidence/SUMMARY.md`, Apple Silicon, 10 threads):
+     - **`LUBM-10`** (1.20M → 2.50M mat): **`0.816 s`** (`0.070 s` sat = 35.6M facts/s), **`8.48 B/fact`**, **`110.5 MiB` RSS**, FBF ADD **`0.83 µs` p50 / `3.67 µs` p99**, DEL **`1.46 µs` p50 / `2.46 µs` p99**.
+     - **`LUBM-100`** (12.04M → 25.04M mat): **`8.535 s`** (`0.708 s` sat = 35.3M facts/s), **`8.36 B/fact`** (`29.42 B/in` incl. arena), **`1.04 GiB` RSS**, FBF ADD **`2.04 µs` p50 / `15.71 µs` p99**, DEL **`3.75 µs` p50 / `21.13 µs` p99**.
+     - **`LUBM-1000`** (120.36M → **250.40M** mat): **`94.628 s`** (`10.791 s` sat = 23.2M facts/s), **`8.36 B/fact`** (`32.17 B/in` incl. arena), **`3.69 GiB` RSS**, FBF ADD **`1.79 µs` p50 / `55.71 µs` p99**, DEL **`2.33 µs` p50 / `73.50 µs` p99**.
+     - **`LUBM-Q9` Parallel CSR WCOJ**: **`2.54×` parallel speedup** (`1T=987.5 µs → 8T=388.8 µs`), **100% byte-identical** across `threads ∈ {1, 2, 4, 8}`.
+     - **`UOBM-DL` + 10k-Asset Hybrid OBDA**: `UOBM-DL` **`826.3 ms`** hybrid vs. `1,016.4 ms` monolithic (**100% exact parity** on all 648 assertions); 10k OBDA escalates only **3 of 10,003** individuals with **`0.83 µs` p50 / `12.54 µs` p99** pure-RL deltas.
+     - **`Claros`** (dense inverse/symmetric/3-hop `prp-spo2`/`owl:sameAs`, 293.5k mat): **`11.51 ms`**, **`11.75 B/fact`**, dense-cycle FBF ADD **`0.33 µs` p50 / `0.67 µs` p99**, DEL **`0.46 µs` p50 / `1.00 µs` p99**.
+     - **`Reactome`** (10k reactions on 5 ultra-high-degree hubs, 126.6k mat + 2k-node SHACL Core): **`7.99 ms`**, **`10.38 B/fact`**, Hub FBF ADD **`0.38 µs` p50 / `1.83 µs` p99**, DEL **`0.58 µs` p50 / `1.13 µs` p99**, **Incremental SHACL Core 2k-node diff: `11.25 µs` p50 / `152.88 µs` p99**.
 
 ---
 
@@ -153,6 +156,6 @@ Direct inspection of `crates/sroiq-tableau/src/rl.rs` and `crates/sroiq-tableau/
 | Phase | Scope | Key Target | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | True semi-naive RL, `prp-spo2` / `cls-avf` / `cls-svf1/2` / `cls-uni`, exact DRed/FBF incremental engine, zero-clone COW `ReasonerSession` integration, `bench_rl_fbf` | Sub-ms hub ADD/DEL on 100k-ind RL graphs (`3.9 µs` ADD, `3.3 µs` DEL, `1.02 ms` 498-ind hub cut); 100% parity | **Completed** |
-| **Phase 2** | Packed `u32` CSR ABox store, zero-AST loader, deterministic parallel Rayon FBF, `sameAs` union-find (`prp-fp`/`ifp`/`≤1`/`hasKey`) | **`8.2 B/fact`** (`28.6 B/in` incl. arena); `LUBM-100` `9.9 s` / `1.14 GiB`; `LUBM-1000` `108 s` / `4.14 GiB`; 100% equality parity | **Completed** |
-| **Phase 3** | Stratified Datalog + SWRL (NAF, aggregates, built-ins), incremental SHACL Core, parallel zero-copy CSR WCOJ SPARQL 1.1, automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Complete declarative KG stack + 100% OWL 2 DL `UOBM-DL`/OBDA parity + O(1) key-local SHACL/FBF diffs | **Completed** |
-| **Phase 4** | Lean 4 `v4.36.0` `FbfSoundness.lean` proof (0 `sorry`) *(Completed)* + reproducible LUBM/UOBM-DL/Claros/Reactome suite *(Planned)* | Machine-verified FBF exactness *(Done)* + reproducible public corpus suite | In Progress |
+| **Phase 2** | Packed `u32` CSR ABox store, zero-AST loader, deterministic parallel Rayon FBF, `sameAs` union-find (`prp-fp`/`ifp`/`≤1`/`hasKey`) | **`8.2–8.4 B/fact`** (`28.6–32.2 B/in` incl. arena); `LUBM-100` `8.5 s` / `1.04 GiB`; `LUBM-1000` `94.6 s` / `3.69 GiB`; 100% equality parity | **Completed** |
+| **Phase 3** | Stratified Datalog + SWRL (NAF, aggregates, built-ins), incremental SHACL Core, parallel zero-copy CSR WCOJ SPARQL 1.1, automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Complete declarative KG stack + 100% OWL 2 DL `UOBM-DL`/OBDA parity + `11.25 µs` key-local SHACL/FBF diffs | **Completed** |
+| **Phase 4** | Lean 4 `v4.36.0` `FbfSoundness.lean` + `StratifiedDatalog.lean` (**53 theorems**, 0 `sorry`) + Dockerized reproducible `LUBM`/`UOBM-DL`/`Claros`/`Reactome` suite | Machine-verified FBF/stratified/quotient/hybrid proofs + SHA-256 verified public corpus suite (`benchmarks/reproducible/`) | **Completed** |

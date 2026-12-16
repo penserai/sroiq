@@ -27,7 +27,8 @@ use sroiq_syntax::{Concept, Datatype, Interner, Literal, Role};
 
 use super::cq::{
     AggregateBinding, AggregateOp, DataTerm, FilterExpr, GraphPattern, IndividualTerm, OrderBy,
-    QueryAtom, QueryFilter, QueryValue, QueryVar, SparqlQuery, SparqlQueryKind, ValueExpr,
+    QueryAtom, QueryFilter, QueryValue, QueryVar, SparqlPropertyPath, SparqlQuery, SparqlQueryKind,
+    ValueExpr,
 };
 use crate::reasoner::ReasonerError;
 
@@ -62,7 +63,9 @@ pub fn parse_sparql_syntax_with_base(
 struct Lowerer<'a> {
     interner: &'a Interner,
     var_to_id: BTreeMap<String, QueryVar>,
+    bnode_to_id: BTreeMap<String, QueryVar>,
     id_to_var: BTreeMap<QueryVar, String>,
+    next_var_id: u32,
 }
 
 impl<'a> Lowerer<'a> {
@@ -70,7 +73,9 @@ impl<'a> Lowerer<'a> {
         Self {
             interner,
             var_to_id: BTreeMap::new(),
+            bnode_to_id: BTreeMap::new(),
             id_to_var: BTreeMap::new(),
+            next_var_id: 0,
         }
     }
 
@@ -79,9 +84,23 @@ impl<'a> Lowerer<'a> {
         if let Some(&id) = self.var_to_id.get(name) {
             return id;
         }
-        let id = QueryVar(self.var_to_id.len() as u32);
+        let id = QueryVar(self.next_var_id);
+        self.next_var_id += 1;
         self.var_to_id.insert(name.to_string(), id);
         self.id_to_var.insert(id, name.to_string());
+        id
+    }
+
+    /// Lower a SPARQL blank node (e.g. `_:b0`, `[ ... ]`, or `spargebra`'s
+    /// desugared sequence property path bridge node) into an undistinguished
+    /// existential [`QueryVar`] that is excluded from `SELECT *` projection.
+    fn intern_bnode(&mut self, bn_label: &str) -> QueryVar {
+        if let Some(&id) = self.bnode_to_id.get(bn_label) {
+            return id;
+        }
+        let id = QueryVar(self.next_var_id);
+        self.next_var_id += 1;
+        self.bnode_to_id.insert(bn_label.to_string(), id);
         id
     }
 
@@ -106,9 +125,7 @@ impl<'a> Lowerer<'a> {
                 })?;
                 Ok(IndividualTerm::Constant(ind))
             }
-            SpTermPattern::BlankNode(bn) => Err(ReasonerError::InvalidArgument(format!(
-                "SPARQL-OWL lowering does not yet support blank node {bn} in individual position"
-            ))),
+            SpTermPattern::BlankNode(bn) => Ok(IndividualTerm::Var(self.intern_bnode(bn.as_str()))),
             other => Err(ReasonerError::InvalidArgument(format!(
                 "SPARQL-OWL: term {other} not allowed in individual position"
             ))),
@@ -119,9 +136,7 @@ impl<'a> Lowerer<'a> {
         match term {
             SpTermPattern::Variable(v) => Ok(DataTerm::Var(self.intern_var(v))),
             SpTermPattern::Literal(l) => Ok(DataTerm::Constant(self.lower_literal(l))),
-            SpTermPattern::BlankNode(bn) => Err(ReasonerError::InvalidArgument(format!(
-                "SPARQL-OWL: blank node {bn} not allowed in data-property value position"
-            ))),
+            SpTermPattern::BlankNode(bn) => Ok(DataTerm::Var(self.intern_bnode(bn.as_str()))),
             other => Err(ReasonerError::InvalidArgument(format!(
                 "SPARQL-OWL: term {other} not allowed in data-property value position"
             ))),
@@ -191,6 +206,60 @@ impl<'a> Lowerer<'a> {
         )))
     }
 
+    fn lower_path_expr(&self, path: &SpPath) -> Result<SparqlPropertyPath, ReasonerError> {
+        match path {
+            SpPath::NamedNode(nn) => {
+                let iri = nn.as_str();
+                let rn = self.interner.get_role(iri).ok_or_else(|| {
+                    ReasonerError::InvalidArgument(format!(
+                        "SPARQL property path references unknown object property IRI <{iri}>"
+                    ))
+                })?;
+                Ok(SparqlPropertyPath::Role(Role::Atomic(rn)))
+            }
+            SpPath::Reverse(inner) => match inner.as_ref() {
+                SpPath::NamedNode(nn) => {
+                    let iri = nn.as_str();
+                    let rn = self.interner.get_role(iri).ok_or_else(|| {
+                        ReasonerError::InvalidArgument(format!(
+                            "SPARQL property path references unknown object property IRI <{iri}>"
+                        ))
+                    })?;
+                    Ok(SparqlPropertyPath::Role(Role::Inverse(rn)))
+                }
+                other => Ok(SparqlPropertyPath::Inverse(Box::new(
+                    self.lower_path_expr(other)?,
+                ))),
+            },
+            SpPath::Sequence(a, b) => Ok(SparqlPropertyPath::Sequence(
+                Box::new(self.lower_path_expr(a)?),
+                Box::new(self.lower_path_expr(b)?),
+            )),
+            SpPath::Alternative(a, b) => Ok(SparqlPropertyPath::Alternative(
+                Box::new(self.lower_path_expr(a)?),
+                Box::new(self.lower_path_expr(b)?),
+            )),
+            SpPath::ZeroOrMore(inner) => Ok(SparqlPropertyPath::ZeroOrMore(Box::new(
+                self.lower_path_expr(inner)?,
+            ))),
+            SpPath::OneOrMore(inner) => Ok(SparqlPropertyPath::OneOrMore(Box::new(
+                self.lower_path_expr(inner)?,
+            ))),
+            SpPath::ZeroOrOne(inner) => Ok(SparqlPropertyPath::ZeroOrOne(Box::new(
+                self.lower_path_expr(inner)?,
+            ))),
+            SpPath::NegatedPropertySet(nodes) => {
+                let mut excluded = Vec::with_capacity(nodes.len());
+                for nn in nodes {
+                    if let Some(rn) = self.interner.get_role(nn.as_str()) {
+                        excluded.push(rn);
+                    }
+                }
+                Ok(SparqlPropertyPath::NegatedPropertySet(excluded))
+            }
+        }
+    }
+
     fn lower_path(
         &mut self,
         subj: &SpTermPattern,
@@ -199,15 +268,18 @@ impl<'a> Lowerer<'a> {
     ) -> Result<QueryAtom, ReasonerError> {
         match path {
             SpPath::NamedNode(nn) => self.lower_predicate_triple(subj, nn.as_str(), false, obj),
-            SpPath::Reverse(inner) => match inner.as_ref() {
-                SpPath::NamedNode(nn) => self.lower_predicate_triple(subj, nn.as_str(), true, obj),
-                other => Err(ReasonerError::InvalidArgument(format!(
-                    "SPARQL-OWL lowering does not yet support nested reverse property path ^({other})"
-                ))),
-            },
-            other => Err(ReasonerError::InvalidArgument(format!(
-                "SPARQL-OWL lowering does not yet support property path '{other}'"
-            ))),
+            SpPath::Reverse(inner) if matches!(inner.as_ref(), SpPath::NamedNode(_)) => {
+                let SpPath::NamedNode(nn) = inner.as_ref() else {
+                    unreachable!()
+                };
+                self.lower_predicate_triple(subj, nn.as_str(), true, obj)
+            }
+            other => {
+                let s_ind = self.lower_ind_term(subj)?;
+                let o_ind = self.lower_ind_term(obj)?;
+                let lowered = self.lower_path_expr(other)?;
+                Ok(QueryAtom::PropertyPath(lowered, s_ind, o_ind))
+            }
         }
     }
 
@@ -226,9 +298,7 @@ impl<'a> Lowerer<'a> {
                 })?;
                 Ok(FilterExpr::Value(QueryValue::Individual(ind)))
             }
-            other => Err(ReasonerError::InvalidArgument(format!(
-                "SPARQL-OWL FILTER does not yet support operand expression '{other}'"
-            ))),
+            other => Ok(FilterExpr::Expr(Box::new(self.lower_value_expr(other)?))),
         }
     }
 
@@ -247,8 +317,20 @@ impl<'a> Lowerer<'a> {
                     self.lower_filter_expr(a)?,
                     self.lower_filter_expr(b)?,
                 )),
+                SpExpr::In(lhs, items) => {
+                    let l = self.lower_filter_expr(lhs)?;
+                    let rs: Result<Vec<_>, _> =
+                        items.iter().map(|i| self.lower_filter_expr(i)).collect();
+                    Ok(QueryFilter::NotIn(l, rs?))
+                }
                 other => Ok(QueryFilter::Not(Box::new(self.lower_filter(other)?))),
             },
+            SpExpr::In(lhs, items) => {
+                let l = self.lower_filter_expr(lhs)?;
+                let rs: Result<Vec<_>, _> =
+                    items.iter().map(|i| self.lower_filter_expr(i)).collect();
+                Ok(QueryFilter::In(l, rs?))
+            }
             SpExpr::Equal(a, b) | SpExpr::SameTerm(a, b) => Ok(QueryFilter::Equals(
                 self.lower_filter_expr(a)?,
                 self.lower_filter_expr(b)?,
@@ -287,6 +369,24 @@ impl<'a> Lowerer<'a> {
                     Ok(QueryFilter::StartsWith {
                         var: self.intern_var(v),
                         prefix: lit.value().to_string(),
+                    })
+                }
+                (SpFunc::StrEnds, [SpExpr::Variable(v), SpExpr::Literal(lit)]) => {
+                    Ok(QueryFilter::EndsWith {
+                        var: self.intern_var(v),
+                        suffix: lit.value().to_string(),
+                    })
+                }
+                (SpFunc::Regex, [target, SpExpr::Literal(pat)]) => Ok(QueryFilter::Regex {
+                    expr: self.lower_value_expr(target)?,
+                    pattern: pat.value().to_string(),
+                    flags: None,
+                }),
+                (SpFunc::Regex, [target, SpExpr::Literal(pat), SpExpr::Literal(fl)]) => {
+                    Ok(QueryFilter::Regex {
+                        expr: self.lower_value_expr(target)?,
+                        pattern: pat.value().to_string(),
+                        flags: Some(fl.value().to_string()),
                     })
                 }
                 (
@@ -381,9 +481,34 @@ impl<'a> Lowerer<'a> {
             SpExpr::FunctionCall(func, args) => match (func, args.as_slice()) {
                 (SpFunc::Str, [a]) => Ok(ValueExpr::Str(Box::new(self.lower_value_expr(a)?))),
                 (SpFunc::Lang, [a]) => Ok(ValueExpr::Lang(Box::new(self.lower_value_expr(a)?))),
+                (SpFunc::Datatype, [a]) => {
+                    Ok(ValueExpr::Datatype(Box::new(self.lower_value_expr(a)?)))
+                }
                 (SpFunc::LCase, [a]) => Ok(ValueExpr::LCase(Box::new(self.lower_value_expr(a)?))),
                 (SpFunc::UCase, [a]) => Ok(ValueExpr::UCase(Box::new(self.lower_value_expr(a)?))),
                 (SpFunc::StrLen, [a]) => Ok(ValueExpr::StrLen(Box::new(self.lower_value_expr(a)?))),
+                (SpFunc::Abs, [a]) => Ok(ValueExpr::Abs(Box::new(self.lower_value_expr(a)?))),
+                (SpFunc::Round, [a]) => Ok(ValueExpr::Round(Box::new(self.lower_value_expr(a)?))),
+                (SpFunc::Ceil, [a]) => Ok(ValueExpr::Ceil(Box::new(self.lower_value_expr(a)?))),
+                (SpFunc::Floor, [a]) => Ok(ValueExpr::Floor(Box::new(self.lower_value_expr(a)?))),
+                (SpFunc::SubStr, [text, start]) => Ok(ValueExpr::SubStr {
+                    text: Box::new(self.lower_value_expr(text)?),
+                    start: Box::new(self.lower_value_expr(start)?),
+                    length: None,
+                }),
+                (SpFunc::SubStr, [text, start, length]) => Ok(ValueExpr::SubStr {
+                    text: Box::new(self.lower_value_expr(text)?),
+                    start: Box::new(self.lower_value_expr(start)?),
+                    length: Some(Box::new(self.lower_value_expr(length)?)),
+                }),
+                (SpFunc::StrBefore, [a, b]) => Ok(ValueExpr::StrBefore(
+                    Box::new(self.lower_value_expr(a)?),
+                    Box::new(self.lower_value_expr(b)?),
+                )),
+                (SpFunc::StrAfter, [a, b]) => Ok(ValueExpr::StrAfter(
+                    Box::new(self.lower_value_expr(a)?),
+                    Box::new(self.lower_value_expr(b)?),
+                )),
                 (SpFunc::Concat, items) => {
                     let lowered: Result<Vec<_>, _> =
                         items.iter().map(|a| self.lower_value_expr(a)).collect();
@@ -429,6 +554,15 @@ impl<'a> Lowerer<'a> {
                         distinct: *distinct,
                     }),
                     SpAggFunc::Max => Ok(AggregateOp::Max {
+                        expr: lowered,
+                        distinct: *distinct,
+                    }),
+                    SpAggFunc::GroupConcat { separator } => Ok(AggregateOp::GroupConcat {
+                        expr: lowered,
+                        separator: separator.clone().unwrap_or_else(|| " ".to_owned()),
+                        distinct: *distinct,
+                    }),
+                    SpAggFunc::Sample => Ok(AggregateOp::Sample {
                         expr: lowered,
                         distinct: *distinct,
                     }),
@@ -488,6 +622,18 @@ impl<'a> Lowerer<'a> {
                     right: Box::new(self.lower_graph_pattern(right)?),
                     filter,
                 })
+            }
+            SpGraphPattern::Minus { left, right } => Ok(GraphPattern::Minus {
+                left: Box::new(self.lower_graph_pattern(left)?),
+                right: Box::new(self.lower_graph_pattern(right)?),
+            }),
+            SpGraphPattern::Project { .. }
+            | SpGraphPattern::Slice { .. }
+            | SpGraphPattern::Distinct { .. }
+            | SpGraphPattern::Reduced { .. }
+            | SpGraphPattern::OrderBy { .. } => {
+                let sub = self.lower_select(pat)?;
+                Ok(GraphPattern::Subquery(Box::new(sub)))
             }
             SpGraphPattern::Union { left, right } => {
                 let mut branches = Vec::new();
@@ -1075,5 +1221,124 @@ mod tests {
             rows[0].get(&vars[0].0),
             Some(&QueryValue::Literal(Literal::int_literal("0")))
         );
+    }
+
+    #[test]
+    fn sparql11_minus_property_paths_regex_in_group_concat_and_subqueries() {
+        let session = build_family_session();
+
+        // 1. MINUS: Persons minus Professors => only alice!
+        let res = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?p WHERE {
+                    ?p a ex:Person .
+                    MINUS { ?p a ex:Professor }
+                }
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { vars, rows } = res else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 1);
+        let alice = session
+            .compiled()
+            .source_ontology
+            .interner()
+            .get_individual("http://example.org/alice")
+            .unwrap();
+        assert_eq!(rows[0][&vars[0].0], QueryValue::Individual(alice));
+
+        // 2. Property Paths: sequence `hasParent / hasParent` (alice -> carol),
+        //    `hasParent+` (alice -> {bob, carol}), `hasParent*` (alice -> {alice, bob, carol}),
+        //    inverse `^hasParent+` (carol -> {bob, alice})!
+        let res_seq = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?gp WHERE { ex:alice ex:hasParent/ex:hasParent ?gp }
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { rows, .. } = res_seq else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 1);
+
+        let res_star = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?x WHERE { ex:alice ex:hasParent* ?x }
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { rows, .. } = res_star else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 3);
+
+        let res_inv_plus = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?d WHERE { ex:carol (^ex:hasParent)+ ?d }
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { rows, .. } = res_inv_plus else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 2);
+
+        // 3. FILTER with REGEX + IN + arithmetic expression + STRENDS!
+        let res_filter = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?p ?lbl WHERE {
+                    ?p a ex:Person ;
+                       ex:hasAge ?age ;
+                       ex:hasLabel ?lbl .
+                    FILTER (REGEX(?lbl, "^(alice|carol)", "i") && (?age + 5) IN (27, 75))
+                }
+                ORDER BY ASC(?age)
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { rows, .. } = res_filter else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 2);
+
+        // 4. GROUP_CONCAT + SAMPLE + Nested Subquery!
+        let res_agg = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT (GROUP_CONCAT(?lbl; SEPARATOR=", ") AS ?names) (SAMPLE(?age) AS ?sampleAge)
+                WHERE {
+                    {
+                        SELECT ?p ?lbl ?age WHERE {
+                            ?p a ex:Person ;
+                               ex:hasLabel ?lbl ;
+                               ex:hasAge ?age .
+                        }
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { vars, rows } = res_agg else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0][&vars[0].0],
+            QueryValue::Literal(Literal::string_literal("Alice Smith, Carol Jones"))
+        );
+        assert!(rows[0].contains_key(&vars[1].0));
     }
 }

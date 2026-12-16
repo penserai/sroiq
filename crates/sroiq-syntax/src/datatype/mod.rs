@@ -502,6 +502,18 @@ pub fn is_valid_xsd_pattern(source: &str) -> bool {
     pattern::XsdPattern::compile(source).is_ok()
 }
 
+/// True iff `value` matches the implicitly-anchored XML Schema 1.1 regular
+/// expression `source`.
+pub fn xsd_pattern_matches(source: &str, value: &str) -> Result<bool, String> {
+    Ok(pattern::XsdPattern::compile(source)?.is_match(value))
+}
+
+/// True iff `value` matches the XPath / SPARQL / SHACL regular expression
+/// `source` with optional flags (`"i"`, `"s"`, `"m"`, `"x"`).
+pub fn regex_matches(source: &str, value: &str, flags: Option<&str>) -> Result<bool, String> {
+    pattern::regex_matches_with_flags(source, value, flags)
+}
+
 /// Maximum timezone offset magnitude in seconds (`±14:00` = `50_400s`) separating
 /// zoned and timezone-absent `xsd:dateTime` comparability in XSD 1.1.
 pub const TIMEZONE_UNCERTAINTY_SECONDS: i64 = 50_400;

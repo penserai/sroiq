@@ -362,6 +362,18 @@ impl ReasonerSession {
             Consistency::Consistent => {}
         }
 
+        let rbox = &self.compiled().rbox;
+        if !is_top_object_property(role, rbox, interner)
+            && let Some(rl) = self.rl_program_if_exact(None)?
+        {
+            let holds = match role {
+                Role::Atomic(rn) => rl.has_role_assertion(rn, subject, object),
+                Role::Inverse(rn) => rl.has_role_assertion(rn, object, subject),
+                Role::Top => true,
+            };
+            return Ok(holds);
+        }
+
         let index = self.role_query_index();
         if let Ok(cache) = index.values_cache.lock()
             && let Some(vals) = cache.get(&(subject, role))
@@ -369,7 +381,6 @@ impl ReasonerSession {
             return Ok(vals.contains(&object));
         }
 
-        let rbox = &self.compiled().rbox;
         let sure = index
             .asserted
             .reachable(subject, role, rbox, interner, &index.public_inds);
@@ -402,6 +413,19 @@ impl ReasonerSession {
             Consistency::Consistent => {}
         }
 
+        let rbox = &self.compiled().rbox;
+        if !is_top_object_property(role, rbox, interner)
+            && let Some(rl) = self.rl_program_if_exact(None)?
+        {
+            let mut out = BTreeSet::new();
+            rl.for_each_role_target(role, subject, |o| {
+                if interner.is_named_individual(o) {
+                    out.insert(o);
+                }
+            });
+            return Ok(out);
+        }
+
         let index = self.role_query_index();
         if let Ok(cache) = index.values_cache.lock()
             && let Some(cached) = cache.get(&(subject, role))
@@ -409,7 +433,6 @@ impl ReasonerSession {
             return Ok(cached.clone());
         }
 
-        let rbox = &self.compiled().rbox;
         let mut out = index
             .asserted
             .reachable(subject, role, rbox, interner, &index.public_inds);

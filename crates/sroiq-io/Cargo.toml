@@ -11,9 +11,9 @@ description = "I/O for SROIQ ontologies. Parses and emits OWL 2 Functional Synta
 [dependencies]
 rayon = { workspace = true }
 sroiq-syntax = { path = "../sroiq-syntax" }
-oxrdf = "0.3.1"
+oxrdf = { workspace = true }
 oxrdfxml = "0.2.1"
-oxttl = "0.2.1"
+oxttl = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

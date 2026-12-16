@@ -37,6 +37,7 @@ pub mod cancel;
 pub mod certificates;
 pub mod closure_discovery;
 pub mod concurrency_audit;
+pub mod datalog;
 pub mod el;
 pub mod engine;
 pub mod explanation;
@@ -46,6 +47,7 @@ pub mod expression_naming;
 mod extension;
 pub mod finite_model;
 pub mod ground;
+pub mod hybrid;
 pub mod implication;
 mod input_validation;
 pub mod justification;
@@ -63,6 +65,7 @@ pub mod rl;
 pub mod rl_store;
 pub mod rules;
 pub mod services;
+pub mod shacl;
 pub mod shif;
 pub mod symbolic_data;
 pub mod told;
@@ -78,6 +81,12 @@ pub use cancel::{CancellationReason, CancellationToken, Cancelled};
 pub use closure_discovery::{
     DiscoveryOptions, DiscoveryReport, NamedConsequence, SupportVerification, VerifiedClosure,
     discover_closures,
+};
+pub use datalog::{
+    AggregateAtom, BodyLiteral, BuiltinOp, DataPropertyStore, DatalogAggregate, DatalogDeltaInput,
+    DatalogDeltaOutcome, DatalogHead, DatalogRule, DatalogTerm, DatalogValue, OrderedF64,
+    PredicateId, SourceAtom, StratificationPlan, StratifiedError, StratifiedProgram, StratumPlan,
+    Tuple,
 };
 pub use el::{
     ClassHierarchyDelta, ElError, ElProgram, ElSaturation, el_classify_count,
@@ -100,6 +109,7 @@ pub use expression_naming::{
     name_expressions_with_cancel, name_expressions_with_reserved_iris,
 };
 pub use ground::{GroundAtom, GroundIndex};
+pub use hybrid::{HybridDeltaOutcome, HybridReasoner, HybridStats};
 pub use justification::{
     EntailmentQuery, canonical_justification_set, find_all_minimal_justifications,
     find_all_minimal_justifications_with_cancel, find_one_minimal_justification,
@@ -130,6 +140,11 @@ pub use rl::{
     reset_rl_fbf_delta_count, reset_rl_realize_count, rl_classify_count, rl_fbf_delta_count,
     rl_realize_count,
 };
+pub use shacl::{
+    IncrementalShaclValidator, NodeShape, PropertyShape, ShaclConstraint, ShaclError,
+    ShaclNodeKind, ShaclPath, ShaclPredicate, ShaclSeverity, ShaclTarget, ShapesGraph,
+    ValidationDelta, ValidationReport, ValidationResult, parse_shacl_turtle,
+};
 pub use rules::{fire_at_least, fire_at_most_zero, fire_existential, fire_universal};
 pub use services::{
     ClassHierarchy, ClassifyAlgo, ConjunctiveQuery, DataTerm, EntailmentResult, FilterExpr,
@@ -137,8 +152,9 @@ pub use services::{
     OntologyDeltaReport, OrderBy, ProfileHint, ProfilePath, ProfileRejection,
     PseudoModelCacheStats, QueryAtom, QueryFilter, QueryReport, QueryValue, QueryVar, Realization,
     RealizationDelta, RealizeCallCounts, ReasonerSession, ReasoningSummary,
-    SatisfiabilityCacheStats, SatisfiabilityReport, SatisfiabilityResult, SparqlQuery,
-    SparqlQueryKind, SparqlResult, SubsumptionCacheStats, SubsumptionReport, SubsumptionResult,
+    SatisfiabilityCacheStats, SatisfiabilityReport, SatisfiabilityResult, SparqlPropertyPath,
+    SparqlQuery, SparqlQueryKind, SparqlResult, SubsumptionCacheStats, SubsumptionReport,
+    SubsumptionResult,
     SymmetryQueryStats, TypeExtensionStats, classify, classify_with_algo,
     classify_with_algo_and_forall, classify_with_algo_and_threads, classify_with_algo_forall_merge,
     classify_with_cancel, classify_with_options, classify_with_profile_hint,

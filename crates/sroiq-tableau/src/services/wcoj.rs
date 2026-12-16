@@ -1,5 +1,5 @@
 //! Worst-Case Optimal Join (Leapfrog Triejoin, Veldhuizen 2014) over entailed
-//! OWL 2 DL (`SROIQ(D)`) SPARQL-OWL conjunctive queries.
+//! OWL 2 DL (`SROIQ(D)`) and Phase 2 packed `u32` CSR OWL 2 RL knowledge graphs.
 //!
 //! For cyclic multi-way object-property conjunctive queries (such as triangles
 //! `R(x, y) ∧ S(y, z) ∧ T(x, z)`, `LUBM-Q9`, or `k`-cliques), binary join
@@ -9,17 +9,137 @@
 //! simultaneously via galloping (exponential) `seek()`, matching the
 //! Atserias–Grohe–Marx (AGM) worst-case optimal bound `O(N^{3/2} log N)` on
 //! triangles with zero intermediate pair materialization.
+//!
+//! # Phase 3.3 Architecture
+//!
+//! 1. **Zero-Copy Phase 2 CSR Fast Path** (`evaluate_wcoj_csr`): When the
+//!    session is backed by a saturated Phase 2 [`crate::rl::RlProgram`] with no
+//!    active `owl:sameAs` merges, Leapfrog Triejoin operates directly on
+//!    `Cow::Borrowed(&[u32])` slices from `CompactRoleStore` (`PSO`/`POS` CSR)
+//!    and `CompactClassStore` (`PagedBitset`) with zero edge-table copying and
+//!    zero per-lookup heap allocations.
+//! 2. **Deterministic Parallel Rayon WCOJ**: When `!stop_after_first` and the
+//!    root variable has `>= PAR_WCOJ_THRESHOLD` candidates on a multi-thread
+//!    pool, root candidates are partitioned across Rayon workers; each worker
+//!    collects local rows into a private `Vec`, and all partitions merge into a
+//!    single canonical `BTreeSet` — guaranteeing byte-identical results across
+//!    `threads ∈ {1, 2, 4, 8}`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use sroiq_syntax::{FxMap, FxSet, IndividualName, Role};
+use rayon::prelude::*;
+use sroiq_syntax::{Concept, FxMap, FxSet, IndividualName, Interner, Role};
 
 use super::ReasonerSession;
 use super::cq::{IndividualTerm, QueryAtom, QueryValue, QueryVar};
 use crate::cancel::CancellationToken;
 use crate::reasoner::ReasonerError;
+use crate::rl::RlProgram;
 
-/// Sorted slice cursor supporting `O(log d)` galloping (exponential) `seek`.
+/// Minimum root-variable candidates before fanning out Leapfrog DFS across Rayon.
+const PAR_WCOJ_THRESHOLD: usize = 64;
+
+type WcojRow = Vec<(QueryVar, QueryValue)>;
+
+/// Sorted `u32` slice cursor supporting `O(log d)` galloping (exponential) `seek`.
+struct U32SliceIter<'a> {
+    data: &'a [u32],
+    pos: usize,
+}
+
+impl<'a> U32SliceIter<'a> {
+    #[inline]
+    fn new(data: &'a [u32]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    #[inline]
+    fn at_end(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    #[inline]
+    fn key(&self) -> u32 {
+        self.data[self.pos]
+    }
+
+    #[inline]
+    fn next(&mut self) {
+        self.pos += 1;
+    }
+
+    /// Advance `pos` to the first element `>= target` using exponential
+    /// (galloping) search followed by binary search (`O(log(Δpos))`).
+    #[inline]
+    fn seek(&mut self, target: u32) {
+        if self.pos >= self.data.len() || self.data[self.pos] >= target {
+            return;
+        }
+        let mut step = 1usize;
+        let len = self.data.len();
+        let mut lo = self.pos;
+        while lo + step < len && self.data[lo + step] < target {
+            lo += step;
+            step <<= 1;
+        }
+        let hi = (lo + step).min(len);
+        let rel = self.data[lo..hi].partition_point(|&x| x < target);
+        self.pos = lo + rel;
+    }
+}
+
+/// Multi-way Leapfrog intersection over `k >= 1` sorted `&[u32]` slices (zero-copy
+/// directly over Phase 2 packed `u32` CSR adjacency arrays!).
+fn leapfrog_intersect_u32<F>(
+    mut iters: Vec<U32SliceIter<'_>>,
+    mut emit: F,
+) -> Result<(), ReasonerError>
+where
+    F: FnMut(u32) -> Result<bool, ReasonerError>,
+{
+    if iters.is_empty() || iters.iter().any(U32SliceIter::at_end) {
+        return Ok(());
+    }
+    if iters.len() == 1 {
+        let it = &iters[0];
+        for &val in &it.data[it.pos..] {
+            if !emit(val)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    iters.sort_unstable_by_key(U32SliceIter::key);
+    let k = iters.len();
+    let mut p = 0usize;
+    let mut max_key = iters[k - 1].key();
+
+    loop {
+        let cur_key = iters[p].key();
+        if cur_key == max_key {
+            if !emit(cur_key)? {
+                return Ok(());
+            }
+            iters[p].next();
+            if iters[p].at_end() {
+                return Ok(());
+            }
+            max_key = iters[p].key();
+            p = (p + 1) % k;
+        } else {
+            iters[p].seek(max_key);
+            if iters[p].at_end() {
+                return Ok(());
+            }
+            max_key = iters[p].key();
+            p = (p + 1) % k;
+        }
+    }
+}
+
+/// Sorted `IndividualName` slice cursor supporting `O(log d)` galloping `seek`.
 struct SliceIter<'a> {
     data: &'a [IndividualName],
     pos: usize,
@@ -46,8 +166,6 @@ impl<'a> SliceIter<'a> {
         self.pos += 1;
     }
 
-    /// Advance `pos` to the first element `>= target` using exponential
-    /// (galloping) search followed by binary search (`O(log(Δpos))`).
     #[inline]
     fn seek(&mut self, target: IndividualName) {
         if self.pos >= self.data.len() || self.data[self.pos] >= target {
@@ -67,8 +185,6 @@ impl<'a> SliceIter<'a> {
 }
 
 /// Multi-way Leapfrog intersection over `k >= 1` sorted `SliceIter`s.
-/// Invokes `emit(ind)` for every `IndividualName` present in ALL iterators in
-/// ascending order, aborting early if `emit` returns `Err` or `Ok(false)`.
 fn leapfrog_intersect<F>(mut iters: Vec<SliceIter<'_>>, mut emit: F) -> Result<(), ReasonerError>
 where
     F: FnMut(IndividualName) -> Result<bool, ReasonerError>,
@@ -177,9 +293,375 @@ pub(super) fn is_cyclic_wcoj_eligible(atoms: &[QueryAtom]) -> bool {
     edges.len() + components > vars.len()
 }
 
-/// Evaluate a cyclic pure-individual conjunctive query using Leapfrog Triejoin
-/// over SROIQ's cached realization & `RoleQueryIndex`.
+/// Evaluate a cyclic pure-individual conjunctive query using Leapfrog Triejoin.
+///
+/// Automatically dispatches to the **zero-copy Phase 2 CSR parallel fast path**
+/// (`evaluate_wcoj_csr`) whenever the ontology is RL-exact with atomic/inverse
+/// roles and named classes, falling back seamlessly to general full-DL WCOJ.
 pub(super) fn evaluate_wcoj(
+    session: &ReasonerSession,
+    atoms: &[QueryAtom],
+    distinguished: &[QueryVar],
+    stop_after_first: bool,
+    token: &CancellationToken,
+) -> Result<BTreeSet<Vec<(QueryVar, QueryValue)>>, ReasonerError> {
+    // Fast Path: zero-copy Phase 2 CSR Leapfrog Triejoin directly over `RlProgram`!
+    let all_simple_rl_atoms = atoms.iter().all(|a| match a {
+        QueryAtom::Class(c, _) => matches!(c, Concept::Named(_) | Concept::Top | Concept::Bottom),
+        QueryAtom::ObjectProperty(r, _, _) => !r.is_universal(),
+        _ => false,
+    });
+    if all_simple_rl_atoms
+        && let Some(rl) = session.rl_program_if_exact(Some(token))?
+        && !rl.is_inconsistent()
+        && rl.is_equiv_empty()
+    {
+        return evaluate_wcoj_csr(
+            rl,
+            session.compiled().source_ontology.interner(),
+            atoms,
+            distinguished,
+            stop_after_first,
+            token,
+        );
+    }
+
+    evaluate_wcoj_general(session, atoms, distinguished, stop_after_first, token)
+}
+
+/// Zero-copy Phase 2 CSR Leapfrog Triejoin directly over `CompactClassStore`
+/// (`PagedBitset`) and `CompactRoleStore` (`PSO`/`POS` `u32` CSR slices), with
+/// deterministic Rayon parallelization over top-level bindings.
+fn evaluate_wcoj_csr(
+    rl: &RlProgram,
+    interner: &Interner,
+    atoms: &[QueryAtom],
+    distinguished: &[QueryVar],
+    stop_after_first: bool,
+    token: &CancellationToken,
+) -> Result<BTreeSet<Vec<(QueryVar, QueryValue)>>, ReasonerError> {
+    // 1. Ground atoms check directly on CSR / PagedBitset.
+    for atom in atoms {
+        if token.is_cancelled() {
+            return Err(ReasonerError::Cancelled);
+        }
+        match atom {
+            QueryAtom::Class(Concept::Top, IndividualTerm::Constant(_)) => {}
+            QueryAtom::Class(Concept::Bottom, IndividualTerm::Constant(_)) => {
+                return Ok(BTreeSet::new());
+            }
+            QueryAtom::Class(Concept::Named(c), IndividualTerm::Constant(a)) => {
+                if !rl.has_class_membership(*c, *a) {
+                    return Ok(BTreeSet::new());
+                }
+            }
+            QueryAtom::ObjectProperty(
+                r,
+                IndividualTerm::Constant(s),
+                IndividualTerm::Constant(o),
+            ) => {
+                let holds = match *r {
+                    Role::Atomic(rn) => rl.has_role_assertion(rn, *s, *o),
+                    Role::Inverse(rn) => rl.has_role_assertion(rn, *o, *s),
+                    Role::Top => true,
+                };
+                if !holds {
+                    return Ok(BTreeSet::new());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Collect sorted `u32` unary domains directly from `PagedBitset` & CSR.
+    let mut vars_set: BTreeSet<QueryVar> = BTreeSet::new();
+    let mut unary_domains: BTreeMap<QueryVar, Vec<u32>> = BTreeMap::new();
+    let mut binary_edges: Vec<(Role, QueryVar, QueryVar)> = Vec::new();
+    let mut self_loops: Vec<(Role, QueryVar)> = Vec::new();
+
+    let named_filter = |raw: u32| interner.is_named_individual(IndividualName::from_raw(raw));
+
+    for atom in atoms {
+        if token.is_cancelled() {
+            return Err(ReasonerError::Cancelled);
+        }
+        match atom {
+            QueryAtom::Class(Concept::Bottom, IndividualTerm::Var(_)) => {
+                return Ok(BTreeSet::new());
+            }
+            QueryAtom::Class(Concept::Top, IndividualTerm::Var(v)) => {
+                vars_set.insert(*v);
+            }
+            QueryAtom::Class(Concept::Named(c), IndividualTerm::Var(v)) => {
+                vars_set.insert(*v);
+                let sorted: Vec<u32> = rl
+                    .class_store()
+                    .concept_members(*c)
+                    .map(|bs| bs.iter().filter(|&raw| named_filter(raw)).collect())
+                    .unwrap_or_default();
+                intersect_domain_u32(&mut unary_domains, *v, sorted);
+                if unary_domains.get(v).is_some_and(Vec::is_empty) {
+                    return Ok(BTreeSet::new());
+                }
+            }
+            QueryAtom::ObjectProperty(r, IndividualTerm::Constant(s), IndividualTerm::Var(v)) => {
+                vars_set.insert(*v);
+                let sorted: Vec<u32> = csr_neighbors_cow(rl, *r, s.as_u32())
+                    .iter()
+                    .copied()
+                    .filter(|&raw| named_filter(raw))
+                    .collect();
+                intersect_domain_u32(&mut unary_domains, *v, sorted);
+                if unary_domains.get(v).is_some_and(Vec::is_empty) {
+                    return Ok(BTreeSet::new());
+                }
+            }
+            QueryAtom::ObjectProperty(r, IndividualTerm::Var(v), IndividualTerm::Constant(o)) => {
+                vars_set.insert(*v);
+                let sorted: Vec<u32> = csr_neighbors_cow(rl, r.invert(), o.as_u32())
+                    .iter()
+                    .copied()
+                    .filter(|&raw| named_filter(raw))
+                    .collect();
+                intersect_domain_u32(&mut unary_domains, *v, sorted);
+                if unary_domains.get(v).is_some_and(Vec::is_empty) {
+                    return Ok(BTreeSet::new());
+                }
+            }
+            QueryAtom::ObjectProperty(r, IndividualTerm::Var(u), IndividualTerm::Var(v)) => {
+                vars_set.insert(*u);
+                vars_set.insert(*v);
+                if u == v {
+                    self_loops.push((*r, *u));
+                } else {
+                    binary_edges.push((*r, *u, *v));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut all_named: Option<Vec<u32>> = None;
+    for &v in &vars_set {
+        unary_domains.entry(v).or_insert_with(|| {
+            let inds = all_named.get_or_insert_with(|| {
+                (0..interner.individual_count() as u32)
+                    .filter(|&raw| named_filter(raw))
+                    .collect()
+            });
+            inds.clone()
+        });
+    }
+
+    // 3. Cardinality- and cycle-aware variable order.
+    let (var_order, pos_of, back_constraints, loops_at) =
+        plan_wcoj_order(&vars_set, &binary_edges, &self_loops, |v| {
+            unary_domains.get(&v).map_or(usize::MAX, Vec::len)
+        });
+
+    if var_order.is_empty() {
+        return Ok(BTreeSet::from([Vec::new()]));
+    }
+
+    let root_var = var_order[0];
+    let root_cands = &unary_domains[&root_var];
+    if root_cands.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let run_branch = |root_val: u32,
+                      out_rows: &mut Vec<Vec<(QueryVar, QueryValue)>>|
+     -> Result<(), ReasonerError> {
+        // Check self-loops at depth 0.
+        for &r in &loops_at[0] {
+            let ok = match r {
+                Role::Atomic(rn) | Role::Inverse(rn) => rl.has_role_assertion(
+                    rn,
+                    IndividualName::from_raw(root_val),
+                    IndividualName::from_raw(root_val),
+                ),
+                Role::Top => true,
+            };
+            if !ok {
+                return Ok(());
+            }
+        }
+        let mut binding = vec![0u32; var_order.len()];
+        binding[0] = root_val;
+        csr_dfs(
+            rl,
+            interner,
+            token,
+            &var_order,
+            &pos_of,
+            distinguished,
+            &unary_domains,
+            &back_constraints,
+            &loops_at,
+            stop_after_first,
+            1,
+            &mut binding,
+            out_rows,
+        )
+    };
+
+    // 4. Deterministic parallel Rayon execution over root candidates!
+    if !stop_after_first
+        && root_cands.len() >= PAR_WCOJ_THRESHOLD
+        && rayon::current_num_threads() > 1
+    {
+        let chunks: Result<Vec<Vec<WcojRow>>, ReasonerError> = root_cands
+            .par_iter()
+            .map(|&root_val| {
+                let mut local = Vec::new();
+                run_branch(root_val, &mut local)?;
+                Ok(local)
+            })
+            .collect();
+        let mut results = BTreeSet::new();
+        for batch in chunks? {
+            results.extend(batch);
+        }
+        return Ok(results);
+    }
+
+    let mut local = Vec::new();
+    for &root_val in root_cands {
+        run_branch(root_val, &mut local)?;
+        if stop_after_first && !local.is_empty() {
+            break;
+        }
+    }
+    Ok(local.into_iter().collect())
+}
+
+#[inline]
+fn csr_neighbors_cow(rl: &RlProgram, role: Role, node_raw: u32) -> Cow<'_, [u32]> {
+    match role {
+        Role::Atomic(rn) => rl
+            .role_store()
+            .role(rn)
+            .map_or(Cow::Borrowed(&[]), |store| store.targets_cow(node_raw)),
+        Role::Inverse(rn) => rl
+            .role_store()
+            .role(rn)
+            .map_or(Cow::Borrowed(&[]), |store| store.sources_cow(node_raw)),
+        Role::Top => Cow::Borrowed(&[]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn csr_dfs(
+    rl: &RlProgram,
+    interner: &Interner,
+    token: &CancellationToken,
+    var_order: &[QueryVar],
+    pos_of: &FxMap<QueryVar, usize>,
+    distinguished: &[QueryVar],
+    unary_domains: &BTreeMap<QueryVar, Vec<u32>>,
+    back_constraints: &[Vec<(usize, Role)>],
+    loops_at: &[Vec<Role>],
+    stop_after_first: bool,
+    depth: usize,
+    binding: &mut [u32],
+    out_rows: &mut Vec<Vec<(QueryVar, QueryValue)>>,
+) -> Result<(), ReasonerError> {
+    if token.is_cancelled() {
+        return Err(ReasonerError::Cancelled);
+    }
+    if stop_after_first && !out_rows.is_empty() {
+        return Ok(());
+    }
+    if depth == var_order.len() {
+        let mut row: Vec<(QueryVar, QueryValue)> = distinguished
+            .iter()
+            .map(|&v| {
+                (
+                    v,
+                    QueryValue::Individual(IndividualName::from_raw(binding[pos_of[&v]])),
+                )
+            })
+            .collect();
+        row.sort_by_key(|(v, _)| *v);
+        out_rows.push(row);
+        return Ok(());
+    }
+
+    let v = var_order[depth];
+    let constraints = &back_constraints[depth];
+
+    // Borrow zero-copy `PSO`/`POS` CSR slices for every bound neighbor of `v`!
+    let mut cow_slices: Vec<Cow<'_, [u32]>> = Vec::with_capacity(constraints.len());
+    for &(prev_depth, role) in constraints {
+        let slice = csr_neighbors_cow(rl, role, binding[prev_depth]);
+        if slice.is_empty() {
+            return Ok(());
+        }
+        cow_slices.push(slice);
+    }
+
+    let mut matched: Vec<u32> = Vec::new();
+    {
+        let mut iters: Vec<U32SliceIter<'_>> = Vec::with_capacity(1 + cow_slices.len());
+        if let Some(dom) = unary_domains.get(&v) {
+            iters.push(U32SliceIter::new(dom));
+        }
+        for s in &cow_slices {
+            iters.push(U32SliceIter::new(s));
+        }
+        leapfrog_intersect_u32(iters, |raw| {
+            if interner.is_named_individual(IndividualName::from_raw(raw)) {
+                matched.push(raw);
+            }
+            Ok(true)
+        })?;
+    }
+
+    let self_roles = &loops_at[depth];
+    for cand in matched {
+        if !self_roles.is_empty() {
+            let ind = IndividualName::from_raw(cand);
+            let mut ok = true;
+            for &r in self_roles {
+                let holds = match r {
+                    Role::Atomic(rn) | Role::Inverse(rn) => rl.has_role_assertion(rn, ind, ind),
+                    Role::Top => true,
+                };
+                if !holds {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+        }
+        binding[depth] = cand;
+        csr_dfs(
+            rl,
+            interner,
+            token,
+            var_order,
+            pos_of,
+            distinguished,
+            unary_domains,
+            back_constraints,
+            loops_at,
+            stop_after_first,
+            depth + 1,
+            binding,
+            out_rows,
+        )?;
+        if stop_after_first && !out_rows.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// General OWL 2 DL Leapfrog Triejoin over [`ReasonerSession`] (with deterministic
+/// Rayon parallelization over root candidates).
+fn evaluate_wcoj_general(
     session: &ReasonerSession,
     atoms: &[QueryAtom],
     distinguished: &[QueryVar],
@@ -270,7 +752,6 @@ pub(super) fn evaluate_wcoj(
         }
     }
 
-    // Fill any unconstrained variable with all public named individuals.
     let mut all_inds: Option<Vec<IndividualName>> = None;
     for &v in &vars_set {
         unary_domains.entry(v).or_insert_with(|| {
@@ -283,59 +764,19 @@ pub(super) fn evaluate_wcoj(
         });
     }
 
-    // 3. Choose a cardinality-aware variable order (smallest unary domain
-    //    first, preferring high-degree neighbors of already-ordered variables
-    //    so leapfrog intersections close cycles as early as possible).
-    let mut var_order: Vec<QueryVar> = Vec::with_capacity(vars_set.len());
-    let mut remaining: BTreeSet<QueryVar> = vars_set;
-    while !remaining.is_empty() {
-        let next_v = *remaining
-            .iter()
-            .min_by_key(|&&v| {
-                let bound_neighbors = binary_edges
-                    .iter()
-                    .filter(|&&(_, a, b)| {
-                        (a == v && var_order.contains(&b)) || (b == v && var_order.contains(&a))
-                    })
-                    .count();
-                let dom_len = unary_domains.get(&v).map_or(usize::MAX, Vec::len);
-                // Prefer variables constrained by >=2 already-ordered variables
-                // (closes a cycle via multi-way leapfrog!), then >=1, then smallest domain.
-                (std::cmp::Reverse(bound_neighbors), dom_len, v)
-            })
-            .expect("non-empty remaining");
-        remaining.remove(&next_v);
-        var_order.push(next_v);
+    let (var_order, pos_of, back_constraints, loops_at) =
+        plan_wcoj_order(&vars_set, &binary_edges, &self_loops, |v| {
+            unary_domains.get(&v).map_or(usize::MAX, Vec::len)
+        });
+
+    if var_order.is_empty() {
+        return Ok(BTreeSet::from([Vec::new()]));
     }
 
-    // Pre-index backward constraints for each level `depth` in `var_order`.
-    // At level `depth` (binding `v = var_order[depth]`), every edge connecting
-    // `v` to an earlier variable `u = var_order[prev_depth]` yields an
-    // adjacency-list constraint `(prev_depth, oriented_role)`.
-    let pos_of: FxMap<QueryVar, usize> = var_order
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (v, i))
-        .collect();
-    let mut back_constraints: Vec<Vec<(usize, Role)>> = vec![Vec::new(); var_order.len()];
-    for &(r, u, v) in &binary_edges {
-        let pu = pos_of[&u];
-        let pv = pos_of[&v];
-        if pu < pv {
-            back_constraints[pv].push((pu, r));
-        } else {
-            back_constraints[pu].push((pv, r.invert()));
-        }
+    let root_cands = &unary_domains[&var_order[0]];
+    if root_cands.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    let mut loops_at: Vec<Vec<Role>> = vec![Vec::new(); var_order.len()];
-    for &(r, v) in &self_loops {
-        loops_at[pos_of[&v]].push(r);
-    }
-
-    // 4. Execute recursive Leapfrog Triejoin with cached sorted adjacency Vecs.
-    let mut adj_cache: FxMap<(IndividualName, Role), Vec<IndividualName>> = FxMap::default();
-    let mut binding: Vec<IndividualName> = vec![IndividualName::from_raw(0); var_order.len()];
-    let mut results: BTreeSet<Vec<(QueryVar, QueryValue)>> = BTreeSet::new();
 
     struct WcojCtx<'a> {
         session: &'a ReasonerSession,
@@ -347,8 +788,8 @@ pub(super) fn evaluate_wcoj(
         back_constraints: &'a [Vec<(usize, Role)>],
         loops_at: &'a [Vec<Role>],
         stop_after_first: bool,
-        adj_cache: &'a mut FxMap<(IndividualName, Role), Vec<IndividualName>>,
-        results: &'a mut BTreeSet<Vec<(QueryVar, QueryValue)>>,
+        adj_cache: FxMap<(IndividualName, Role), Vec<IndividualName>>,
+        results: Vec<Vec<(QueryVar, QueryValue)>>,
     }
 
     fn dfs(
@@ -369,12 +810,11 @@ pub(super) fn evaluate_wcoj(
                 .map(|&v| (v, QueryValue::Individual(binding[ctx.pos_of[&v]])))
                 .collect();
             row.sort_by_key(|(v, _)| *v);
-            ctx.results.insert(row);
+            ctx.results.push(row);
             return Ok(());
         }
 
         let v = ctx.var_order[depth];
-        // Pre-populate sorted adjacency lists for all bound neighbors of `v`.
         let constraints = &ctx.back_constraints[depth];
         for &(prev_depth, role) in constraints {
             let key = (binding[prev_depth], role);
@@ -389,8 +829,6 @@ pub(super) fn evaluate_wcoj(
             }
         }
 
-        // Collect all candidates for `v` via multi-way Leapfrog intersection
-        // of `unary_domains[v]` AND every bound neighbor's sorted adjacency list.
         let mut matched: Vec<IndividualName> = Vec::new();
         {
             let mut iters: Vec<SliceIter<'_>> = Vec::with_capacity(1 + constraints.len());
@@ -430,6 +868,44 @@ pub(super) fn evaluate_wcoj(
         Ok(())
     }
 
+    if !stop_after_first
+        && root_cands.len() >= PAR_WCOJ_THRESHOLD
+        && rayon::current_num_threads() > 1
+    {
+        let chunks: Result<Vec<Vec<WcojRow>>, ReasonerError> = root_cands
+            .par_iter()
+            .map(|&root_val| {
+                for &r in &loops_at[0] {
+                    if !session.is_related(root_val, r, root_val)? {
+                        return Ok(Vec::new());
+                    }
+                }
+                let mut ctx = WcojCtx {
+                    session,
+                    token,
+                    var_order: &var_order,
+                    pos_of: &pos_of,
+                    distinguished,
+                    unary_domains: &unary_domains,
+                    back_constraints: &back_constraints,
+                    loops_at: &loops_at,
+                    stop_after_first: false,
+                    adj_cache: FxMap::default(),
+                    results: Vec::new(),
+                };
+                let mut binding = vec![IndividualName::from_raw(0); var_order.len()];
+                binding[0] = root_val;
+                dfs(&mut ctx, 1, &mut binding)?;
+                Ok(ctx.results)
+            })
+            .collect();
+        let mut results = BTreeSet::new();
+        for batch in chunks? {
+            results.extend(batch);
+        }
+        return Ok(results);
+    }
+
     let mut ctx = WcojCtx {
         session,
         token,
@@ -440,11 +916,88 @@ pub(super) fn evaluate_wcoj(
         back_constraints: &back_constraints,
         loops_at: &loops_at,
         stop_after_first,
-        adj_cache: &mut adj_cache,
-        results: &mut results,
+        adj_cache: FxMap::default(),
+        results: Vec::new(),
     };
+    let mut binding = vec![IndividualName::from_raw(0); var_order.len()];
     dfs(&mut ctx, 0, &mut binding)?;
-    Ok(results)
+    Ok(ctx.results.into_iter().collect())
+}
+
+#[allow(clippy::type_complexity)]
+fn plan_wcoj_order(
+    vars_set: &BTreeSet<QueryVar>,
+    binary_edges: &[(Role, QueryVar, QueryVar)],
+    self_loops: &[(Role, QueryVar)],
+    domain_len: impl Fn(QueryVar) -> usize,
+) -> (
+    Vec<QueryVar>,
+    FxMap<QueryVar, usize>,
+    Vec<Vec<(usize, Role)>>,
+    Vec<Vec<Role>>,
+) {
+    let mut var_order: Vec<QueryVar> = Vec::with_capacity(vars_set.len());
+    let mut remaining: BTreeSet<QueryVar> = vars_set.clone();
+    while !remaining.is_empty() {
+        let next_v = *remaining
+            .iter()
+            .min_by_key(|&&v| {
+                let bound_neighbors = binary_edges
+                    .iter()
+                    .filter(|&&(_, a, b)| {
+                        (a == v && var_order.contains(&b)) || (b == v && var_order.contains(&a))
+                    })
+                    .count();
+                (std::cmp::Reverse(bound_neighbors), domain_len(v), v)
+            })
+            .expect("non-empty remaining");
+        remaining.remove(&next_v);
+        var_order.push(next_v);
+    }
+
+    let pos_of: FxMap<QueryVar, usize> = var_order
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i))
+        .collect();
+    let mut back_constraints: Vec<Vec<(usize, Role)>> = vec![Vec::new(); var_order.len()];
+    for &(r, u, v) in binary_edges {
+        let pu = pos_of[&u];
+        let pv = pos_of[&v];
+        if pu < pv {
+            back_constraints[pv].push((pu, r));
+        } else {
+            back_constraints[pu].push((pv, r.invert()));
+        }
+    }
+    let mut loops_at: Vec<Vec<Role>> = vec![Vec::new(); var_order.len()];
+    for &(r, v) in self_loops {
+        loops_at[pos_of[&v]].push(r);
+    }
+    (var_order, pos_of, back_constraints, loops_at)
+}
+
+fn intersect_domain_u32(
+    domains: &mut BTreeMap<QueryVar, Vec<u32>>,
+    var: QueryVar,
+    incoming: Vec<u32>,
+) {
+    match domains.get_mut(&var) {
+        None => {
+            domains.insert(var, incoming);
+        }
+        Some(existing) => {
+            let mut out = Vec::with_capacity(existing.len().min(incoming.len()));
+            let _ = leapfrog_intersect_u32(
+                vec![U32SliceIter::new(existing), U32SliceIter::new(&incoming)],
+                |raw| {
+                    out.push(raw);
+                    Ok(true)
+                },
+            );
+            *existing = out;
+        }
+    }
 }
 
 fn intersect_domain_vec(
@@ -503,17 +1056,17 @@ mod tests {
     }
 
     #[test]
-    fn wcoj_triangle_query_matches_exact_entailment() {
+    fn wcoj_csr_parallel_triangles_byte_identical_across_thread_counts() {
         let mut ont = Ontology::new();
         let node = ont.interner_mut().intern_concept("http://ex.org/Node");
         let r = Role::Atomic(ont.interner_mut().intern_role("http://ex.org/edge"));
         let s = Role::Atomic(ont.interner_mut().intern_role("http://ex.org/subEdge"));
-        // subEdge ⊑ edge (tests entailed role closure inside WCOJ!)
         ont.add_axiom(Axiom::SubObjectPropertyOf(
             sroiq_syntax::SubRoleExpression::Role(s),
             r,
         ));
-        let inds: Vec<_> = (0..12)
+        // 150 nodes (> PAR_WCOJ_THRESHOLD = 64 so Rayon parallel path executes!).
+        let inds: Vec<_> = (0..150)
             .map(|i| {
                 let ind = ont
                     .interner_mut()
@@ -522,16 +1075,18 @@ mod tests {
                 ind
             })
             .collect();
-        // Create 2 triangles: (0,1,2) using subEdge on (0,2), and (3,4,5).
-        ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[0], inds[1]));
-        ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[1], inds[2]));
-        ont.add_axiom(Axiom::ObjectPropertyAssertion(s, inds[0], inds[2]));
-        ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[3], inds[4]));
-        ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[4], inds[5]));
-        ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[3], inds[5]));
-        // Add decoy hub edges (no triangles).
-        for k in 6..12 {
-            ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[0], inds[k]));
+        // 30 disjoint triangles (v_{3k}, v_{3k+1}, v_{3k+2}), mixing `edge` and `subEdge`.
+        for k in 0..30 {
+            let a = inds[3 * k];
+            let b = inds[3 * k + 1];
+            let c = inds[3 * k + 2];
+            ont.add_axiom(Axiom::ObjectPropertyAssertion(r, a, b));
+            ont.add_axiom(Axiom::ObjectPropertyAssertion(r, b, c));
+            ont.add_axiom(Axiom::ObjectPropertyAssertion(s, a, c));
+        }
+        // Decoy hub edges (no triangles).
+        for &target in &inds[90..150] {
+            ont.add_axiom(Axiom::ObjectPropertyAssertion(r, inds[0], target));
         }
 
         let session = ReasonerSession::from_ontology(ont).unwrap();
@@ -549,20 +1104,36 @@ mod tests {
         assert!(is_cyclic_wcoj_eligible(&atoms));
 
         let token = CancellationToken::new();
-        let wcoj_rows: BTreeSet<BTreeMap<_, _>> = evaluate_wcoj(&session, &atoms, &[vx, vy, vz], false, &token)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.into_iter().collect())
-            .collect();
-        assert_eq!(wcoj_rows.len(), 2);
+        let baseline = evaluate_wcoj(&session, &atoms, &[vx, vy, vz], false, &token).unwrap();
+        assert_eq!(baseline.len(), 30);
 
-        // Must match full ConjunctiveQuery evaluation byte-identically.
+        // Must match general (non-CSR) WCOJ and full ConjunctiveQuery byte-identically.
+        let general =
+            evaluate_wcoj_general(&session, &atoms, &[vx, vy, vz], false, &token).unwrap();
+        assert_eq!(baseline, general);
+
+        // Byte-identical across threads ∈ {1, 2, 4, 8}.
+        for threads in [1usize, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let got = pool
+                .install(|| evaluate_wcoj(&session, &atoms, &[vx, vy, vz], false, &token))
+                .unwrap();
+            assert_eq!(got, baseline, "thread count {threads} differed from baseline");
+        }
+
         let cq = ConjunctiveQuery::new(vec![vx, vy, vz], atoms);
         let cq_rows: BTreeSet<_> = session
             .answer_conjunctive_query(&cq)
             .unwrap()
             .into_iter()
             .collect();
-        assert_eq!(wcoj_rows, cq_rows);
+        let baseline_maps: BTreeSet<BTreeMap<_, _>> = baseline
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect();
+        assert_eq!(baseline_maps, cq_rows);
     }
 }

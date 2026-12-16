@@ -1208,6 +1208,8 @@ dependencies = [
  "dashmap",
  "indexmap",
  "once_cell",
+ "oxrdf",
+ "oxttl",
  "proptest",
  "rayon",
  "rustc-hash",

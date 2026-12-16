@@ -93,6 +93,195 @@ impl XsdPattern {
     }
 }
 
+/// Evaluate an unanchored XPath/SPARQL/SHACL regular expression against `value`
+/// with optional flag characters (`"i"` case-insensitive, `"s"` dot matches
+/// newline, `"m"` multiline `^`/`$`, `"x"` ignore whitespace).
+///
+/// Uses a bounded Thompson NFA (linear time in `value.len()`, immune to
+/// catastrophic backtracking).
+pub(super) fn regex_matches_with_flags(
+    pattern: &str,
+    value: &str,
+    flags: Option<&str>,
+) -> Result<bool, String> {
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return Err(format!(
+            "regex pattern is {} bytes; limit is {MAX_PATTERN_BYTES}",
+            pattern.len()
+        ));
+    }
+    let mut case_insensitive = false;
+    let mut dot_matches_new_line = false;
+    let mut multi_line = false;
+    let mut ignore_whitespace = false;
+    if let Some(f) = flags {
+        for ch in f.chars() {
+            match ch {
+                'i' => case_insensitive = true,
+                's' => dot_matches_new_line = true,
+                'm' => multi_line = true,
+                'x' => ignore_whitespace = true,
+                other => return Err(format!("unsupported regex flag '{other}'")),
+            }
+        }
+    }
+
+    // Parse top-level `^` / `$` anchors cleanly (outside character classes /
+    // escapes). For alternations like `^foo$|^bar$`, check top-level branches.
+    let top_branches = split_top_level_alternation(pattern);
+    if top_branches.len() > 1
+        && top_branches
+            .iter()
+            .any(|b| b.starts_with('^') || ends_with_unescaped_dollar(b))
+    {
+        for branch in top_branches {
+            if regex_matches_with_flags(branch, value, flags)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    let mut body = pattern;
+    let anchor_start = if let Some(rest) = body.strip_prefix('^') {
+        body = rest;
+        true
+    } else {
+        false
+    };
+    let anchor_end = if ends_with_unescaped_dollar(body) {
+        body = &body[..body.len() - 1];
+        true
+    } else {
+        false
+    };
+
+    let hir = ParserBuilder::new()
+        .nest_limit(256)
+        .octal(false)
+        .utf8(true)
+        .unicode(true)
+        .case_insensitive(case_insensitive)
+        .dot_matches_new_line(dot_matches_new_line)
+        .multi_line(false)
+        .ignore_whitespace(ignore_whitespace)
+        .build()
+        .parse(body)
+        .map_err(|error| format!("invalid regex {pattern:?}: {error}"))?;
+
+    let mut builder = NfaBuilder::default();
+    let fragment = builder.compile(&hir)?;
+    let nfa = builder.finish(fragment);
+
+    let run_single = |text: &str| -> bool {
+        let start = nfa.start_subset();
+        if anchor_start && anchor_end {
+            let mut state = start;
+            for ch in text.chars() {
+                state = nfa.step(&state, ch as u32);
+                if state.is_empty() {
+                    return false;
+                }
+            }
+            return nfa.accepts(&state);
+        }
+        if anchor_start {
+            let mut state = start;
+            if nfa.accepts(&state) {
+                return true;
+            }
+            for ch in text.chars() {
+                state = nfa.step(&state, ch as u32);
+                if state.is_empty() {
+                    return false;
+                }
+                if nfa.accepts(&state) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if anchor_end {
+            let mut state = start.clone();
+            for ch in text.chars() {
+                state = nfa.step(&state, ch as u32);
+                state.extend_from_slice(&start);
+                state.sort_unstable();
+                state.dedup();
+            }
+            return nfa.accepts(&state);
+        }
+        // Unanchored substring search in linear time: inject `start` before
+        // every character.
+        let mut state = start.clone();
+        if nfa.accepts(&state) {
+            return true;
+        }
+        for ch in text.chars() {
+            state = nfa.step(&state, ch as u32);
+            if nfa.accepts(&state) {
+                return true;
+            }
+            state.extend_from_slice(&start);
+            state.sort_unstable();
+            state.dedup();
+            if nfa.accepts(&state) {
+                return true;
+            }
+        }
+        false
+    };
+
+    if multi_line && (anchor_start || anchor_end) {
+        Ok(value.split('\n').any(run_single))
+    } else {
+        Ok(run_single(value))
+    }
+}
+
+fn ends_with_unescaped_dollar(s: &str) -> bool {
+    if !s.ends_with('$') {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    for b in s[..s.len() - 1].bytes().rev() {
+        if b == b'\\' {
+            backslashes += 1;
+        } else {
+            break;
+        }
+    }
+    backslashes % 2 == 0
+}
+
+fn split_top_level_alternation(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => paren_depth += 1,
+            ')' if !in_class => paren_depth = paren_depth.saturating_sub(1),
+            '|' if !in_class && paren_depth == 0 => {
+                out.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StringLanguage {
     expression: LanguageExpression,

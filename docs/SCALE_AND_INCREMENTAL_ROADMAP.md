@@ -19,9 +19,9 @@ Knowledge-graph reasoning engines historically split into two incompatible categ
 | **Machine-Verified Proofs** | **Lean 4 `v4.36.0`** (44 theorems, 0 `sorry`, 0 custom axioms — incl. `FbfSoundness.lean`) | Extended with columnar/stratified-Datalog proofs (Phase 4) |
 | **Byte-Deterministic Execution** | **100× verified** (seedless `FxMap`/`BTreeSet`) | Preserved across parallel FBF shards & columnar indexes |
 | **Sparse / Modular DL Incremental ABox** | **Sub-ms** Three-Tier Incremental ABox (Tier 0 FBF + Tiers 1–2 Isolation) | Preserved for non-RL $\mathcal{SROIQ}(\mathcal{D})$ ontologies |
-| **Dense / Hub Graph Incremental ABox (DRed/FBF)** | **Phase 1 & 2 Completed**: Deterministic parallel BSP Rayon FBF + `owl:sameAs` union-find (`3.1 µs` p50) | Preserved & extended to stratified Datalog/SHACL (Phase 3) |
-| **10M–100M+ Triple RAM Density** | **Phase 2 Completed**: Packed `u32` columnar / CSR store + contiguous UTF-8 IRI arena (**`8.2 B/fact`**, **`26.3 B/in`** incl. IRI arena) | Preserved across WCOJ SPARQL 1.1 & Datalog (Phase 3) |
-| **Unified Datalog + SHACL + Parallel SPARQL 1.1** | Core SPARQL-OWL + WCOJ `RoleQueryIndex` | **Phase 3**: Stratified Datalog/SWRL (NAF, aggregates, built-ins) + incremental SHACL + parallel WCOJ |
+| **Dense / Hub Graph Incremental ABox (DRed/FBF)** | **Phase 1–3 Completed**: Deterministic parallel BSP Rayon FBF + `owl:sameAs` union-find (`3.1 µs` p50) + stratified Datalog/SHACL FBF | Extended with stratified-Datalog/quotient Lean 4 proofs (Phase 4) |
+| **10M–100M+ Triple RAM Density** | **Phase 2–3 Completed**: Packed `u32` columnar / CSR store + contiguous UTF-8 IRI arena (**`8.2 B/fact`**, **`26.3 B/in`** incl. IRI arena) + zero-copy CSR WCOJ | Preserved across reproducible standard corpora (Phase 4) |
+| **Unified Datalog + SHACL + Parallel SPARQL 1.1** | **Phase 3 Completed**: Stratified Datalog/SWRL (Tarjan SCC, NAF, aggregates, built-ins) + incremental SHACL Core (Turtle + Rust API) + parallel zero-copy CSR WCOJ SPARQL 1.1 + automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Published with reproducible standard-corpus evidence (Phase 4) |
 
 ---
 
@@ -106,24 +106,28 @@ Direct inspection of `crates/sroiq-tableau/src/rl.rs` and `crates/sroiq-tableau/
 
 ---
 
-### Phase 3 — Unified Stratified Datalog, Incremental SHACL, Parallel SPARQL 1.1 & Automatic DL Escalation
+### Phase 3 — Unified Stratified Datalog, Incremental SHACL, Parallel SPARQL 1.1 & Automatic DL Escalation *(Completed)*
 
 **Goal**: Provide a complete declarative rule, validation, and analytical query engine unified with automatic escalation to full $\mathcal{SROIQ}(\mathcal{D})$.
 
-**Planned Architecture**:
-1. **Stratified Datalog + SWRL Engine**:
-   - Compile declarative Datalog rules and OWL 2 SWRL (`Axiom::DlSafeRule`) with Tarjan-SCC stratification analysis.
-   - Support stratified negation-as-failure (`NOT`), grouped aggregates (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`), and built-in evaluators (arithmetic, XSD temporal/string/regex), all incrementally maintained stratum-by-stratum via FBF.
-2. **Incremental SHACL Validation**:
-   - Compile SHACL Core shapes (`sh:minCount`, `sh:maxCount`, `sh:class`, `sh:datatype`, `sh:pattern`, `sh:closed`, property paths) into stratified Datalog violation predicates over the live FBF store so every ABox mutation emits an incremental validation diff in sub-millisecond time.
-3. **Parallel Worst-Case Optimal Join (WCOJ) SPARQL 1.1**:
-   - Connect `sroiq`'s Leapfrog Triejoin (`RoleQueryIndex`) directly to the Phase 2 `u32` CSR indexes for zero-copy cyclic BGP evaluation (`OPTIONAL`, `UNION`, `MINUS`, property paths, `GROUP BY`), deterministically parallelized over top-level bindings.
-4. **Automatic Hybrid Escalation (`RL/Datalog ↔ Full SROIQ(D)`)**:
-   - When an ontology mixes massive ABox graphs with non-RL DL axioms (existential-on-RHS, disjunctions, qualified cardinality $\ge 2$), materialize the RL/Horn consequences in the columnar FBF store and automatically delegate only the localized non-RL residue module to `sroiq`'s hypertableau + finite-model refuter.
+**Deliverables**:
+1. **Stratified Datalog + SWRL Engine (`crates/sroiq-tableau/src/datalog.rs`)**:
+   - Compiled declarative Datalog rules and OWL 2 SWRL (`Axiom::DlSafeRule`) with deterministic Tarjan-SCC stratification analysis (`StratifiedProgram::compile`) rejecting unstratifiable negative/aggregate cycles and unsafe non-range-restricted rules.
+   - Supported stratified negation-as-failure (`NOT`), grouped aggregates (`COUNT`, `COUNT DISTINCT`, `SUM`, `MIN`, `MAX`, `AVG`), and built-in evaluators (arithmetic, semantic comparisons, XSD strings, linear-time Thompson NFA regex with flags, XSD temporal `DateBefore`/`DateAfter`/`DateDiffDays`, and RDF/datatype guards), layered directly over Phase 2's `RlProgram` (`CompactClassStore`, `CompactRoleStore`, `EquivTable`) and indexed `DataPropertyStore`.
+   - Implemented stratum-by-stratum incremental FBF (`StratifiedProgram::apply_delta`): $O(1)$ skip for unaffected strata, semi-naive & DRed/FBF for positive recursive strata, and exact $O(|\Delta_{\text{affected}}|)$ key-local re-evaluation for NAF/aggregate strata (verified across 50-step randomized stateful differential tests).
+2. **Incremental SHACL Core Validation (`crates/sroiq-tableau/src/shacl.rs`)**:
+   - Implemented full W3C SHACL Core validation (`sh:minCount`, `sh:maxCount`, `sh:class` honoring OWL 2 RL inferred types, `sh:datatype`, `sh:nodeKind`, `sh:minLength`/`maxLength`, `sh:pattern`/`flags`, `sh:languageIn`, `sh:uniqueLang`, `sh:minInclusive`/`maxInclusive`/`minExclusive`/`maxExclusive`, `sh:hasValue`, `sh:in`, `sh:equals`/`disjoint`/`lessThan`/`lessThanOrEquals`, `sh:closed`/`ignoredProperties`, `sh:node`, `sh:not`, `sh:and`, `sh:or`, `sh:xone`, and all SHACL property paths `Predicate`/`Inverse`/`Sequence`/`Alternative`/`ZeroOrMore`/`OneOrMore`/`ZeroOrOne`) with both a typed Rust builder API and a native W3C Turtle shapes parser (`parse_shacl_turtle` via `oxttl`).
+   - Compiled shapes directly into stratified Datalog violation predicates over the live Phase 2 FBF store so `IncrementalShaclValidator::apply_delta` emits exact `ValidationDelta` diffs in $O(|\Delta_{\text{affected}}|)$ time (verified across 30-step randomized stateful parity tests and 2,000-node localized key checks).
+3. **Parallel Zero-Copy CSR WCOJ & SPARQL 1.1 (`services/wcoj.rs`, `services/role_queries.rs`, `services/sparql.rs`, `services/cq.rs`)**:
+   - Connected Leapfrog Triejoin (`evaluate_wcoj_csr`), `RoleQueryIndex`, and `instances_of` directly to Phase 2's packed `u32` CSR slices (`PerRoleStore::targets_cow`/`sources_cow` returning `Cow::Borrowed(&[u32])` with zero heap allocations) and `PagedBitset`.
+   - Completed SPARQL 1.1 algebra lowering & execution: `MINUS` (W3C §8.2), full property paths (`^`, `/`, `|`, `*`, `+`, `?`, `!`), nested `SELECT` subqueries, blank-node pattern variables, `REGEX`, `STRENDS`, `IN`/`NOT IN`, expression operands in `FILTER`, `ABS`/`ROUND`/`CEIL`/`FLOOR`/`SUBSTR`/`STRBEFORE`/`STRAFTER`/`DATATYPE`, `GROUP_CONCAT`, and `SAMPLE`.
+   - Deterministically parallelized WCOJ root candidates, `UNION` branches, and large `Join`/`LeftJoin` expansions via Rayon (verified byte-identical across `threads ∈ {1, 2, 4, 8}`).
+4. **Automatic Hybrid Escalation (`crates/sroiq-tableau/src/hybrid.rs`)**:
+   - Partitioned mixed ontologies into `O_rl ⊎ O_dl`, materialized `O_rl` in the Phase 2 columnar FBF `RlProgram`, and used cached per-component syntactic $\bot$-locality module extraction (`extract_module`) to keep provably RL-pure ABox components on the microsecond Tier 0 FBF fast path while escalating only $\bot$-locality coupled components to `sroiq`'s full $\mathcal{SROIQ}(\mathcal{D})$ hypertableau + finite-model refuter.
+   - Verified 100% exact `classify()` & `realize()` parity against monolithic full $\mathcal{SROIQ}(\mathcal{D})$ on `UOBM-DL`, adversarial conjunctive-LHS DL residues, and 1,000-asset industrial OBDA workloads (where 1,000 RL-pure assets stay on `pure_rl_fast_path` while only 3 DL-coupled individuals escalate).
 
-**Phase 3 Acceptance Gate**:
-- Pass W3C SPARQL 1.1 query evaluation subset + W3C SHACL Core test suite + stratified Datalog/SWRL differential suite.
-- Demonstrate end-to-end hybrid reasoning on `UOBM-DL` and industrial OBDA workloads requiring full OWL 2 DL completeness.
+**Phase 3 Acceptance Gate *(Verified)***:
+- `crates/sroiq-conformance/tests/phase3_acceptance.rs` passes 100% across W3C SPARQL 1.1 + parallel CSR WCOJ (`threads ∈ {1, 2, 4, 8}` on `LUBM`), W3C SHACL Core + 30-step randomized incremental parity, stratified Datalog/SWRL + `owl:sameAs` + 50-step randomized FBF parity, and end-to-end hybrid escalation on `UOBM-DL` + 1,000-asset OBDA.
 
 ---
 
@@ -150,5 +154,5 @@ Direct inspection of `crates/sroiq-tableau/src/rl.rs` and `crates/sroiq-tableau/
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | True semi-naive RL, `prp-spo2` / `cls-avf` / `cls-svf1/2` / `cls-uni`, exact DRed/FBF incremental engine, zero-clone COW `ReasonerSession` integration, `bench_rl_fbf` | Sub-ms hub ADD/DEL on 100k-ind RL graphs (`3.9 µs` ADD, `3.3 µs` DEL, `1.02 ms` 498-ind hub cut); 100% parity | **Completed** |
 | **Phase 2** | Packed `u32` CSR ABox store, zero-AST loader, deterministic parallel Rayon FBF, `sameAs` union-find (`prp-fp`/`ifp`/`≤1`/`hasKey`) | **`8.2 B/fact`** (`28.6 B/in` incl. arena); `LUBM-100` `9.9 s` / `1.14 GiB`; `LUBM-1000` `108 s` / `4.14 GiB`; 100% equality parity | **Completed** |
-| **Phase 3** | Stratified Datalog + SWRL (NAF, aggregates, built-ins), incremental SHACL, parallel WCOJ SPARQL 1.1, automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Complete declarative KG stack + full OWL 2 DL completeness | Planned |
+| **Phase 3** | Stratified Datalog + SWRL (NAF, aggregates, built-ins), incremental SHACL Core, parallel zero-copy CSR WCOJ SPARQL 1.1, automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation | Complete declarative KG stack + 100% OWL 2 DL `UOBM-DL`/OBDA parity + O(1) key-local SHACL/FBF diffs | **Completed** |
 | **Phase 4** | Lean 4 `v4.36.0` `FbfSoundness.lean` proof (0 `sorry`) *(Completed)* + reproducible LUBM/UOBM-DL/Claros/Reactome suite *(Planned)* | Machine-verified FBF exactness *(Done)* + reproducible public corpus suite | In Progress |

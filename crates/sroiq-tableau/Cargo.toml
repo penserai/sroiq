@@ -12,6 +12,8 @@ description = "Hypertableau core for the SROIQ reasoner: WorkingAbox, GroundInde
 dashmap = { workspace = true }
 indexmap = { workspace = true }
 once_cell = { workspace = true }
+oxrdf = { workspace = true }
+oxttl = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
 slotmap = { workspace = true }

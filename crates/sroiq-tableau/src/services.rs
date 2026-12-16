@@ -484,7 +484,8 @@ pub(crate) mod nonempty;
 pub mod cq;
 pub use cq::{
     ConjunctiveQuery, DataTerm, FilterExpr, GraphPattern, IndividualTerm, OrderBy, QueryAtom,
-    QueryFilter, QueryValue, QueryVar, SparqlQuery, SparqlQueryKind, SparqlResult,
+    QueryFilter, QueryValue, QueryVar, SparqlPropertyPath, SparqlQuery, SparqlQueryKind,
+    SparqlResult,
 };
 pub mod incremental;
 mod localized_abox;
@@ -3947,6 +3948,21 @@ impl ReasonerSession {
             Concept::Top => Ok(all_individuals()),
             Concept::Bottom => Ok(BTreeSet::new()),
             Concept::Named(target) => {
+                // Phase 3.3 fast path: on RL-supported ontologies, read directly
+                // from Phase 2's packed columnar `CompactClassStore` (`PagedBitset`)
+                // instead of materializing a full `ClassHierarchy` + `Realization`.
+                if let Some(rl) = self.rl_program_if_exact(token)?
+                    && !rl.is_inconsistent()
+                {
+                    let interner = self.compiled().source_ontology.interner();
+                    let mut out = BTreeSet::new();
+                    rl.for_each_concept_member(*target, |ind| {
+                        if interner.is_named_individual(ind) {
+                            out.insert(ind);
+                        }
+                    });
+                    return Ok(out);
+                }
                 let hierarchy: Arc<ClassHierarchy> =
                     if let Some(cached) = self.cached_hierarchy.get() {
                         Arc::clone(cached)
@@ -4887,6 +4903,28 @@ impl ReasonerSession {
     }
 
     /// Cancellation-safe initialization of the session's saturated RL program.
+    /// Return the saturated Phase 2 [`crate::rl::RlProgram`] directly when the
+    /// session's ontology lies completely inside the exact OWL 2 RL fragment.
+    /// Used by Pillar 3.3's zero-copy CSR WCOJ, SPARQL 1.1 property paths, and
+    /// `RoleQueryIndex` to avoid duplicating role graphs or invoking the tableau.
+    pub(super) fn rl_program_if_exact(
+        &self,
+        token: Option<&CancellationToken>,
+    ) -> Result<Option<&crate::rl::RlProgram>, ReasonerError> {
+        if !crate::rl::realize_supported_validated(&self.compiled().source_ontology) {
+            return Ok(None);
+        }
+        let dummy;
+        let tok = match token {
+            Some(t) => t,
+            None => {
+                dummy = CancellationToken::new();
+                &dummy
+            }
+        };
+        Ok(Some(self.rl_program_cached_with_cancel(tok)?))
+    }
+
     /// A cancelled local build is discarded, leaving the once-cell retryable.
     /// Concurrent successful builders may duplicate work, but only one complete
     /// program is published and every caller borrows that immutable winner.

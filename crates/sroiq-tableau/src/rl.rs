@@ -241,6 +241,12 @@ pub fn is_rl_delta_axiom(axiom: &Axiom) -> bool {
     )
 }
 
+/// `true` iff `axiom` is supported directly by the Tier 0 [`RlProgram`] engine.
+#[must_use]
+pub fn is_rl_axiom_supported(axiom: &Axiom) -> bool {
+    is_axiom_supported(axiom)
+}
+
 /// Per-axiom RL-fast-path support predicate.
 fn is_axiom_supported(axiom: &Axiom) -> bool {
     if !crate::profile::is_axiom_in_rl(axiom) {
@@ -555,6 +561,10 @@ pub struct RlDeltaOutcome {
     pub net_added_class: Vec<(ConceptName, IndividualName)>,
     /// Net non-synthetic `(class, individual)` memberships lost by this delta.
     pub net_removed_class: Vec<(ConceptName, IndividualName)>,
+    /// Net non-synthetic `(role, subject, object)` assertions gained by this delta.
+    pub net_added_role: Vec<(RoleName, IndividualName, IndividualName)>,
+    /// Net non-synthetic `(role, subject, object)` assertions lost by this delta.
+    pub net_removed_role: Vec<(RoleName, IndividualName, IndividualName)>,
     /// Inconsistency flag before this delta.
     pub was_inconsistent: bool,
     /// Inconsistency flag after this delta.
@@ -3597,9 +3607,20 @@ impl RlProgram {
             }
         }
         let mut net_added_role_all: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut net_added_role_public: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
         for &(r, a, b) in &inserted_role {
             if !overdeleted_role.contains(&(r, a, b)) {
                 net_added_role_all.push((r, a, b));
+                if !is_synth_role(r) {
+                    net_added_role_public.push((r, a, b));
+                }
+            }
+        }
+        let mut net_removed_role_public: Vec<(RoleName, IndividualName, IndividualName)> =
+            Vec::new();
+        for &(r, a, b) in &overdeleted_role {
+            if !inserted_role.contains(&(r, a, b)) && !is_synth_role(r) {
+                net_removed_role_public.push((r, a, b));
             }
         }
 
@@ -3631,6 +3652,8 @@ impl RlProgram {
             rederived_role,
             net_added_class: net_added_class_public,
             net_removed_class: net_removed_class_public,
+            net_added_role: net_added_role_public,
+            net_removed_role: net_removed_role_public,
             was_inconsistent: prev_inconsistent,
             now_inconsistent: self.inconsistent,
         })
@@ -3852,6 +3875,82 @@ impl RlProgram {
             }
         }
 
+        // 4b. Compute public `net_added_role` projected to equivalence-class members.
+        let mut net_added_role_public: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        for &(r, a, b) in &inserted_role {
+            if is_synth_role(r) {
+                continue;
+            }
+            let ra = self.rep(a);
+            let rb = self.rep(b);
+            let a_members = self.equiv.members_slice(ra);
+            let b_members = self.equiv.members_slice(rb);
+            match (a_members, b_members) {
+                (None, None) => net_added_role_public.push((r, ra, rb)),
+                (Some(ms_a), None) => {
+                    for &ma in ms_a {
+                        net_added_role_public.push((r, ma, rb));
+                    }
+                }
+                (None, Some(ms_b)) => {
+                    for &mb in ms_b {
+                        net_added_role_public.push((r, ra, mb));
+                    }
+                }
+                (Some(ms_a), Some(ms_b)) => {
+                    for &ma in ms_a {
+                        for &mb in ms_b {
+                            net_added_role_public.push((r, ma, mb));
+                        }
+                    }
+                }
+            }
+        }
+        if !pre_merge_classes.is_empty() {
+            // Also include any pre-existing live edges whose endpoints were merged,
+            // projecting to all newly merged member pairs.
+            let mut merged_reps: FxSet<IndividualName> = FxSet::default();
+            for &m in pre_merge_classes.keys() {
+                merged_reps.insert(self.rep(m));
+            }
+            for (r, store) in self.role_store.iter_roles() {
+                if is_synth_role(r) || store.is_empty_live() {
+                    continue;
+                }
+                for &rep in &merged_reps {
+                    let members = self.equiv.members_slice(rep).unwrap_or(&[]);
+                    store.for_each_target(rep.as_u32(), |b_raw| {
+                        let rb = IndividualName::from_raw(b_raw);
+                        let b_ms = self.equiv.members_slice(rb);
+                        for &ma in members {
+                            if let Some(ms_b) = b_ms {
+                                for &mb in ms_b {
+                                    net_added_role_public.push((r, ma, mb));
+                                }
+                            } else {
+                                net_added_role_public.push((r, ma, rb));
+                            }
+                        }
+                    });
+                    store.for_each_source(rep.as_u32(), |a_raw| {
+                        let ra = IndividualName::from_raw(a_raw);
+                        let a_ms = self.equiv.members_slice(ra);
+                        for &mb in members {
+                            if let Some(ms_a) = a_ms {
+                                for &ma in ms_a {
+                                    net_added_role_public.push((r, ma, mb));
+                                }
+                            } else {
+                                net_added_role_public.push((r, ra, mb));
+                            }
+                        }
+                    });
+                }
+            }
+            net_added_role_public.sort_unstable();
+            net_added_role_public.dedup();
+        }
+
         // 5. Update inconsistency flag.
         let net_added_class_canon: Vec<(ConceptName, IndividualName)> = inserted_class
             .iter()
@@ -3892,6 +3991,8 @@ impl RlProgram {
             rederived_role: 0,
             net_added_class: net_added_class_public,
             net_removed_class: Vec::new(),
+            net_added_role: net_added_role_public,
+            net_removed_role: Vec::new(),
             was_inconsistent: prev_inconsistent,
             now_inconsistent: self.inconsistent,
         })
@@ -3980,6 +4081,28 @@ impl RlProgram {
             });
         }
 
+        // Compute exact public role diffs between `self` and `candidate`.
+        let mut net_added_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let mut net_removed_role: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
+        let old_roles = self.role_assertions_btree();
+        let new_roles = candidate.role_assertions_btree();
+        for (r, old_pairs) in &old_roles {
+            let new_pairs = new_roles.get(r);
+            for &(a, b) in old_pairs {
+                if !new_pairs.is_some_and(|s| s.contains(&(a, b))) {
+                    net_removed_role.push((*r, a, b));
+                }
+            }
+        }
+        for (r, new_pairs) in &new_roles {
+            let old_pairs = old_roles.get(r);
+            for &(a, b) in new_pairs {
+                if !old_pairs.is_some_and(|s| s.contains(&(a, b))) {
+                    net_added_role.push((*r, a, b));
+                }
+            }
+        }
+
         let now_inconsistent = candidate.inconsistent;
         *self = candidate;
         if count_metric {
@@ -3992,6 +4115,8 @@ impl RlProgram {
             rederived_role: 0,
             net_added_class,
             net_removed_class,
+            net_added_role,
+            net_removed_role,
             was_inconsistent: prev_inconsistent,
             now_inconsistent,
         })
@@ -4802,6 +4927,155 @@ impl RlProgram {
     #[must_use]
     pub fn has_role_assertion(&self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
         self.role_store.contains_live(r, self.rep(a), self.rep(b))
+    }
+
+    /// Read-only access to the packed columnar class store (Phase 2).
+    #[inline]
+    #[must_use]
+    pub fn class_store(&self) -> &CompactClassStore {
+        &self.class_store
+    }
+
+    /// Read-only access to the packed adaptive CSR role store (Phase 2).
+    #[inline]
+    #[must_use]
+    pub fn role_store(&self) -> &CompactRoleStore {
+        &self.role_store
+    }
+
+    /// `true` iff no `owl:sameAs` merges are currently active (enables zero-copy
+    /// direct CSR slice reads without equivalence-class expansion).
+    #[inline]
+    #[must_use]
+    pub fn is_equiv_empty(&self) -> bool {
+        self.equiv.is_empty()
+    }
+
+    /// Sorted slice of all individuals in the equivalence class of `ind`, if
+    /// `ind` belongs to a non-trivial (`len >= 2`) equivalence class.
+    #[inline]
+    #[must_use]
+    pub fn equiv_members_slice(&self, ind: IndividualName) -> Option<&[IndividualName]> {
+        self.equiv.members_slice(self.rep(ind))
+    }
+
+    /// Visit every individual `a` with live class membership `c(a)` (expanding
+    /// `owl:sameAs` equivalence classes).
+    pub fn for_each_concept_member(&self, c: ConceptName, mut f: impl FnMut(IndividualName)) {
+        if let Some(bs) = self.class_store.concept_members(c) {
+            for a_raw in bs.iter() {
+                let rep = IndividualName::from_raw(a_raw);
+                if let Some(members) = self.equiv.members_slice(rep) {
+                    for &m in members {
+                        f(m);
+                    }
+                } else {
+                    f(rep);
+                }
+            }
+        }
+    }
+
+    /// Visit every target `b` such that `role(a, b)` holds in the saturated
+    /// store (supports atomic and inverse roles, expanding `owl:sameAs`).
+    pub fn for_each_role_target(
+        &self,
+        role: Role,
+        a: IndividualName,
+        mut f: impl FnMut(IndividualName),
+    ) {
+        let ra = self.rep(a).as_u32();
+        let emit_rep = |raw: u32, f: &mut dyn FnMut(IndividualName)| {
+            let rep = IndividualName::from_raw(raw);
+            if let Some(members) = self.equiv.members_slice(rep) {
+                for &m in members {
+                    f(m);
+                }
+            } else {
+                f(rep);
+            }
+        };
+        match role {
+            Role::Atomic(rn) => {
+                if let Some(store) = self.role_store.role(rn) {
+                    store.for_each_target(ra, |b_raw| emit_rep(b_raw, &mut f));
+                }
+            }
+            Role::Inverse(rn) => {
+                if let Some(store) = self.role_store.role(rn) {
+                    store.for_each_source(ra, |b_raw| emit_rep(b_raw, &mut f));
+                }
+            }
+            Role::Top => {}
+        }
+    }
+
+    /// Visit every source `a` such that `role(a, b)` holds in the saturated
+    /// store (supports atomic and inverse roles, expanding `owl:sameAs`).
+    pub fn for_each_role_source(
+        &self,
+        role: Role,
+        b: IndividualName,
+        f: impl FnMut(IndividualName),
+    ) {
+        self.for_each_role_target(role.invert(), b, f);
+    }
+
+    /// Visit every `(a, b)` pair such that `role(a, b)` holds in the saturated
+    /// store (supports atomic and inverse roles, expanding `owl:sameAs`).
+    pub fn for_each_role_pair(
+        &self,
+        role: Role,
+        mut f: impl FnMut(IndividualName, IndividualName),
+    ) {
+        let (rn, invert) = match role {
+            Role::Atomic(rn) => (rn, false),
+            Role::Inverse(rn) => (rn, true),
+            Role::Top => return,
+        };
+        let Some(store) = self.role_store.role(rn) else {
+            return;
+        };
+        store.for_each_live_pair(|a_raw, b_raw| {
+            let (s_raw, o_raw) = if invert { (b_raw, a_raw) } else { (a_raw, b_raw) };
+            let rep_s = IndividualName::from_raw(s_raw);
+            let rep_o = IndividualName::from_raw(o_raw);
+            match (
+                self.equiv.members_slice(rep_s),
+                self.equiv.members_slice(rep_o),
+            ) {
+                (None, None) => f(rep_s, rep_o),
+                (Some(ms), None) => {
+                    for &s in ms {
+                        f(s, rep_o);
+                    }
+                }
+                (None, Some(mo)) => {
+                    for &o in mo {
+                        f(rep_s, o);
+                    }
+                }
+                (Some(ms), Some(mo)) => {
+                    for &s in ms {
+                        for &o in mo {
+                            f(s, o);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// All non-synthetic roles currently having at least one live assertion.
+    #[must_use]
+    pub fn active_public_roles(&self) -> Vec<RoleName> {
+        let mut out: Vec<RoleName> = self
+            .role_store
+            .iter_roles()
+            .filter_map(|(r, store)| (!is_synth_role(r) && !store.is_empty_live()).then_some(r))
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// Materialise the saturated public `(C, a)` set as a BTreeSet in

@@ -22,10 +22,13 @@
 //!    deterministic sorted order, with cooperative [`CancellationToken`] checks.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rayon::prelude::*;
+use sroiq_syntax::datatype::regex_matches;
 use sroiq_syntax::{
-    Axiom, Concept, DataPropertyName, DataRange, FxMap, IndividualName, Literal, Role,
+    Axiom, Concept, DataPropertyName, DataRange, FxMap, FxSet, IndividualName, Literal, Role,
+    RoleName,
 };
 
 use super::{ReasonerSession, validate_query_concept, validate_query_individual};
@@ -54,6 +57,66 @@ pub enum DataTerm {
     Constant(Literal),
 }
 
+/// W3C SPARQL 1.1 property path expression evaluated over entailed object
+/// properties (reading directly from Phase 2 CSR on RL ontologies).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SparqlPropertyPath {
+    /// Direct or inverse object property role (`p` or `^p`).
+    Role(Role),
+    /// Inverse path (`^path`).
+    Inverse(Box<SparqlPropertyPath>),
+    /// Sequence path (`p1 / p2`).
+    Sequence(Box<SparqlPropertyPath>, Box<SparqlPropertyPath>),
+    /// Alternative path (`p1 | p2`).
+    Alternative(Box<SparqlPropertyPath>, Box<SparqlPropertyPath>),
+    /// Zero-or-more transitive-reflexive closure (`p*`).
+    ZeroOrMore(Box<SparqlPropertyPath>),
+    /// One-or-more transitive closure (`p+`).
+    OneOrMore(Box<SparqlPropertyPath>),
+    /// Zero-or-one optional step (`p?`).
+    ZeroOrOne(Box<SparqlPropertyPath>),
+    /// Negated property set (`!(p1 | p2 | ...)`).
+    NegatedPropertySet(Vec<RoleName>),
+}
+
+impl SparqlPropertyPath {
+    /// Algebraically invert a property path (`(p / q)^-1 = q^-1 / p^-1`, etc.).
+    #[must_use]
+    pub fn invert(&self) -> Self {
+        match self {
+            Self::Role(r) => Self::Role(r.invert()),
+            Self::Inverse(inner) => (**inner).clone(),
+            Self::Sequence(a, b) => Self::Sequence(Box::new(b.invert()), Box::new(a.invert())),
+            Self::Alternative(a, b) => {
+                Self::Alternative(Box::new(a.invert()), Box::new(b.invert()))
+            }
+            Self::ZeroOrMore(inner) => Self::ZeroOrMore(Box::new(inner.invert())),
+            Self::OneOrMore(inner) => Self::OneOrMore(Box::new(inner.invert())),
+            Self::ZeroOrOne(inner) => Self::ZeroOrOne(Box::new(inner.invert())),
+            Self::NegatedPropertySet(_) => Self::Inverse(Box::new(self.clone())),
+        }
+    }
+
+    fn validate_roles(&self, interner: &sroiq_syntax::Interner) -> Result<(), ReasonerError> {
+        match self {
+            Self::Role(r) => validate_role(interner, *r, "property path role"),
+            Self::Inverse(p) | Self::ZeroOrMore(p) | Self::OneOrMore(p) | Self::ZeroOrOne(p) => {
+                p.validate_roles(interner)
+            }
+            Self::Sequence(a, b) | Self::Alternative(a, b) => {
+                a.validate_roles(interner)?;
+                b.validate_roles(interner)
+            }
+            Self::NegatedPropertySet(rs) => {
+                for &rn in rs {
+                    validate_role(interner, Role::Atomic(rn), "negated property set role")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// An atomic conjunct in a [`ConjunctiveQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryAtom {
@@ -61,6 +124,8 @@ pub enum QueryAtom {
     Class(Concept, IndividualTerm),
     /// Object-property atom: `role(subject, object)`.
     ObjectProperty(Role, IndividualTerm, IndividualTerm),
+    /// SPARQL 1.1 property path atom: `path(subject, object)`.
+    PropertyPath(SparqlPropertyPath, IndividualTerm, IndividualTerm),
     /// Data-property atom: `property(subject, value)`.
     DataProperty(DataPropertyName, IndividualTerm, DataTerm),
     /// Individual equality atom: `lhs ≈ rhs`.
@@ -219,6 +284,7 @@ struct CqEvalCache {
     same: FxMap<(IndividualName, IndividualName), bool>,
     different: FxMap<(IndividualName, IndividualName), bool>,
     obj_values: FxMap<(IndividualName, Role), BTreeSet<IndividualName>>,
+    path_values: FxMap<(IndividualName, SparqlPropertyPath), BTreeSet<IndividualName>>,
     data_values: FxMap<(IndividualName, DataPropertyName), Vec<Literal>>,
     same_set: FxMap<IndividualName, BTreeSet<IndividualName>>,
     instances: FxMap<usize, BTreeSet<IndividualName>>,
@@ -318,6 +384,111 @@ impl<'a> CqExecutor<'a> {
         }
         self.cache.obj_values.insert(key, vals.clone());
         Ok(vals)
+    }
+
+    fn get_path_values(
+        &mut self,
+        s: IndividualName,
+        path: &SparqlPropertyPath,
+    ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
+        check_cancelled(self.token)?;
+        let key = (s, path.clone());
+        if let Some(vals) = self.cache.path_values.get(&key) {
+            return Ok(vals.clone());
+        }
+        let vals = self.eval_path_from(s, path)?;
+        self.cache.path_values.insert(key, vals.clone());
+        Ok(vals)
+    }
+
+    fn eval_path_from(
+        &mut self,
+        start: IndividualName,
+        path: &SparqlPropertyPath,
+    ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
+        check_cancelled(self.token)?;
+        match path {
+            SparqlPropertyPath::Role(r) => self.get_object_values(start, *r),
+            SparqlPropertyPath::Inverse(inner) => match inner.as_ref() {
+                SparqlPropertyPath::NegatedPropertySet(excluded) => {
+                    // Inverse of negated property set: all `o` with `r(o, start)` for `r ∉ excluded`.
+                    let interner = self.session.compiled().source_ontology.interner();
+                    let excl: FxSet<RoleName> = excluded.iter().copied().collect();
+                    let mut out = BTreeSet::new();
+                    for raw in 0..interner.role_count() {
+                        let rn = RoleName::from_raw(raw as u32);
+                        if interner.is_public_role(rn) && !excl.contains(&rn) {
+                            out.extend(self.get_object_values(start, Role::Inverse(rn))?);
+                        }
+                    }
+                    Ok(out)
+                }
+                other => self.eval_path_from(start, &other.invert()),
+            },
+            SparqlPropertyPath::Sequence(a, b) => {
+                let mids = self.eval_path_from(start, a)?;
+                let mut out = BTreeSet::new();
+                for mid in mids {
+                    out.extend(self.eval_path_from(mid, b)?);
+                }
+                Ok(out)
+            }
+            SparqlPropertyPath::Alternative(a, b) => {
+                let mut out = self.eval_path_from(start, a)?;
+                out.extend(self.eval_path_from(start, b)?);
+                Ok(out)
+            }
+            SparqlPropertyPath::ZeroOrOne(inner) => {
+                let mut out = self.eval_path_from(start, inner)?;
+                out.insert(start);
+                Ok(out)
+            }
+            SparqlPropertyPath::OneOrMore(inner) => {
+                let mut reached = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                for next in self.eval_path_from(start, inner)? {
+                    if reached.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+                while let Some(cur) = queue.pop_front() {
+                    check_cancelled(self.token)?;
+                    for next in self.eval_path_from(cur, inner)? {
+                        if reached.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+                Ok(reached)
+            }
+            SparqlPropertyPath::ZeroOrMore(inner) => {
+                let mut reached = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                reached.insert(start);
+                queue.push_back(start);
+                while let Some(cur) = queue.pop_front() {
+                    check_cancelled(self.token)?;
+                    for next in self.eval_path_from(cur, inner)? {
+                        if reached.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+                Ok(reached)
+            }
+            SparqlPropertyPath::NegatedPropertySet(excluded) => {
+                let interner = self.session.compiled().source_ontology.interner();
+                let excl: FxSet<RoleName> = excluded.iter().copied().collect();
+                let mut out = BTreeSet::new();
+                for raw in 0..interner.role_count() {
+                    let rn = RoleName::from_raw(raw as u32);
+                    if interner.is_public_role(rn) && !excl.contains(&rn) {
+                        out.extend(self.get_object_values(start, Role::Atomic(rn))?);
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     fn get_data_values(
@@ -443,6 +614,17 @@ impl<'a> CqExecutor<'a> {
                 };
                 Ok(Some(self.check_related(s, *role, o)?))
             }
+            QueryAtom::PropertyPath(path, s_term, o_term) => {
+                let (Some(s), Some(o)) = (
+                    Self::resolve_ind(*s_term, env),
+                    Self::resolve_ind(*o_term, env),
+                ) else {
+                    return Ok(None);
+                };
+                let p = path.clone();
+                let vals = self.get_path_values(s, &p)?;
+                Ok(Some(vals.contains(&o)))
+            }
             QueryAtom::DataProperty(prop, s_term, d_term) => {
                 let (Some(s), Some(lit)) = (
                     Self::resolve_ind(*s_term, env),
@@ -556,6 +738,28 @@ impl<'a> CqExecutor<'a> {
                         return Ok(false);
                     }
                 }
+                QueryAtom::PropertyPath(
+                    path,
+                    IndividualTerm::Constant(s),
+                    IndividualTerm::Var(v),
+                ) => {
+                    let p = path.clone();
+                    let vals = self.get_path_values(*s, &p)?;
+                    if !self.intersect_ind_domain(*v, vals) {
+                        return Ok(false);
+                    }
+                }
+                QueryAtom::PropertyPath(
+                    path,
+                    IndividualTerm::Var(v),
+                    IndividualTerm::Constant(o),
+                ) => {
+                    let inv = path.invert();
+                    let vals = self.get_path_values(*o, &inv)?;
+                    if !self.intersect_ind_domain(*v, vals) {
+                        return Ok(false);
+                    }
+                }
                 QueryAtom::SameAs(IndividualTerm::Constant(a), IndividualTerm::Var(v))
                 | QueryAtom::SameAs(IndividualTerm::Var(v), IndividualTerm::Constant(a)) => {
                     let vals = self.get_same_set(*a)?;
@@ -627,6 +831,46 @@ impl<'a> CqExecutor<'a> {
                         (None, Some(o)) => {
                             if let IndividualTerm::Var(v) = *s_term {
                                 let mut vals = self.get_object_values(o, role.invert())?;
+                                if let Some(dom) = self.ind_domains.get(&v) {
+                                    vals.retain(|ind| dom.contains(ind));
+                                }
+                                let cands: Vec<QueryValue> =
+                                    vals.into_iter().map(QueryValue::Individual).collect();
+                                let empty = cands.is_empty();
+                                update_best(&mut best, v, cands);
+                                if empty {
+                                    return Ok(best);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                QueryAtom::PropertyPath(path, s_term, o_term) => {
+                    match (
+                        Self::resolve_ind(*s_term, env),
+                        Self::resolve_ind(*o_term, env),
+                    ) {
+                        (Some(s), None) => {
+                            if let IndividualTerm::Var(v) = *o_term {
+                                let p = path.clone();
+                                let mut vals = self.get_path_values(s, &p)?;
+                                if let Some(dom) = self.ind_domains.get(&v) {
+                                    vals.retain(|ind| dom.contains(ind));
+                                }
+                                let cands: Vec<QueryValue> =
+                                    vals.into_iter().map(QueryValue::Individual).collect();
+                                let empty = cands.is_empty();
+                                update_best(&mut best, v, cands);
+                                if empty {
+                                    return Ok(best);
+                                }
+                            }
+                        }
+                        (None, Some(o)) => {
+                            if let IndividualTerm::Var(v) = *s_term {
+                                let inv = path.invert();
+                                let mut vals = self.get_path_values(o, &inv)?;
                                 if let Some(dom) = self.ind_domains.get(&v) {
                                     vals.retain(|ind| dom.contains(ind));
                                 }
@@ -898,6 +1142,11 @@ impl ReasonerSession {
                     record_ind(*s, &mut ind_vars, "conjunctive query subject")?;
                     record_ind(*o, &mut ind_vars, "conjunctive query object")?;
                 }
+                QueryAtom::PropertyPath(path, s, o) => {
+                    path.validate_roles(interner)?;
+                    record_ind(*s, &mut ind_vars, "conjunctive query path subject")?;
+                    record_ind(*o, &mut ind_vars, "conjunctive query path object")?;
+                }
                 QueryAtom::DataProperty(prop, s, d) => {
                     validate_data_property(interner, *prop, "conjunctive query data property")?;
                     record_ind(*s, &mut ind_vars, "conjunctive query data subject")?;
@@ -1013,6 +1262,8 @@ pub enum FilterExpr {
     Var(QueryVar),
     /// Constant individual or literal value.
     Value(QueryValue),
+    /// Nested scalar expression (e.g. `?a + ?b`, `STRLEN(?s)`).
+    Expr(Box<ValueExpr>),
 }
 
 /// Scalar expression evaluated over a query binding row (`BIND (expr AS ?v)`,
@@ -1033,16 +1284,36 @@ pub enum ValueExpr {
     Div(Box<ValueExpr>, Box<ValueExpr>),
     /// Unary numeric negation (`-a`).
     Neg(Box<ValueExpr>),
+    /// `ABS(e)` — absolute numeric value.
+    Abs(Box<ValueExpr>),
+    /// `ROUND(e)` — nearest integer.
+    Round(Box<ValueExpr>),
+    /// `CEIL(e)` — ceiling integer.
+    Ceil(Box<ValueExpr>),
+    /// `FLOOR(e)` — floor integer.
+    Floor(Box<ValueExpr>),
     /// `STR(e)` — lexical form of a literal or IRI string of an individual.
     Str(Box<ValueExpr>),
     /// `LANG(e)` — language tag of a language-tagged literal, or `""`.
     Lang(Box<ValueExpr>),
+    /// `DATATYPE(e)` — datatype IRI of a literal as a string.
+    Datatype(Box<ValueExpr>),
     /// `LCASE(e)` — lowercase string.
     LCase(Box<ValueExpr>),
     /// `UCASE(e)` — uppercase string.
     UCase(Box<ValueExpr>),
     /// `STRLEN(e)` — Unicode character count as `xsd:integer`.
     StrLen(Box<ValueExpr>),
+    /// `SUBSTR(s, start [, length])` — 1-based Unicode substring.
+    SubStr {
+        text: Box<ValueExpr>,
+        start: Box<ValueExpr>,
+        length: Option<Box<ValueExpr>>,
+    },
+    /// `STRBEFORE(s, needle)` — substring preceding first occurrence of `needle`.
+    StrBefore(Box<ValueExpr>, Box<ValueExpr>),
+    /// `STRAFTER(s, needle)` — substring following first occurrence of `needle`.
+    StrAfter(Box<ValueExpr>, Box<ValueExpr>),
     /// `CONCAT(e1, e2, ...)` — string concatenation.
     Concat(Vec<ValueExpr>),
     /// `COALESCE(e1, e2, ...)` — first non-error / bound expression value.
@@ -1067,6 +1338,14 @@ pub enum AggregateOp {
     Min { expr: ValueExpr, distinct: bool },
     /// `MAX(expr)` using SPARQL semantic ordering.
     Max { expr: ValueExpr, distinct: bool },
+    /// `GROUP_CONCAT(expr ; SEPARATOR=...)` over deterministic sorted values.
+    GroupConcat {
+        expr: ValueExpr,
+        separator: String,
+        distinct: bool,
+    },
+    /// `SAMPLE(expr)` — deterministic first value in the group.
+    Sample { expr: ValueExpr, distinct: bool },
 }
 
 /// Output variable binding for a single aggregate in `GraphPattern::Group`.
@@ -1105,6 +1384,18 @@ pub enum QueryFilter {
     Contains { var: QueryVar, needle: String },
     /// `STRSTARTS(?v, prefix)` — prefix match on a literal's lexical form or IRI.
     StartsWith { var: QueryVar, prefix: String },
+    /// `STRENDS(?v, suffix)` — suffix match on a literal's lexical form or IRI.
+    EndsWith { var: QueryVar, suffix: String },
+    /// `REGEX(expr, pattern [, flags])` — linear-time Thompson NFA regex match.
+    Regex {
+        expr: ValueExpr,
+        pattern: String,
+        flags: Option<String>,
+    },
+    /// `lhs IN (rhs_1, ..., rhs_k)`.
+    In(FilterExpr, Vec<FilterExpr>),
+    /// `lhs NOT IN (rhs_1, ..., rhs_k)`.
+    NotIn(FilterExpr, Vec<FilterExpr>),
     /// Logical conjunction (`&&`).
     And(Box<QueryFilter>, Box<QueryFilter>),
     /// Logical disjunction (`||`).
@@ -1136,6 +1427,11 @@ pub enum GraphPattern {
         right: Box<GraphPattern>,
         filter: Option<QueryFilter>,
     },
+    /// Set difference (`left MINUS { right }`, W3C SPARQL 1.1 §8.2).
+    Minus {
+        left: Box<GraphPattern>,
+        right: Box<GraphPattern>,
+    },
     /// Disjunctive union (`{ p1 } UNION { p2 } ...`).
     Union(Vec<GraphPattern>),
     /// Filtered graph pattern (`pattern` restricted to rows satisfying `filter`).
@@ -1154,12 +1450,15 @@ pub enum GraphPattern {
         var: QueryVar,
         expr: ValueExpr,
     },
-    /// Grouping and aggregation (`GROUP BY ...` with `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+    /// Grouping and aggregation (`GROUP BY ...` with `COUNT`, `SUM`, `AVG`,
+    /// `MIN`, `MAX`, `GROUP_CONCAT`, `SAMPLE`).
     Group {
         pattern: Box<GraphPattern>,
         group_vars: Vec<QueryVar>,
         aggregates: Vec<AggregateBinding>,
     },
+    /// Nested `SELECT` subquery (`{ SELECT ... WHERE { ... } }`).
+    Subquery(Box<SparqlQuery>),
 }
 
 /// Result shape and solution modifiers for a [`SparqlQuery`].
@@ -1271,13 +1570,15 @@ fn compare_query_values_semantic(
     }
 }
 
-fn resolve_filter_expr<'a>(
-    expr: &'a FilterExpr,
-    row: &'a BTreeMap<QueryVar, QueryValue>,
-) -> Option<&'a QueryValue> {
+fn resolve_filter_expr(
+    expr: &FilterExpr,
+    row: &BTreeMap<QueryVar, QueryValue>,
+    interner: &sroiq_syntax::Interner,
+) -> Option<QueryValue> {
     match expr {
-        FilterExpr::Var(v) => row.get(v),
-        FilterExpr::Value(val) => Some(val),
+        FilterExpr::Var(v) => row.get(v).cloned(),
+        FilterExpr::Value(val) => Some(val.clone()),
+        FilterExpr::Expr(ve) => eval_value_expr(ve, row, interner),
     }
 }
 
@@ -1288,51 +1589,63 @@ fn eval_filter(
 ) -> bool {
     match filter {
         QueryFilter::Equals(lhs, rhs) => {
-            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
-            else {
+            let (Some(a), Some(b)) = (
+                resolve_filter_expr(lhs, row, interner),
+                resolve_filter_expr(rhs, row, interner),
+            ) else {
                 return false;
             };
-            compare_query_values_semantic(a, b, interner) == Some(Ordering::Equal)
+            compare_query_values_semantic(&a, &b, interner) == Some(Ordering::Equal)
         }
         QueryFilter::NotEquals(lhs, rhs) => {
-            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
-            else {
+            let (Some(a), Some(b)) = (
+                resolve_filter_expr(lhs, row, interner),
+                resolve_filter_expr(rhs, row, interner),
+            ) else {
                 return false;
             };
-            compare_query_values_semantic(a, b, interner)
+            compare_query_values_semantic(&a, &b, interner)
                 .is_some_and(|ord| ord != Ordering::Equal)
         }
         QueryFilter::LessThan(lhs, rhs) => {
-            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
-            else {
+            let (Some(a), Some(b)) = (
+                resolve_filter_expr(lhs, row, interner),
+                resolve_filter_expr(rhs, row, interner),
+            ) else {
                 return false;
             };
-            compare_query_values_semantic(a, b, interner) == Some(Ordering::Less)
+            compare_query_values_semantic(&a, &b, interner) == Some(Ordering::Less)
         }
         QueryFilter::LessOrEqual(lhs, rhs) => {
-            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
-            else {
+            let (Some(a), Some(b)) = (
+                resolve_filter_expr(lhs, row, interner),
+                resolve_filter_expr(rhs, row, interner),
+            ) else {
                 return false;
             };
             matches!(
-                compare_query_values_semantic(a, b, interner),
+                compare_query_values_semantic(&a, &b, interner),
                 Some(Ordering::Less | Ordering::Equal)
             )
         }
         QueryFilter::GreaterThan(lhs, rhs) => {
-            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
-            else {
+            let (Some(a), Some(b)) = (
+                resolve_filter_expr(lhs, row, interner),
+                resolve_filter_expr(rhs, row, interner),
+            ) else {
                 return false;
             };
-            compare_query_values_semantic(a, b, interner) == Some(Ordering::Greater)
+            compare_query_values_semantic(&a, &b, interner) == Some(Ordering::Greater)
         }
         QueryFilter::GreaterOrEqual(lhs, rhs) => {
-            let (Some(a), Some(b)) = (resolve_filter_expr(lhs, row), resolve_filter_expr(rhs, row))
-            else {
+            let (Some(a), Some(b)) = (
+                resolve_filter_expr(lhs, row, interner),
+                resolve_filter_expr(rhs, row, interner),
+            ) else {
                 return false;
             };
             matches!(
-                compare_query_values_semantic(a, b, interner),
+                compare_query_values_semantic(&a, &b, interner),
                 Some(Ordering::Greater | Ordering::Equal)
             )
         }
@@ -1392,6 +1705,51 @@ fn eval_filter(
                 .is_some_and(|iri| iri.starts_with(prefix.as_str())),
             None => false,
         },
+        QueryFilter::EndsWith { var, suffix } => match row.get(var) {
+            Some(QueryValue::Literal(lit)) => {
+                let text = if lit.datatype == sroiq_syntax::Datatype::PlainLiteral {
+                    sroiq_syntax::datatype::plain_literal_parts(&lit.lexical)
+                        .map(|(v, _)| v)
+                        .unwrap_or(&lit.lexical)
+                } else {
+                    &lit.lexical
+                };
+                text.ends_with(suffix.as_str())
+            }
+            Some(QueryValue::Individual(ind)) => interner
+                .resolve_individual(*ind)
+                .is_some_and(|iri| iri.ends_with(suffix.as_str())),
+            None => false,
+        },
+        QueryFilter::Regex {
+            expr,
+            pattern,
+            flags,
+        } => {
+            let Some(val) = eval_value_expr(expr, row, interner) else {
+                return false;
+            };
+            let text = query_value_as_string(&val, interner);
+            regex_matches(pattern, &text, flags.as_deref()).unwrap_or(false)
+        }
+        QueryFilter::In(lhs, items) => {
+            let Some(a) = resolve_filter_expr(lhs, row, interner) else {
+                return false;
+            };
+            items.iter().any(|rhs| {
+                resolve_filter_expr(rhs, row, interner)
+                    .is_some_and(|b| compare_query_values_semantic(&a, &b, interner) == Some(Ordering::Equal))
+            })
+        }
+        QueryFilter::NotIn(lhs, items) => {
+            let Some(a) = resolve_filter_expr(lhs, row, interner) else {
+                return false;
+            };
+            items.iter().all(|rhs| {
+                resolve_filter_expr(rhs, row, interner)
+                    .is_some_and(|b| compare_query_values_semantic(&a, &b, interner) != Some(Ordering::Equal))
+            })
+        }
         QueryFilter::And(a, b) => eval_filter(a, row, interner) && eval_filter(b, row, interner),
         QueryFilter::Or(a, b) => eval_filter(a, row, interner) || eval_filter(b, row, interner),
         QueryFilter::Not(inner) => !eval_filter(inner, row, interner),
@@ -1406,6 +1764,7 @@ fn collect_atom_vars(atoms: &[QueryAtom]) -> Vec<QueryVar> {
                 vars.insert(*v);
             }
             QueryAtom::ObjectProperty(_, s, o)
+            | QueryAtom::PropertyPath(_, s, o)
             | QueryAtom::SameAs(s, o)
             | QueryAtom::DifferentFrom(s, o) => {
                 if let IndividualTerm::Var(v) = s {
@@ -1470,6 +1829,9 @@ fn substitute_pattern(
                     QueryAtom::ObjectProperty(r, s, o) => {
                         out.push(QueryAtom::ObjectProperty(*r, sub_ind(*s)?, sub_ind(*o)?));
                     }
+                    QueryAtom::PropertyPath(p, s, o) => {
+                        out.push(QueryAtom::PropertyPath(p.clone(), sub_ind(*s)?, sub_ind(*o)?));
+                    }
                     QueryAtom::DataProperty(p, s, d) => {
                         out.push(QueryAtom::DataProperty(*p, sub_ind(*s)?, sub_data(d)?));
                     }
@@ -1504,6 +1866,16 @@ fn substitute_pattern(
                 None => Some(new_left),
             }
         }
+        GraphPattern::Minus { left, right } => {
+            let new_left = substitute_pattern(left, binding)?;
+            // Do NOT substitute `binding` into `right` blindly because W3C
+            // SPARQL 1.1 `MINUS` semantics depend on shared domain variables!
+            Some(GraphPattern::Minus {
+                left: Box::new(new_left),
+                right: right.clone(),
+            })
+        }
+        GraphPattern::Subquery(sub) => Some(GraphPattern::Subquery(sub.clone())),
         GraphPattern::Union(branches) => {
             let kept: Vec<GraphPattern> = branches
                 .iter()
@@ -1639,6 +2011,34 @@ fn eval_value_expr(
                 NumericVal::Float(f) => Some(NumericVal::Float(-f).to_query_value()),
             }
         }
+        ValueExpr::Abs(inner) => {
+            let n = NumericVal::from_value(&eval_value_expr(inner, row, interner)?)?;
+            match n {
+                NumericVal::Int(i) => i.checked_abs().map(|v| NumericVal::Int(v).to_query_value()),
+                NumericVal::Float(f) => Some(NumericVal::Float(f.abs()).to_query_value()),
+            }
+        }
+        ValueExpr::Round(inner) => {
+            let n = NumericVal::from_value(&eval_value_expr(inner, row, interner)?)?;
+            match n {
+                NumericVal::Int(i) => Some(NumericVal::Int(i).to_query_value()),
+                NumericVal::Float(f) => Some(NumericVal::Int(f.round() as i128).to_query_value()),
+            }
+        }
+        ValueExpr::Ceil(inner) => {
+            let n = NumericVal::from_value(&eval_value_expr(inner, row, interner)?)?;
+            match n {
+                NumericVal::Int(i) => Some(NumericVal::Int(i).to_query_value()),
+                NumericVal::Float(f) => Some(NumericVal::Int(f.ceil() as i128).to_query_value()),
+            }
+        }
+        ValueExpr::Floor(inner) => {
+            let n = NumericVal::from_value(&eval_value_expr(inner, row, interner)?)?;
+            match n {
+                NumericVal::Int(i) => Some(NumericVal::Int(i).to_query_value()),
+                NumericVal::Float(f) => Some(NumericVal::Int(f.floor() as i128).to_query_value()),
+            }
+        }
         ValueExpr::Add(a, b) => {
             let na = NumericVal::from_value(&eval_value_expr(a, row, interner)?)?;
             let nb = NumericVal::from_value(&eval_value_expr(b, row, interner)?)?;
@@ -1693,6 +2093,55 @@ fn eval_value_expr(
             Some(QueryValue::Literal(Literal::string_literal(
                 query_value_as_lang(&v)?,
             )))
+        }
+        ValueExpr::Datatype(inner) => {
+            let v = eval_value_expr(inner, row, interner)?;
+            let QueryValue::Literal(lit) = v else {
+                return None;
+            };
+            Some(QueryValue::Literal(Literal::string_literal(
+                lit.datatype.iri(),
+            )))
+        }
+        ValueExpr::SubStr {
+            text,
+            start,
+            length,
+        } => {
+            let s = query_value_as_string(&eval_value_expr(text, row, interner)?, interner);
+            let start_num = NumericVal::from_value(&eval_value_expr(start, row, interner)?)?.as_f64();
+            let start_1 = start_num.round() as isize;
+            let chars: Vec<char> = s.chars().collect();
+            let from_idx = (start_1 - 1).max(0) as usize;
+            let slice = if from_idx >= chars.len() {
+                String::new()
+            } else if let Some(len_expr) = length {
+                let len_num = NumericVal::from_value(&eval_value_expr(len_expr, row, interner)?)?.as_f64();
+                let end_1 = start_1 + (len_num.round() as isize);
+                let to_idx = (end_1 - 1).max(from_idx as isize) as usize;
+                chars[from_idx..to_idx.min(chars.len())].iter().collect()
+            } else {
+                chars[from_idx..].iter().collect()
+            };
+            Some(QueryValue::Literal(Literal::string_literal(slice)))
+        }
+        ValueExpr::StrBefore(a, b) => {
+            let sa = query_value_as_string(&eval_value_expr(a, row, interner)?, interner);
+            let sb = query_value_as_string(&eval_value_expr(b, row, interner)?, interner);
+            let out = sa
+                .find(&sb)
+                .map(|i| sa[..i].to_owned())
+                .unwrap_or_default();
+            Some(QueryValue::Literal(Literal::string_literal(out)))
+        }
+        ValueExpr::StrAfter(a, b) => {
+            let sa = query_value_as_string(&eval_value_expr(a, row, interner)?, interner);
+            let sb = query_value_as_string(&eval_value_expr(b, row, interner)?, interner);
+            let out = sa
+                .find(&sb)
+                .map(|i| sa[i + sb.len()..].to_owned())
+                .unwrap_or_default();
+            Some(QueryValue::Literal(Literal::string_literal(out)))
         }
         ValueExpr::LCase(inner) => {
             let v = eval_value_expr(inner, row, interner)?;
@@ -1846,6 +2295,39 @@ fn eval_aggregate(
             vals.into_iter().max_by(|a, b| {
                 compare_query_values_semantic(a, b, interner).unwrap_or_else(|| a.cmp(b))
             })
+        }
+        AggregateOp::GroupConcat {
+            expr,
+            separator,
+            distinct,
+        } => {
+            let mut parts: Vec<String> = group_rows
+                .iter()
+                .filter_map(|r| eval_value_expr(expr, r, interner))
+                .map(|v| query_value_as_string(&v, interner))
+                .collect();
+            // Sort deterministically for byte-identical output across threads!
+            parts.sort();
+            if *distinct {
+                parts.dedup();
+            }
+            Some(QueryValue::Literal(Literal::string_literal(
+                parts.join(separator),
+            )))
+        }
+        AggregateOp::Sample { expr, distinct } => {
+            let mut vals: Vec<QueryValue> = group_rows
+                .iter()
+                .filter_map(|r| eval_value_expr(expr, r, interner))
+                .collect();
+            if *distinct {
+                let uniq: BTreeSet<QueryValue> = vals.drain(..).collect();
+                vals = uniq.into_iter().collect();
+            }
+            vals.sort_by(|a, b| {
+                compare_query_values_semantic(a, b, interner).unwrap_or_else(|| a.cmp(b))
+            });
+            vals.into_iter().next()
         }
     }
 }
@@ -2010,6 +2492,31 @@ impl ReasonerSession {
             }
             GraphPattern::Join(left, right) => {
                 let left_rows = self.eval_graph_pattern(left, token)?;
+                if left_rows.len() >= 64 && rayon::current_num_threads() > 1 {
+                    let batches: Result<Vec<Vec<BTreeMap<QueryVar, QueryValue>>>, ReasonerError> =
+                        left_rows
+                            .par_iter()
+                            .map(|lrow| {
+                                check_cancelled(token)?;
+                                let mut local = Vec::new();
+                                let Some(sub_right) = substitute_pattern(right, lrow) else {
+                                    return Ok(local);
+                                };
+                                let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                                for rrow in &right_rows {
+                                    if let Some(merged) = merge_compatible(lrow, rrow) {
+                                        local.push(merged);
+                                    }
+                                }
+                                Ok(local)
+                            })
+                            .collect();
+                    let mut out = Vec::new();
+                    for batch in batches? {
+                        out.extend(batch);
+                    }
+                    return Ok(out);
+                }
                 let mut out = Vec::new();
                 for lrow in &left_rows {
                     check_cancelled(token)?;
@@ -2031,6 +2538,40 @@ impl ReasonerSession {
                 filter,
             } => {
                 let left_rows = self.eval_graph_pattern(left, token)?;
+                if left_rows.len() >= 64 && rayon::current_num_threads() > 1 {
+                    let batches: Result<Vec<Vec<BTreeMap<QueryVar, QueryValue>>>, ReasonerError> =
+                        left_rows
+                            .par_iter()
+                            .map(|lrow| {
+                                check_cancelled(token)?;
+                                let mut local = Vec::new();
+                                let mut matched_any = false;
+                                if let Some(sub_right) = substitute_pattern(right, lrow) {
+                                    let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                                    for rrow in &right_rows {
+                                        if let Some(merged) = merge_compatible(lrow, rrow) {
+                                            let passes = filter
+                                                .as_ref()
+                                                .is_none_or(|f| eval_filter(f, &merged, interner));
+                                            if passes {
+                                                local.push(merged);
+                                                matched_any = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !matched_any {
+                                    local.push(lrow.clone());
+                                }
+                                Ok(local)
+                            })
+                            .collect();
+                    let mut out = Vec::new();
+                    for batch in batches? {
+                        out.extend(batch);
+                    }
+                    return Ok(out);
+                }
                 let mut out = Vec::new();
                 for lrow in &left_rows {
                     check_cancelled(token)?;
@@ -2055,7 +2596,41 @@ impl ReasonerSession {
                 }
                 Ok(out)
             }
+            GraphPattern::Minus { left, right } => {
+                // W3C SPARQL 1.1 §8.2 exact `MINUS` semantics:
+                // Retain `lrow` iff for every `rrow` in `right`, either
+                // `lrow` and `rrow` are incompatible OR their domains are disjoint.
+                let left_rows = self.eval_graph_pattern(left, token)?;
+                let right_rows = self.eval_graph_pattern(right, token)?;
+                if right_rows.is_empty() {
+                    return Ok(left_rows);
+                }
+                let mut out = Vec::with_capacity(left_rows.len());
+                for lrow in left_rows {
+                    check_cancelled(token)?;
+                    let subtracted = right_rows.iter().any(|rrow| {
+                        let shares_domain = lrow.keys().any(|k| rrow.contains_key(k));
+                        shares_domain && merge_compatible(&lrow, rrow).is_some()
+                    });
+                    if !subtracted {
+                        out.push(lrow);
+                    }
+                }
+                Ok(out)
+            }
             GraphPattern::Union(branches) => {
+                if branches.len() >= 2 && rayon::current_num_threads() > 1 {
+                    let parts: Result<Vec<Vec<BTreeMap<QueryVar, QueryValue>>>, ReasonerError> =
+                        branches
+                            .par_iter()
+                            .map(|branch| self.eval_graph_pattern(branch, token))
+                            .collect();
+                    let mut out = Vec::new();
+                    for part in parts? {
+                        out.extend(part);
+                    }
+                    return Ok(out);
+                }
                 let mut out = Vec::new();
                 for branch in branches {
                     check_cancelled(token)?;
@@ -2063,6 +2638,11 @@ impl ReasonerSession {
                 }
                 Ok(out)
             }
+            GraphPattern::Subquery(sub) => match self.execute_sparql_query_with_cancel(sub, token)? {
+                SparqlResult::Solutions { rows, .. } => Ok(rows),
+                SparqlResult::Boolean(true) => Ok(vec![BTreeMap::new()]),
+                SparqlResult::Boolean(false) => Ok(Vec::new()),
+            },
             GraphPattern::Filter { pattern, filter } => {
                 let rows = self.eval_graph_pattern(pattern, token)?;
                 Ok(rows

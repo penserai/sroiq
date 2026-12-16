@@ -1391,6 +1391,47 @@ impl PerRoleStore {
         self.degree_inv(b) > 0
     }
 
+    /// Zero-copy view of sorted live targets `b` of `a` (`R(a, b)`).
+    ///
+    /// When the CSR has no dynamic FBF overlay for `a` (the common case after
+    /// saturation / compaction), returns `Cow::Borrowed` pointing directly into
+    /// the packed `u32` `PSO` CSR slice with zero heap allocation.
+    #[inline]
+    pub fn targets_cow(&self, a: u32) -> std::borrow::Cow<'_, [u32]> {
+        if !self.live_seeded || self.live_edges == 0 {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let csr = self.pso.slice(a);
+        let has_rem = !self.delta_removed_fwd.is_empty() && self.delta_removed_fwd.contains_key(&a);
+        let has_add = !self.delta_fwd.is_empty() && self.delta_fwd.contains_key(&a);
+        if !has_rem && !has_add {
+            return std::borrow::Cow::Borrowed(csr);
+        }
+        let mut out = Vec::with_capacity(self.degree_fwd(a));
+        self.for_each_target(a, |b| out.push(b));
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Zero-copy view of sorted live sources `a` of `b` (`R(a, b)`).
+    ///
+    /// Returns `Cow::Borrowed` pointing directly into the packed `u32` `POS`
+    /// CSR slice whenever `b` has no pending FBF dynamic overlay.
+    #[inline]
+    pub fn sources_cow(&self, b: u32) -> std::borrow::Cow<'_, [u32]> {
+        if !self.live_seeded || self.live_edges == 0 {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let csr = self.pos.slice(b);
+        let has_rem = !self.delta_removed_inv.is_empty() && self.delta_removed_inv.contains_key(&b);
+        let has_add = !self.delta_inv.is_empty() && self.delta_inv.contains_key(&b);
+        if !has_rem && !has_add {
+            return std::borrow::Cow::Borrowed(csr);
+        }
+        let mut out = Vec::with_capacity(self.degree_inv(b));
+        self.for_each_source(b, |a| out.push(a));
+        std::borrow::Cow::Owned(out)
+    }
+
     /// Visit every live target `b` of `a` (`R(a, b)`) in deterministic order.
     #[inline]
     pub fn for_each_target(&self, a: u32, mut f: impl FnMut(u32)) {

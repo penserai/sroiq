@@ -4,5 +4,6 @@ import SroiqProofs.PopulationCancellation
 import SroiqProofs.DisjointUnionIsolation
 import SroiqProofs.DirectedConeIsolation
 import SroiqProofs.FbfSoundness
+import SroiqProofs.StratifiedDatalog
 import SroiqProofs.WcojSoundness
 import SroiqProofs.ExportedCertificates

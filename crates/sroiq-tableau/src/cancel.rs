@@ -213,6 +213,7 @@ impl CancellationReason {
 pub struct CancellationToken {
     state: Arc<AtomicU8>,
     deadline: Option<Instant>,
+    parent: Option<Arc<CancellationToken>>,
     // Deterministic fault injection for cancellation atomicity tests. Absent
     // from production builds; ordinary tokens never consume a check budget.
     #[cfg(test)]
@@ -235,6 +236,21 @@ impl CancellationToken {
         Self {
             state: Arc::new(AtomicU8::new(ACTIVE)),
             deadline: None,
+            parent: None,
+            #[cfg(test)]
+            checks_before_cancel: None,
+        }
+    }
+
+    /// Construct a linked child token that cancels automatically if `self` is
+    /// cancelled (or reaches its deadline), while cancelling the child never
+    /// trips `self`.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(ACTIVE)),
+            deadline: self.deadline,
+            parent: Some(Arc::new(self.clone())),
             #[cfg(test)]
             checks_before_cancel: None,
         }
@@ -279,6 +295,7 @@ impl CancellationToken {
         Self {
             state: Arc::new(AtomicU8::new(ACTIVE)),
             deadline: None,
+            parent: None,
             checks_before_cancel: Some(Arc::new(std::sync::atomic::AtomicUsize::new(checks))),
         }
     }
@@ -336,6 +353,13 @@ impl CancellationToken {
             return true;
         }
         if self
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.is_cancelled())
+        {
+            return true;
+        }
+        if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
@@ -358,6 +382,7 @@ impl Clone for CancellationToken {
         Self {
             state: self.state.clone(),
             deadline: self.deadline,
+            parent: self.parent.clone(),
             #[cfg(test)]
             checks_before_cancel: self.checks_before_cancel.clone(),
         }

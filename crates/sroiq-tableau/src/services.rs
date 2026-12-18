@@ -483,16 +483,18 @@ mod session_policy_tests;
 pub(crate) mod nonempty;
 pub mod cq;
 pub use cq::{
-    ConjunctiveQuery, DataTerm, FilterExpr, GraphPattern, IndividualTerm, OrderBy, QueryAtom,
-    QueryFilter, QueryValue, QueryVar, SparqlPropertyPath, SparqlQuery, SparqlQueryKind,
-    SparqlResult,
+    ConjunctiveQuery, ConstructObject, ConstructTerm, ConstructTriple, ConstructTripleTemplate,
+    DataTerm, FilterExpr, GraphPattern, IndividualTerm, OrderBy, QueryAtom, QueryFilter,
+    QueryValue, QueryVar, SparqlPropertyPath, SparqlQuery, SparqlQueryKind, SparqlResult,
 };
 pub mod incremental;
 mod localized_abox;
 pub use incremental::{OntologyDelta, OntologyDeltaReport};
 pub mod sparql;
 mod wcoj;
-pub use sparql::{parse_sparql_owl, parse_sparql_syntax, parse_sparql_syntax_with_base};
+pub use sparql::{
+    parse_sparql_construct, parse_sparql_owl, parse_sparql_syntax, parse_sparql_syntax_with_base,
+};
 mod queries;
 
 /// Positive lower-bound and explicit negative countermodel labels read from a
@@ -1161,6 +1163,7 @@ pub struct ReasonerSession {
     /// `FullBfs` and `Incremental` in one process.
     forall_mode: ForallMode,
     population_reasoning: bool,
+    parallel_tableau_depth: u8,
     reasoning_limits: ReasoningLimits,
     process_admission: Arc<crate::admission::ProcessAdmission>,
     cache_arena: Arc<SessionCacheArena>,
@@ -1203,6 +1206,7 @@ pub struct ReasonerSession {
 struct SessionPolicy {
     forall_mode: ForallMode,
     population_reasoning: bool,
+    parallel_tableau_depth: u8,
     reasoning_limits: ReasoningLimits,
     admission_id: u64,
     finite_models: bool,
@@ -1224,6 +1228,10 @@ impl SessionPolicy {
         Self {
             forall_mode: ForallMode::from_env(),
             population_reasoning: crate::population::enabled_from_env(),
+            parallel_tableau_depth: std::env::var("SROIQ_PARALLEL_TABLEAU_DEPTH")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0),
             reasoning_limits: ReasoningLimits::default(),
             admission_id: crate::admission::ProcessAdmission::global().id(),
             finite_models: countermodels::enabled_from_env("SROIQ_FINITE_MODELS"),
@@ -1400,6 +1408,23 @@ impl ReasonerSession {
         self
     }
 
+    /// Enable or disable multi-threaded non-deterministic tableau branch search
+    /// (`true` uses recursive branch-split depth `2`; `false` keeps single-query
+    /// tableau search sequential). Explanation calls remain sequential so
+    /// returned proof DAGs stay unified.
+    #[must_use]
+    pub fn with_parallel_tableau(self, enabled: bool) -> Self {
+        self.with_parallel_tableau_depth(if enabled { 2 } else { 0 })
+    }
+
+    /// Set the maximum recursive branch-splitting depth for multi-threaded
+    /// non-deterministic tableau search (`0` disables parallel branch search).
+    #[must_use]
+    pub fn with_parallel_tableau_depth(mut self, depth: u8) -> Self {
+        self.parallel_tableau_depth = depth;
+        self
+    }
+
     /// Override process defaults with session-scoped tableau safety ceilings.
     /// Switching detaches cached verdicts and retained models because an
     /// `Unknown` result can depend on the active work budget.
@@ -1473,6 +1498,7 @@ impl ReasonerSession {
         SessionPolicy {
             forall_mode: self.forall_mode,
             population_reasoning: self.population_reasoning,
+            parallel_tableau_depth: self.parallel_tableau_depth,
             reasoning_limits: self.reasoning_limits,
             admission_id: self.process_admission.id(),
             finite_models: self.finite_models,
@@ -1579,6 +1605,7 @@ impl ReasonerSession {
             abox_component_index: None,
             forall_mode: policy.forall_mode,
             population_reasoning: policy.population_reasoning,
+            parallel_tableau_depth: policy.parallel_tableau_depth,
             reasoning_limits: policy.reasoning_limits,
             process_admission,
             cache_arena,
@@ -2215,6 +2242,7 @@ impl ReasonerSession {
         let mut reasoner = AlchReasoner::for_compiled(self.compiled().clone())
             .with_forall_mode(self.forall_mode)
             .with_population_reasoning(self.population_reasoning)
+            .with_parallel_branch_depth(self.parallel_tableau_depth)
             .with_reasoning_limits(self.reasoning_limits)
             .with_process_admission(Arc::clone(&self.process_admission));
         match token {
@@ -2259,6 +2287,7 @@ impl ReasonerSession {
         let mut reasoner = AlchReasoner::for_compiled(Arc::new(extended))
             .with_forall_mode(self.forall_mode)
             .with_population_reasoning(self.population_reasoning)
+            .with_parallel_branch_depth(self.parallel_tableau_depth)
             .with_reasoning_limits(self.reasoning_limits)
             .with_process_admission(Arc::clone(&self.process_admission));
         Ok(match reasoner.check_consistency() {
@@ -2301,6 +2330,7 @@ impl ReasonerSession {
         let mut reasoner = AlchReasoner::for_compiled(Arc::new(extended))
             .with_forall_mode(self.forall_mode)
             .with_population_reasoning(self.population_reasoning)
+            .with_parallel_branch_depth(self.parallel_tableau_depth)
             .with_reasoning_limits(self.reasoning_limits)
             .with_process_admission(Arc::clone(&self.process_admission));
         let consistency = reasoner

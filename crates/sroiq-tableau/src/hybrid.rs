@@ -41,7 +41,7 @@ use crate::locality::{Signature, extract_module, is_axiom_locally_bot};
 use crate::precondition::AboxDelta;
 use crate::reasoner::{Consistency, ReasonerError};
 use crate::rl::{RlProgram, is_rl_axiom_supported, is_rl_delta_axiom};
-use crate::services::{ClassHierarchy, Realization, ReasonerSession};
+use crate::services::{ClassHierarchy, OntologyDelta, Realization, ReasonerSession};
 
 #[path = "hybrid_snapshot.rs"]
 mod snapshot;
@@ -714,6 +714,243 @@ impl HybridReasoner {
         let consistency = Some(self.check_consistency());
         Ok(HybridDeltaOutcome {
             pure_rl_fast_path: false,
+            escalated_session_updated: updated,
+            escalated_session_rebuilt: rebuilt,
+            consistency,
+        })
+    }
+
+    /// Incrementally apply non-ABox TBox/RBox additions and removals to this
+    /// [`HybridReasoner`] without re-ingesting or re-saturating unaffected ABox
+    /// facts.
+    ///
+    /// - RL-supported TBox/RBox edits are applied directly to `self.rl_program`
+    ///   via [`RlProgram::apply_tbox_delta`] (monotonic incremental saturation
+    ///   for additions, Rule-DRed for removals).
+    /// - When `self.escalated_session` exists, it is updated incrementally via
+    ///   [`ReasonerSession::apply_ontology_delta`] (preserving unaffected
+    ///   ⊥-locality caches) plus incremental ABox synchronization for any
+    ///   components whose coupling status changed.
+    pub fn apply_tbox_delta(
+        &mut self,
+        adds: &[Axiom],
+        removes: &[Axiom],
+    ) -> Result<HybridDeltaOutcome, ReasonerError> {
+        for ax in adds.iter().chain(removes.iter()) {
+            if ax.is_abox() {
+                return Err(ReasonerError::InvalidArgument(
+                    "HybridReasoner::apply_tbox_delta accepts only non-ABox TBox/RBox axioms; use apply_abox_delta or apply_ontology_delta".to_owned(),
+                ));
+            }
+        }
+        if adds.is_empty() && removes.is_empty() {
+            let consistency = Some(self.check_consistency());
+            return Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: true,
+                escalated_session_updated: false,
+                escalated_session_rebuilt: false,
+                consistency,
+            });
+        }
+
+        // 1. Apply multiset removals and additions to `tbox_rbox`, tracking the
+        //    exact RL-supported TBox delta and rebuilding DL residue metadata.
+        let mut next_tbox = Ontology::with_interner(self.tbox_rbox.interner().clone());
+        let mut removed_flags = vec![false; removes.len()];
+        let mut actual_removes: Vec<Axiom> = Vec::new();
+        for (_, ax) in self.tbox_rbox.axioms() {
+            if let Some(pos) = removes
+                .iter()
+                .enumerate()
+                .position(|(i, target)| !removed_flags[i] && target == ax)
+            {
+                removed_flags[pos] = true;
+                actual_removes.push(ax.clone());
+                continue;
+            }
+            next_tbox.add_axiom(ax.clone());
+        }
+        for ax in adds {
+            next_tbox.add_axiom(ax.clone());
+        }
+
+        let mut rl_tbox_adds = Vec::new();
+        let mut rl_tbox_removes = Vec::new();
+        for ax in adds {
+            if is_rl_axiom_supported(ax) {
+                rl_tbox_adds.push(ax.clone());
+            }
+        }
+        for ax in &actual_removes {
+            if is_rl_axiom_supported(ax) {
+                rl_tbox_removes.push(ax.clone());
+            }
+        }
+
+        // Recompute `dl_residue_tbox_ids`, `tbox_nominals`, `global_escalation`, and stats.
+        let mut dl_residue_tbox_ids: FxSet<AxiomId> = FxSet::default();
+        let mut tbox_nominals: FxSet<IndividualName> = FxSet::default();
+        let mut global_escalation = crate::builtins::present(&next_tbox);
+        let mut tbox_rl_count = 0usize;
+        let mut tbox_dl_count = 0usize;
+
+        for (tid, ax) in next_tbox.axioms() {
+            collect_axiom_nominals(ax, &mut tbox_nominals);
+            if is_rl_axiom_supported(ax) {
+                tbox_rl_count += 1;
+                if let Axiom::HasKey(_, roles, dprops) = ax
+                    && roles.is_empty()
+                    && dprops.is_empty()
+                {
+                    global_escalation = true;
+                }
+            } else {
+                tbox_dl_count += 1;
+                dl_residue_tbox_ids.insert(tid);
+                if !is_axiom_locally_bot(ax, &Signature::new()) {
+                    global_escalation = true;
+                }
+                if let Axiom::HasKey(_, roles, dprops) = ax
+                    && roles.is_empty()
+                    && dprops.is_empty()
+                {
+                    global_escalation = true;
+                }
+            }
+        }
+        let abox_rl_count: usize = self.rl_abox_counts.values().copied().sum();
+        let abox_dl_count: usize = self.dl_abox_counts.values().copied().sum();
+
+        // 2. Apply RL TBox delta incrementally to `self.rl_program` BEFORE
+        //    mutating `self`'s metadata so invalid arguments leave `self` untouched.
+        if !rl_tbox_adds.is_empty() || !rl_tbox_removes.is_empty() {
+            self.rl_program.sync_vocabulary(next_tbox.interner());
+            self.rl_program
+                .apply_tbox_delta(&rl_tbox_adds, &rl_tbox_removes)?;
+        }
+
+        // 3. Commit updated TBox metadata & recompute coupled components.
+        let old_escalated = self.escalated_individuals.clone();
+        self.tbox_rbox = next_tbox;
+        self.dl_residue_tbox_ids = dl_residue_tbox_ids;
+        self.tbox_nominals = tbox_nominals;
+        self.global_escalation = global_escalation;
+        self.sig_coupled_cache.clear();
+
+        self.dl_direct_individuals = self.tbox_nominals.clone();
+        for ax in self.dl_abox_counts.keys() {
+            collect_abox_individuals(ax, &mut self.dl_direct_individuals);
+        }
+
+        self.stats.rl_axioms = tbox_rl_count + abox_rl_count;
+        self.stats.dl_residue_axioms = tbox_dl_count + abox_dl_count;
+        self.stats.total_axioms = self.stats.rl_axioms + self.stats.dl_residue_axioms;
+        self.stats.global_escalation = global_escalation;
+
+        self.recompute_coupled_individuals();
+
+        // 4. Synchronize `escalated_session` incrementally.
+        if self.dl_residue_tbox_ids.is_empty() && self.dl_abox_counts.is_empty() {
+            let had = self.escalated_session.is_some();
+            self.escalated_session = None;
+            self.escalated_session_abox.clear();
+            let consistency = Some(self.check_consistency());
+            return Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: true,
+                escalated_session_updated: had,
+                escalated_session_rebuilt: false,
+                consistency,
+            });
+        }
+
+        if let Some(sess) = &mut self.escalated_session {
+            // Update TBox/RBox on the existing session via ⊥-locality-preserving
+            // `ReasonerSession::apply_ontology_delta`.
+            let tbox_delta = OntologyDelta {
+                adds: adds.to_vec(),
+                removes: actual_removes,
+            };
+            let _ = sess.apply_ontology_delta(&tbox_delta)?;
+
+            // Forward ABox membership changes for any individuals whose escalation
+            // status flipped (`old_escalated △ self.escalated_individuals`).
+            let mut affected_abox: FxSet<Axiom> = FxSet::default();
+            for &ind in old_escalated.symmetric_difference(&self.escalated_individuals) {
+                if let Some(axs) = self.rl_abox_by_ind.get(&ind) {
+                    for ax in axs {
+                        affected_abox.insert(ax.clone());
+                    }
+                }
+            }
+            if !affected_abox.is_empty() {
+                let _ = self.sync_escalated_session_incremental(&affected_abox)?;
+            }
+            let consistency = Some(self.check_consistency());
+            Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: false,
+                escalated_session_updated: true,
+                escalated_session_rebuilt: false,
+                consistency,
+            })
+        } else {
+            // First-ever DL TBox axiom added to a previously pure-RL HybridReasoner.
+            self.rebuild_escalated_session_only()?;
+            let consistency = Some(self.check_consistency());
+            Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: false,
+                escalated_session_updated: true,
+                escalated_session_rebuilt: true,
+                consistency,
+            })
+        }
+    }
+
+    /// Incrementally apply a mixed TBox, RBox, and/or ABox [`OntologyDelta`]
+    /// to this [`HybridReasoner`].
+    pub fn apply_ontology_delta(
+        &mut self,
+        delta: &OntologyDelta,
+    ) -> Result<HybridDeltaOutcome, ReasonerError> {
+        let mut tbox_adds = Vec::new();
+        let mut tbox_removes = Vec::new();
+        let mut abox_adds = Vec::new();
+        let mut abox_removes = Vec::new();
+
+        for ax in &delta.adds {
+            if ax.is_abox() {
+                abox_adds.push(ax.clone());
+            } else {
+                tbox_adds.push(ax.clone());
+            }
+        }
+        for ax in &delta.removes {
+            if ax.is_abox() {
+                abox_removes.push(ax.clone());
+            } else {
+                tbox_removes.push(ax.clone());
+            }
+        }
+
+        let mut pure_rl = true;
+        let mut updated = false;
+        let mut rebuilt = false;
+
+        if !tbox_adds.is_empty() || !tbox_removes.is_empty() {
+            let out = self.apply_tbox_delta(&tbox_adds, &tbox_removes)?;
+            pure_rl &= out.pure_rl_fast_path;
+            updated |= out.escalated_session_updated;
+            rebuilt |= out.escalated_session_rebuilt;
+        }
+        if !abox_adds.is_empty() || !abox_removes.is_empty() {
+            let out = self.apply_abox_delta(&abox_adds, &abox_removes)?;
+            pure_rl &= out.pure_rl_fast_path;
+            updated |= out.escalated_session_updated;
+            rebuilt |= out.escalated_session_rebuilt;
+        }
+
+        let consistency = Some(self.check_consistency());
+        Ok(HybridDeltaOutcome {
+            pure_rl_fast_path: pure_rl,
             escalated_session_updated: updated,
             escalated_session_rebuilt: rebuilt,
             consistency,

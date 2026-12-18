@@ -455,30 +455,30 @@ impl IndividualArena {
 /// (via [`ConceptName`], [`RoleName`], [`IndividualName`]) reflects that.
 #[derive(Default, Debug, Clone)]
 pub struct Interner {
-    concepts: SymbolInterner,
-    roles: SymbolInterner,
+    concepts: Arc<SymbolInterner>,
+    roles: Arc<SymbolInterner>,
     /// Equality of complete keys controls reuse; labels and digests never do.
     /// The legacy transformer supplies a bounded tree; shared lowering supplies
     /// shallow keys over already allocated child wrappers.
-    structural_concepts: FxMap<Arc<Concept>, ConceptName>,
-    chain_auxiliaries: FxMap<ChainAuxiliary, RoleName>,
+    structural_concepts: Arc<FxMap<Arc<Concept>, ConceptName>>,
+    chain_auxiliaries: Arc<FxMap<ChainAuxiliary, RoleName>>,
     // Named IRIs and anonymous labels occupy disjoint semantic identities,
     // even when their displayed strings happen to match. IDs stay dense and
     // insertion ordered across both categories inside a contiguous UTF-8 arena.
-    individual_arena: IndividualArena,
+    individual_arena: Arc<IndividualArena>,
     /// Document-local blank-node labels.  A label identifies one anonymous
     /// individual within a parsed document, while remaining disjoint from
     /// named IRIs even when the displayed strings match.
-    anonymous_individuals_by_label: FxMap<Arc<str>, IndividualName>,
-    anonymous_individuals: FxSet<IndividualName>,
+    anonymous_individuals_by_label: Arc<FxMap<Arc<str>, IndividualName>>,
+    anonymous_individuals: Arc<FxSet<IndividualName>>,
     next_anonymous_individual_label: usize,
     /// Phase 10 chunk 1 — fourth disjoint id space for data properties.
     /// Kept as a separate sub-pool so a data-property IRI never collides
     /// with an object-property IRI of the same string.
-    data_properties: StringInterner,
+    data_properties: Arc<StringInterner>,
     /// Phase 10 hardening — fifth disjoint id space for literals.
     /// Interning literals allows [`crate::clause::Term`] to be Copy.
-    literals: LiteralInterner,
+    literals: Arc<LiteralInterner>,
 }
 
 impl Interner {
@@ -501,29 +501,38 @@ impl Interner {
     #[must_use]
     pub fn clone_without_individuals(&self) -> Self {
         Self {
-            concepts: self.concepts.clone(),
-            roles: self.roles.clone(),
-            structural_concepts: self.structural_concepts.clone(),
-            chain_auxiliaries: self.chain_auxiliaries.clone(),
-            individual_arena: IndividualArena::default(),
-            anonymous_individuals_by_label: FxMap::default(),
-            anonymous_individuals: FxSet::default(),
+            concepts: Arc::clone(&self.concepts),
+            roles: Arc::clone(&self.roles),
+            structural_concepts: Arc::clone(&self.structural_concepts),
+            chain_auxiliaries: Arc::clone(&self.chain_auxiliaries),
+            individual_arena: Arc::new(IndividualArena::default()),
+            anonymous_individuals_by_label: Arc::new(FxMap::default()),
+            anonymous_individuals: Arc::new(FxSet::default()),
             next_anonymous_individual_label: 0,
-            data_properties: self.data_properties.clone(),
-            literals: self.literals.clone(),
+            data_properties: Arc::clone(&self.data_properties),
+            literals: Arc::clone(&self.literals),
         }
     }
 
     pub fn intern_concept(&mut self, iri: &str) -> ConceptName {
-        ConceptName::from_raw(self.concepts.intern(iri))
+        if let Some(id) = self.concepts.get(iri) {
+            return ConceptName::from_raw(id);
+        }
+        ConceptName::from_raw(Arc::make_mut(&mut self.concepts).intern(iri))
     }
 
     pub fn intern_role(&mut self, iri: &str) -> RoleName {
-        RoleName::from_raw(self.roles.intern(iri))
+        if let Some(id) = self.roles.get(iri) {
+            return RoleName::from_raw(id);
+        }
+        RoleName::from_raw(Arc::make_mut(&mut self.roles).intern(iri))
     }
 
     pub fn intern_individual(&mut self, iri: &str) -> IndividualName {
-        self.individual_arena.intern_named(iri)
+        if let Some(id) = self.individual_arena.get_named(iri) {
+            return id;
+        }
+        Arc::make_mut(&mut self.individual_arena).intern_named(iri)
     }
 
     /// Pre-compute the exact arena hash for a named individual IRI.
@@ -542,13 +551,16 @@ impl Interner {
     #[inline]
     pub fn intern_individual_with_hash(&mut self, iri: &str, hash: u64) -> IndividualName {
         debug_assert_eq!(hash, IndividualArena::hash_str(iri));
-        self.individual_arena.intern_named_with_hash(iri, hash)
+        if let Some(id) = self.individual_arena.get_named_with_hash(iri, hash) {
+            return id;
+        }
+        Arc::make_mut(&mut self.individual_arena).intern_named_with_hash(iri, hash)
     }
 
     /// Pre-allocate contiguous UTF-8 arena and hash-table capacity for bulk
     /// individual ingestion, eliminating repeated rehash passes.
     pub fn reserve_individuals(&mut self, additional_individuals: usize, additional_bytes: usize) {
-        self.individual_arena
+        Arc::make_mut(&mut self.individual_arena)
             .reserve(additional_individuals, additional_bytes);
     }
 
@@ -557,26 +569,41 @@ impl Interner {
     /// so we hand it straight to the interner instead of forcing a
     /// `Box::from` copy.
     pub fn intern_concept_owned(&mut self, iri: String) -> ConceptName {
-        ConceptName::from_raw(self.concepts.intern_owned(iri))
+        if let Some(id) = self.concepts.get(iri.as_str()) {
+            return ConceptName::from_raw(id);
+        }
+        ConceptName::from_raw(Arc::make_mut(&mut self.concepts).intern_owned(iri))
     }
 
     pub fn intern_role_owned(&mut self, iri: String) -> RoleName {
-        RoleName::from_raw(self.roles.intern_owned(iri))
+        if let Some(id) = self.roles.get(iri.as_str()) {
+            return RoleName::from_raw(id);
+        }
+        RoleName::from_raw(Arc::make_mut(&mut self.roles).intern_owned(iri))
     }
 
     pub fn intern_individual_owned(&mut self, iri: String) -> IndividualName {
-        self.individual_arena.intern_named(iri.as_str())
+        if let Some(id) = self.individual_arena.get_named(iri.as_str()) {
+            return id;
+        }
+        Arc::make_mut(&mut self.individual_arena).intern_named(iri.as_str())
     }
 
     /// Phase 10 chunk 1 — intern a data-property IRI in the
     /// (disjoint) data-property pool.
     pub fn intern_data_property(&mut self, iri: &str) -> DataPropertyName {
-        DataPropertyName::from_raw(self.data_properties.intern(iri))
+        if let Some(id) = self.data_properties.get(iri) {
+            return DataPropertyName::from_raw(id);
+        }
+        DataPropertyName::from_raw(Arc::make_mut(&mut self.data_properties).intern(iri))
     }
 
     /// Phase 10 hardening — intern a full Literal value.
     pub fn intern_literal(&mut self, l: Literal) -> LiteralId {
-        LiteralId::from_raw(self.literals.intern(l))
+        if let Some(idx) = self.literals.pool.get_index_of(&l) {
+            return LiteralId::from_raw(u32::try_from(idx).expect("interner overflow"));
+        }
+        LiteralId::from_raw(Arc::make_mut(&mut self.literals).intern(l))
     }
 
     /// Intern a semantic data value for a reasoning atom. Keep
@@ -594,19 +621,21 @@ impl Interner {
     /// IRI. Used by structural transformation in `sroiq-normalize` to
     /// introduce internal concept names for non-atomic subconcepts.
     pub fn intern_anonymous_concept(&mut self) -> ConceptName {
-        ConceptName::from_raw(self.concepts.anonymous("__sroiq:concept:"))
+        ConceptName::from_raw(
+            Arc::make_mut(&mut self.concepts).anonymous("__sroiq:concept:"),
+        )
     }
 
     /// Mint a fresh, synthetic role name. Less commonly needed than concepts,
     /// but provided for symmetry.
     pub fn intern_anonymous_role(&mut self) -> RoleName {
-        RoleName::from_raw(self.roles.anonymous("__sroiq:role:"))
+        RoleName::from_raw(Arc::make_mut(&mut self.roles).anonymous("__sroiq:role:"))
     }
 
     /// Mint a private concept with a preferred diagnostic label. No public
     /// IRI, existing or added later, can resolve to this symbol by spelling.
     pub fn intern_private_concept(&mut self, preferred: &str) -> ConceptName {
-        ConceptName::from_raw(self.concepts.fresh(preferred))
+        ConceptName::from_raw(Arc::make_mut(&mut self.concepts).fresh(preferred))
     }
 
     /// Reuse a structural wrapper only when the COMPLETE expression agrees.
@@ -617,7 +646,7 @@ impl Interner {
             return name;
         }
         let name = self.intern_private_concept(preferred);
-        self.structural_concepts.insert(Arc::new(key.clone()), name);
+        Arc::make_mut(&mut self.structural_concepts).insert(Arc::new(key.clone()), name);
         name
     }
 
@@ -639,8 +668,8 @@ impl Interner {
         if let Some(&name) = self.chain_auxiliaries.get(&key) {
             return name;
         }
-        let name = RoleName::from_raw(self.roles.fresh(preferred));
-        self.chain_auxiliaries.insert(key, name);
+        let name = RoleName::from_raw(Arc::make_mut(&mut self.roles).fresh(preferred));
+        Arc::make_mut(&mut self.chain_auxiliaries).insert(key, name);
         name
     }
 
@@ -697,9 +726,9 @@ impl Interner {
     }
 
     fn insert_anonymous_individual(&mut self, label: Arc<str>) -> IndividualName {
-        let id = self.individual_arena.push_anonymous_label(label.as_ref());
-        self.anonymous_individuals_by_label.insert(label, id);
-        self.anonymous_individuals.insert(id);
+        let id = Arc::make_mut(&mut self.individual_arena).push_anonymous_label(label.as_ref());
+        Arc::make_mut(&mut self.anonymous_individuals_by_label).insert(label, id);
+        Arc::make_mut(&mut self.anonymous_individuals).insert(id);
         id
     }
 
@@ -781,7 +810,13 @@ impl Interner {
     /// trail back, preventing cancelled witness batches from leaking interned
     /// values into a reusable reasoner.
     pub fn truncate_literals(&mut self, checkpoint: usize) {
-        self.literals.truncate(checkpoint);
+        assert!(
+            checkpoint <= self.literals.len(),
+            "literal checkpoint exceeds pool"
+        );
+        if self.literals.len() > checkpoint {
+            Arc::make_mut(&mut self.literals).truncate(checkpoint);
+        }
     }
 
     /// Write all vocabulary tables (concepts, roles, contiguous individual
@@ -919,16 +954,16 @@ impl Interner {
         }
 
         Ok(Self {
-            concepts,
-            roles,
-            structural_concepts: FxMap::default(),
-            chain_auxiliaries: FxMap::default(),
-            individual_arena,
-            anonymous_individuals_by_label,
-            anonymous_individuals,
+            concepts: Arc::new(concepts),
+            roles: Arc::new(roles),
+            structural_concepts: Arc::new(FxMap::default()),
+            chain_auxiliaries: Arc::new(FxMap::default()),
+            individual_arena: Arc::new(individual_arena),
+            anonymous_individuals_by_label: Arc::new(anonymous_individuals_by_label),
+            anonymous_individuals: Arc::new(anonymous_individuals),
             next_anonymous_individual_label,
-            data_properties,
-            literals,
+            data_properties: Arc::new(data_properties),
+            literals: Arc::new(literals),
         })
     }
 }

@@ -2718,3 +2718,481 @@ fn hybrid_unified_snapshot_roundtrip_post_reload_delta_and_corruption() {
             .is_err()
     );
 }
+
+#[test]
+fn incremental_rl_tbox_delta_60_step_randomized_differential_parity_and_snapshot() {
+    let mut base = Ontology::new();
+    let interner = base.interner_mut();
+    let cs: Vec<ConceptName> = (0..8)
+        .map(|i| interner.intern_concept(&format!("C{i}")))
+        .collect();
+    let rs: Vec<sroiq_syntax::RoleName> = (0..5)
+        .map(|i| interner.intern_role(&format!("r{i}")))
+        .collect();
+    let inds: Vec<IndividualName> = (0..7)
+        .map(|i| interner.intern_individual(&format!("x{i}")))
+        .collect();
+
+    // Rich pool of OWL 2 RL TBox/RBox axioms covering all 16 rule families:
+    // SubClassOf, EquivalentClasses/Intersection, compound And/Or/Exists LHS,
+    // nested Forall RHS, 2-hop & 3-hop property chains, Transitive, Symmetric,
+    // Inverse, Domain, Range, HasValue RHS/LHS, DisjointClasses, Asymmetric,
+    // Irreflexive, DisjointObjectProperties, AtMost(0), Functional,
+    // InverseFunctional, AtMost(1), HasKey.
+    let tbox_pool: Vec<Axiom> = vec![
+        Axiom::SubClassOf(Concept::named(cs[0]), Concept::named(cs[1])),
+        Axiom::SubClassOf(Concept::named(cs[1]), Concept::named(cs[2])),
+        Axiom::SubClassOf(
+            Concept::and([Concept::named(cs[1]), Concept::named(cs[3])]),
+            Concept::named(cs[4]),
+        ),
+        Axiom::EquivalentClasses(vec![
+            Concept::named(cs[5]),
+            Concept::and([Concept::named(cs[0]), Concept::named(cs[3])]),
+        ]),
+        Axiom::SubClassOf(
+            Concept::or([Concept::named(cs[2]), Concept::named(cs[6])]),
+            Concept::named(cs[7]),
+        ),
+        Axiom::SubClassOf(
+            Concept::exists(Role::Atomic(rs[0]), Concept::named(cs[1])),
+            Concept::named(cs[6]),
+        ),
+        Axiom::SubClassOf(
+            Concept::exists(Role::Atomic(rs[1]), Concept::Top),
+            Concept::named(cs[3]),
+        ),
+        Axiom::SubClassOf(
+            Concept::named(cs[0]),
+            Concept::forall(
+                Role::Atomic(rs[0]),
+                Concept::forall(Role::Atomic(rs[1]), Concept::named(cs[2])),
+            ),
+        ),
+        Axiom::SubClassOf(
+            Concept::named(cs[2]),
+            Concept::exists(Role::Atomic(rs[2]), Concept::Nominal(inds[6])),
+        ),
+        Axiom::SubClassOf(
+            Concept::exists(Role::Atomic(rs[2]), Concept::Nominal(inds[6])),
+            Concept::named(cs[4]),
+        ),
+        Axiom::ObjectPropertyDomain(Role::Atomic(rs[0]), Concept::named(cs[0])),
+        Axiom::ObjectPropertyRange(Role::Atomic(rs[1]), Concept::named(cs[1])),
+        Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(rs[0])),
+            Role::Atomic(rs[1]),
+        ),
+        Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Chain(vec![
+                Role::Atomic(rs[0]),
+                Role::Atomic(rs[1]),
+                Role::Atomic(rs[2]),
+            ]),
+            Role::Atomic(rs[3]),
+        ),
+        Axiom::TransitiveObjectProperty(Role::Atomic(rs[1])),
+        Axiom::SymmetricObjectProperty(Role::Atomic(rs[2])),
+        Axiom::InverseObjectProperties(Role::Atomic(rs[0]), Role::Atomic(rs[4])),
+        Axiom::DisjointClasses(vec![Concept::named(cs[4]), Concept::named(cs[6])]),
+        Axiom::IrreflexiveObjectProperty(Role::Atomic(rs[3])),
+        Axiom::AsymmetricObjectProperty(Role::Atomic(rs[4])),
+        Axiom::DisjointObjectProperties(vec![Role::Atomic(rs[2]), Role::Atomic(rs[3])]),
+        Axiom::SubClassOf(
+            Concept::named(cs[3]),
+            Concept::at_most(0, Role::Atomic(rs[3]), Concept::named(cs[7])),
+        ),
+        Axiom::FunctionalObjectProperty(Role::Atomic(rs[2])),
+        Axiom::InverseFunctionalObjectProperty(Role::Atomic(rs[4])),
+        Axiom::SubClassOf(
+            Concept::named(cs[0]),
+            Concept::at_most(1, Role::Atomic(rs[1]), Concept::named(cs[2])),
+        ),
+        Axiom::HasKey(
+            Concept::named(cs[1]),
+            vec![Role::Atomic(rs[0])],
+            Vec::new(),
+        ),
+    ];
+
+    let abox_pool: Vec<Axiom> = vec![
+        Axiom::ClassAssertion(Concept::named(cs[0]), inds[0]),
+        Axiom::ClassAssertion(Concept::named(cs[3]), inds[0]),
+        Axiom::ClassAssertion(Concept::named(cs[1]), inds[1]),
+        Axiom::ClassAssertion(Concept::named(cs[2]), inds[2]),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(rs[0]), inds[0], inds[1]),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(rs[1]), inds[1], inds[2]),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(rs[2]), inds[2], inds[3]),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(rs[0]), inds[3], inds[4]),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(rs[1]), inds[4], inds[5]),
+        Axiom::SameIndividual(vec![inds[0], inds[5]]),
+        Axiom::DifferentIndividuals(vec![inds[1], inds[4]]),
+    ];
+
+    let mut live_tbox: Vec<Axiom> = vec![
+        tbox_pool[0].clone(),
+        tbox_pool[10].clone(),
+        tbox_pool[14].clone(),
+    ];
+    let mut live_abox: Vec<Axiom> = abox_pool[..6].to_vec();
+
+    for ax in live_tbox.iter().chain(&live_abox) {
+        base.add_axiom(ax.clone());
+    }
+
+    let mut prog = RlProgram::from_ontology(&base).unwrap();
+    prog.saturate();
+
+    // Deterministic xorshift64 PRNG.
+    let mut rng = 0x5eed_cafe_1234_9876u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    for step in 0..60 {
+        // Test snapshot round-trip mid-sequence and keep mutating post-reload!
+        if step == 25 {
+            let mut buf = Vec::new();
+            prog.save_snapshot(base.interner(), &mut buf).unwrap();
+            let (reloaded, _) =
+                RlProgram::load_snapshot(&mut std::io::Cursor::new(&buf)).unwrap();
+            prog = reloaded;
+        }
+
+        // Test cancellation rollback on step 15 before applying real delta.
+        if step == 15 {
+            let pre_c = prog.class_membership_btree();
+            let pre_r = prog.role_assertions_btree();
+            let pre_inc = prog.is_inconsistent();
+            let tok = sroiq_tableau::cancel::CancellationToken::new();
+            tok.cancel();
+            let err = prog.apply_tbox_delta_with_cancel(
+                &[tbox_pool[2].clone()],
+                &live_tbox[..1],
+                Some(&tok),
+            );
+            assert!(matches!(err, Err(sroiq_tableau::ReasonerError::Cancelled)));
+            assert_eq!(prog.class_membership_btree(), pre_c);
+            assert_eq!(prog.role_assertions_btree(), pre_r);
+            assert_eq!(prog.is_inconsistent(), pre_inc);
+        }
+
+        let mode = next_u64() % 4;
+        if mode == 3 {
+            // Interleaved ABox delta
+            let mut adds = Vec::new();
+            let mut rems = Vec::new();
+            let idx = (next_u64() as usize) % abox_pool.len();
+            if next_u64() % 2 == 0 {
+                adds.push(abox_pool[idx].clone());
+                live_abox.push(abox_pool[idx].clone());
+            } else if !live_abox.is_empty() {
+                let ridx = (next_u64() as usize) % live_abox.len();
+                rems.push(live_abox.remove(ridx));
+            }
+            let _ = prog.apply_delta(&adds, &rems);
+        } else {
+            // TBox/RBox delta: 0 = pure add, 1 = pure remove, 2 = mixed add+remove
+            let mut adds = Vec::new();
+            let mut rems = Vec::new();
+            if mode == 0 || mode == 2 {
+                let n = 1 + (next_u64() as usize) % 2;
+                for _ in 0..n {
+                    let ax = tbox_pool[(next_u64() as usize) % tbox_pool.len()].clone();
+                    adds.push(ax.clone());
+                    live_tbox.push(ax);
+                }
+            }
+            if (mode == 1 || mode == 2) && !live_tbox.is_empty() {
+                let n = (1 + (next_u64() as usize) % 2).min(live_tbox.len());
+                for _ in 0..n {
+                    let ridx = (next_u64() as usize) % live_tbox.len();
+                    rems.push(live_tbox.remove(ridx));
+                }
+            }
+            let before_c = prog.class_membership_btree();
+            let before_r = prog.role_assertions_btree();
+            let out = prog.apply_tbox_delta(&adds, &rems).unwrap();
+
+            // Verify exact net_added / net_removed diffs match before/after BTree diffs.
+            let after_c = prog.class_membership_btree();
+            let after_r = prog.role_assertions_btree();
+            let exp_add_c: BTreeSet<_> = after_c.difference(&before_c).copied().collect();
+            let exp_rem_c: BTreeSet<_> = before_c.difference(&after_c).copied().collect();
+            let got_add_c: BTreeSet<_> = out.net_added_class.iter().copied().collect();
+            let got_rem_c: BTreeSet<_> = out.net_removed_class.iter().copied().collect();
+            assert_eq!(got_add_c, exp_add_c, "step {step} net_added_class mismatch");
+            assert_eq!(got_rem_c, exp_rem_c, "step {step} net_removed_class mismatch");
+
+            let mut exp_add_r = BTreeSet::new();
+            let mut exp_rem_r = BTreeSet::new();
+            for (r, pairs) in &after_r {
+                let old_p = before_r.get(r);
+                for &(a, b) in pairs {
+                    if !old_p.is_some_and(|s| s.contains(&(a, b))) {
+                        exp_add_r.insert((*r, a, b));
+                    }
+                }
+            }
+            for (r, pairs) in &before_r {
+                let new_p = after_r.get(r);
+                for &(a, b) in pairs {
+                    if !new_p.is_some_and(|s| s.contains(&(a, b))) {
+                        exp_rem_r.insert((*r, a, b));
+                    }
+                }
+            }
+            let got_add_r: BTreeSet<_> = out.net_added_role.iter().copied().collect();
+            let got_rem_r: BTreeSet<_> = out.net_removed_role.iter().copied().collect();
+            assert_eq!(got_add_r, exp_add_r, "step {step} net_added_role mismatch");
+            assert_eq!(got_rem_r, exp_rem_r, "step {step} net_removed_role mismatch");
+        }
+
+        // Build fresh oracle RlProgram from scratch and assert 100% parity.
+        let mut oracle_ont = Ontology::with_interner(base.interner().clone());
+        for ax in live_tbox.iter().chain(&live_abox) {
+            oracle_ont.add_axiom(ax.clone());
+        }
+        let mut oracle = RlProgram::from_ontology(&oracle_ont).unwrap();
+        oracle.saturate();
+
+        assert_eq!(
+            prog.is_inconsistent(),
+            oracle.is_inconsistent(),
+            "step {step} inconsistent mismatch"
+        );
+        assert_eq!(
+            prog.class_membership_btree(),
+            oracle.class_membership_btree(),
+            "step {step} class_membership mismatch"
+        );
+        assert_eq!(
+            prog.role_assertions_btree(),
+            oracle.role_assertions_btree(),
+            "step {step} role_assertions mismatch"
+        );
+        for &a in &inds {
+            for &b in &inds {
+                assert_eq!(
+                    prog.are_same_individual(a, b),
+                    oracle.are_same_individual(a, b),
+                    "step {step} sameAs({a:?}, {b:?}) mismatch"
+                );
+            }
+        }
+        if !oracle.is_inconsistent() {
+            let c_cnt = base.interner().concept_count();
+            let i_cnt = base.interner().individual_count();
+            let h_prog = prog.classify_now(c_cnt);
+            let h_oracle = oracle.classify_now(c_cnt);
+            assert_eq!(
+                h_prog.direct_subsumptions, h_oracle.direct_subsumptions,
+                "step {step} classify direct_subsumptions mismatch"
+            );
+            assert_eq!(
+                h_prog.equivalence_classes, h_oracle.equivalence_classes,
+                "step {step} classify equivalence_classes mismatch"
+            );
+            assert_eq!(
+                h_prog.unsatisfiable, h_oracle.unsatisfiable,
+                "step {step} classify unsatisfiable mismatch"
+            );
+            let r_prog = prog.realize_now(&h_prog, i_cnt);
+            let r_oracle = oracle.realize_now(&h_oracle, i_cnt);
+            assert_eq!(
+                r_prog.assertions, r_oracle.assertions,
+                "step {step} realize mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn hybrid_and_stratified_incremental_tbox_and_rule_delta_parity() {
+    use sroiq_tableau::datalog::{
+        BodyLiteral, DatalogHead, DatalogRule, DatalogTerm, DatalogValue, SourceAtom,
+        StratifiedProgram, Tuple,
+    };
+    use sroiq_tableau::hybrid::HybridReasoner;
+    use sroiq_tableau::services::OntologyDelta;
+
+    // 1. HybridReasoner::apply_tbox_delta + apply_ontology_delta parity.
+    let mut ont = Ontology::new();
+    let interner = ont.interner_mut();
+    let sensor = interner.intern_concept("Sensor");
+    let device = interner.intern_concept("Device");
+    let asset = interner.intern_concept("Asset");
+    let critical = interner.intern_concept("Critical");
+    let backup = interner.intern_concept("Backup");
+    let alert_a = interner.intern_concept("AlertA");
+    let alert_b = interner.intern_concept("AlertB");
+    let has_backup = interner.intern_role("hasBackup");
+    let s1 = interner.intern_individual("s1");
+    let s2 = interner.intern_individual("s2");
+
+    let ax_s_d = Axiom::SubClassOf(Concept::named(sensor), Concept::named(device));
+    let ax_d_a = Axiom::SubClassOf(Concept::named(device), Concept::named(asset));
+    let ax_dl_exist = Axiom::SubClassOf(
+        Concept::named(critical),
+        Concept::exists(Role::Atomic(has_backup), Concept::named(backup)),
+    );
+    let ax_dl_disj = Axiom::SubClassOf(
+        Concept::named(critical),
+        Concept::or([Concept::named(alert_a), Concept::named(alert_b)]),
+    );
+    let ax_s1 = Axiom::ClassAssertion(Concept::named(sensor), s1);
+    let ax_s2 = Axiom::ClassAssertion(Concept::named(critical), s2);
+
+    ont.add_axiom(ax_s_d.clone());
+    ont.add_axiom(ax_dl_exist.clone());
+    ont.add_axiom(ax_s1.clone());
+    ont.add_axiom(ax_s2.clone());
+
+    let mut hybrid = HybridReasoner::from_ontology(ont.clone()).unwrap();
+    assert!(hybrid.is_rl_pure_individual(s1));
+    assert!(!hybrid.is_rl_pure_individual(s2));
+
+    // Add RL TBox axiom `Device ⊑ Asset` incrementally -> s1 becomes Asset, no session rebuild!
+    let out1 = hybrid
+        .apply_tbox_delta(std::slice::from_ref(&ax_d_a), &[])
+        .unwrap();
+    assert!(!out1.escalated_session_rebuilt);
+    assert!(hybrid.is_instance_of(s1, &Concept::named(asset)).unwrap());
+    assert!(hybrid.is_rl_pure_individual(s1));
+
+    // Add DL TBox disjunction `Critical ⊑ AlertA ⊔ AlertB` and remove `Device ⊑ Asset`.
+    let out2 = hybrid
+        .apply_tbox_delta(
+            std::slice::from_ref(&ax_dl_disj),
+            std::slice::from_ref(&ax_d_a),
+        )
+        .unwrap();
+    assert!(!out2.escalated_session_rebuilt);
+    assert!(!hybrid.is_instance_of(s1, &Concept::named(asset)).unwrap());
+    assert!(
+        hybrid
+            .is_instance_of(
+                s2,
+                &Concept::or([Concept::named(alert_a), Concept::named(alert_b)])
+            )
+            .unwrap()
+    );
+
+    // Mixed `apply_ontology_delta` re-adding `Device ⊑ Asset` and `Critical(s1)` (dynamic escalation).
+    let out3 = hybrid
+        .apply_ontology_delta(
+            &OntologyDelta::new()
+                .with_add(ax_d_a.clone())
+                .with_add(Axiom::ClassAssertion(Concept::named(critical), s1)),
+        )
+        .unwrap();
+    assert!(!out3.escalated_session_rebuilt);
+    assert!(!hybrid.is_rl_pure_individual(s1));
+    assert!(hybrid.is_instance_of(s1, &Concept::named(asset)).unwrap());
+    assert!(
+        hybrid
+            .is_instance_of(
+                s1,
+                &Concept::or([Concept::named(alert_a), Concept::named(alert_b)])
+            )
+            .unwrap()
+    );
+
+    // Remove all DL TBox axioms -> drops escalated session cleanly back to pure RL!
+    let out4 = hybrid
+        .apply_tbox_delta(&[], &[ax_dl_exist.clone(), ax_dl_disj.clone()])
+        .unwrap();
+    assert!(out4.pure_rl_fast_path);
+    assert!(hybrid.is_rl_pure_individual(s1));
+    assert!(hybrid.is_rl_pure_individual(s2));
+
+    // 2. StratifiedProgram::apply_rule_delta & apply_rl_tbox_delta with stratum skipping + rollback.
+    let mut rl_ont = Ontology::with_interner(ont.interner().clone());
+    rl_ont.add_axiom(ax_s_d.clone());
+    rl_ont.add_axiom(ax_s1.clone());
+    let mut sp = StratifiedProgram::from_ontology(&rl_ont).unwrap();
+    let p_base = sp.intern_predicate("base_flag", 1).unwrap();
+    let p_derived = sp.intern_predicate("derived_flag", 1).unwrap();
+    let p_blocker = sp.intern_predicate("blocker", 1).unwrap();
+    let p_unrelated = sp.intern_predicate("unrelated", 1).unwrap();
+    let s1_tup: Tuple = smallvec::smallvec![DatalogValue::Individual(s1)];
+    sp.add_fact(p_unrelated, s1_tup.clone()).unwrap();
+
+    let r_base = DatalogRule {
+        name: Some("r_base".into()),
+        head: DatalogHead::Rel(p_base, vec![DatalogTerm::Var(0)]),
+        body: vec![BodyLiteral::Pos(SourceAtom::RlClass(
+            device,
+            DatalogTerm::Var(0),
+        ))],
+    };
+    let r_derived = DatalogRule {
+        name: Some("r_derived".into()),
+        head: DatalogHead::Rel(p_derived, vec![DatalogTerm::Var(0)]),
+        body: vec![
+            BodyLiteral::Pos(SourceAtom::Rel(p_base, vec![DatalogTerm::Var(0)])),
+            BodyLiteral::Not(SourceAtom::Rel(p_blocker, vec![DatalogTerm::Var(0)])),
+        ],
+    };
+    // Add an unrelated Stratum 1 predicate so removing `Sensor ⊑ Device` skips it!
+    let p_high_unrel = sp.intern_predicate("high_unrel", 1).unwrap();
+    let r_high_unrel = DatalogRule {
+        name: Some("r_high_unrel".into()),
+        head: DatalogHead::Rel(p_high_unrel, vec![DatalogTerm::Var(0)]),
+        body: vec![
+            BodyLiteral::Pos(SourceAtom::Rel(p_unrelated, vec![DatalogTerm::Var(0)])),
+            BodyLiteral::Not(SourceAtom::Rel(p_blocker, vec![DatalogTerm::Var(0)])),
+        ],
+    };
+    sp.add_rule(r_base.clone());
+    sp.add_rule(r_high_unrel);
+    sp.evaluate().unwrap();
+    assert!(sp.contains_tuple(p_base, &s1_tup));
+    assert!(!sp.contains_tuple(p_derived, &s1_tup));
+
+    // Add `r_derived` in Stratum 1: Stratum 0 (`p_base`, `p_unrelated`, `p_blocker`) is skipped!
+    let rd1 = sp
+        .apply_rule_delta(std::slice::from_ref(&r_derived), &[])
+        .unwrap();
+    assert!(sp.contains_tuple(p_derived, &s1_tup));
+    assert!(rd1.strata_skipped > 0);
+    assert_eq!(rd1.added_tuples.get(&p_derived).map(BTreeSet::len), Some(1));
+
+    // Attempt unstratifiable negative self-loop -> must error & roll back atomically!
+    let bad_rule = DatalogRule {
+        name: Some("bad_neg".into()),
+        head: DatalogHead::Rel(p_derived, vec![DatalogTerm::Var(0)]),
+        body: vec![
+            BodyLiteral::Pos(SourceAtom::Rel(p_base, vec![DatalogTerm::Var(0)])),
+            BodyLiteral::Not(SourceAtom::Rel(p_derived, vec![DatalogTerm::Var(0)])),
+        ],
+    };
+    assert!(sp.apply_rule_delta(&[bad_rule], &[]).is_err());
+    assert!(sp.contains_tuple(p_derived, &s1_tup));
+
+    // Remove `Sensor ⊑ Device` via `apply_rl_tbox_delta` -> cascades retraction cleanly!
+    let _td1 = sp
+        .apply_rl_tbox_delta(&[], std::slice::from_ref(&ax_s_d))
+        .unwrap();
+    assert!(!sp.rl().has_class_membership(device, s1));
+    assert!(!sp.contains_tuple(p_base, &s1_tup));
+    assert!(!sp.contains_tuple(p_derived, &s1_tup));
+    assert!(sp.contains_tuple(p_unrelated, &s1_tup));
+    assert!(sp.contains_tuple(p_high_unrel, &s1_tup));
+
+    // 3. ReasonerSession::apply_ontology_delta preserves incremental `rl_program`.
+    let mut sess = ReasonerSession::from_ontology(rl_ont).unwrap();
+    assert!(sess.is_instance_of(s1, &Concept::named(device)).unwrap());
+    let _ = sess
+        .apply_ontology_delta(&OntologyDelta::new().with_add(ax_d_a.clone()))
+        .unwrap();
+    assert!(sess.is_instance_of(s1, &Concept::named(asset)).unwrap());
+    let _ = sess
+        .apply_ontology_delta(&OntologyDelta::new().with_remove(ax_s_d))
+        .unwrap();
+    assert!(!sess.is_instance_of(s1, &Concept::named(device)).unwrap());
+    assert!(!sess.is_instance_of(s1, &Concept::named(asset)).unwrap());
+}

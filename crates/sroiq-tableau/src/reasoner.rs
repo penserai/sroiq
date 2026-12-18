@@ -1293,6 +1293,8 @@ pub struct SearchProfile {
     pub type_cache_hits: u64,
     pub type_cache_inserts: u64,
     pub type_cache_stale: u64,
+    /// Number of disjunctive branch points split across parallel Rayon workers.
+    pub parallel_branch_splits: u64,
     /// Number of branch contexts retained by the proof-carrying nogood table.
     pub nogoods_learned: u64,
     /// Number of replay scans that found a closed context and injected a
@@ -1635,6 +1637,9 @@ impl SearchProfile {
             .type_cache_inserts
             .saturating_add(other.type_cache_inserts);
         self.type_cache_stale = self.type_cache_stale.saturating_add(other.type_cache_stale);
+        self.parallel_branch_splits = self
+            .parallel_branch_splits
+            .saturating_add(other.parallel_branch_splits);
         self.nogoods_learned = self.nogoods_learned.saturating_add(other.nogoods_learned);
         self.nogood_replays = self.nogood_replays.saturating_add(other.nogood_replays);
         self.nogood_replay_publication_attempts = self
@@ -3733,6 +3738,17 @@ impl Clone for ActiveSaturationReservation {
     }
 }
 
+/// Internal outcome of one sequential saturation slice before any parallel
+/// branch split releases its `ProcessAdmission` CPU permit.
+enum SaturationStep {
+    Finished(Consistency),
+    SplitReady {
+        split_idx: usize,
+        pre_branch_flags: (bool, bool, bool, bool),
+        iterations_spent: usize,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct AlchReasoner {
     pub tableau: Tableau,
@@ -3852,6 +3868,20 @@ pub struct AlchReasoner {
     /// public consistency/probe reset so node and proof ids never escape the
     /// tableau they describe.
     learned_nogoods: NogoodStore,
+    /// Maximum recursive depth at which non-deterministic root branch points
+    /// split sibling disjuncts across parallel Rayon workers (`0` = sequential).
+    parallel_branch_depth: u8,
+    /// Number of saturation iterations to explore disjunct 0 sequentially
+    /// before paying the clone cost to fork sibling disjuncts onto Rayon.
+    parallel_branch_warmup_iters: usize,
+    /// Set to `true` iff conflict-directed backjumping skipped the worker's
+    /// sole root branch (`self.branches.len() == 1`) with an empty nogood
+    /// (`deps == ∅`), proving the pre-branch state is unconditionally inconsistent.
+    root_branch_skipped_unconditionally: bool,
+    /// Shared atomic iteration counter across parallel branch workers so
+    /// `iteration_limit` bounds total work across all workers (preventing
+    /// short portfolio probes from multiplying their budget by worker count).
+    shared_iteration_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
     search_profile: SearchProfile,
 }
 
@@ -4729,8 +4759,38 @@ impl AlchReasoner {
             transitive_disjunct_priorities,
             disjunct_coverage,
             learned_nogoods: NogoodStore::default(),
+            parallel_branch_depth: 0,
+            parallel_branch_warmup_iters: 64,
+            root_branch_skipped_unconditionally: false,
+            shared_iteration_budget: None,
             search_profile: SearchProfile::default(),
         }
+    }
+
+    /// Enable or tune multi-threaded non-deterministic tableau branch search.
+    ///
+    /// When `depth > 0` and Rayon has multiple worker threads, a root
+    /// non-deterministic branch point that does not resolve within
+    /// `parallel_branch_warmup_iters` splits its untried disjuncts across
+    /// parallel workers with immediate early-exit cancellation on the first
+    /// open model or unconditional (`deps == ∅`) contradiction.
+    #[must_use]
+    pub fn with_parallel_branch_depth(mut self, depth: u8) -> Self {
+        self.parallel_branch_depth = depth;
+        self
+    }
+
+    /// Configure the sequential warmup iteration threshold before splitting a
+    /// root branch across parallel Rayon workers (default: `64`).
+    #[must_use]
+    pub fn with_parallel_branch_warmup(mut self, warmup_iters: usize) -> Self {
+        self.parallel_branch_warmup_iters = warmup_iters;
+        self
+    }
+
+    /// Update the parallel branch splitting depth on a reused reasoner.
+    pub fn set_parallel_branch_depth(&mut self, depth: u8) {
+        self.parallel_branch_depth = depth;
     }
 
     /// Override the ∀-propagation strategy (the env default otherwise).
@@ -5104,6 +5164,8 @@ impl AlchReasoner {
         source_deterministic.agenda_policy = self.agenda_policy;
         source_deterministic.reasoning_limits = self.reasoning_limits;
         source_deterministic.process_admission = Arc::clone(&self.process_admission);
+        source_deterministic.parallel_branch_depth = self.parallel_branch_depth;
+        source_deterministic.parallel_branch_warmup_iters = self.parallel_branch_warmup_iters;
         source_deterministic.disjunct_order = DisjunctOrder::Source;
         source_deterministic.agenda_order = AgendaOrder::DeterministicFirst;
         source_deterministic.iteration_limit = Some(source_deterministic_limit);
@@ -5132,6 +5194,8 @@ impl AlchReasoner {
         legacy_sparse.agenda_policy = self.agenda_policy;
         legacy_sparse.reasoning_limits = self.reasoning_limits;
         legacy_sparse.process_admission = Arc::clone(&self.process_admission);
+        legacy_sparse.parallel_branch_depth = self.parallel_branch_depth;
+        legacy_sparse.parallel_branch_warmup_iters = self.parallel_branch_warmup_iters;
         legacy_sparse.agenda_order = AgendaOrder::Fifo;
         legacy_sparse.iteration_limit = Some(legacy_sparse_limit);
         legacy_sparse.record_resource_halt = legacy_sparse_limit == after_deterministic;
@@ -5157,6 +5221,8 @@ impl AlchReasoner {
         source_fifo.agenda_policy = self.agenda_policy;
         source_fifo.reasoning_limits = self.reasoning_limits;
         source_fifo.process_admission = Arc::clone(&self.process_admission);
+        source_fifo.parallel_branch_depth = self.parallel_branch_depth;
+        source_fifo.parallel_branch_warmup_iters = self.parallel_branch_warmup_iters;
         source_fifo.disjunct_order = DisjunctOrder::Source;
         source_fifo.agenda_order = AgendaOrder::Fifo;
         source_fifo.iteration_limit = Some(after_deterministic - legacy_sparse_limit);
@@ -5692,6 +5758,7 @@ impl AlchReasoner {
         // Learned nogoods cite proof and node ids from the discarded probe;
         // invalidate them together with the proof suffix.
         self.learned_nogoods.invalidate_entries();
+        self.root_branch_skipped_unconditionally = false;
         self.clear_live_agenda();
         self.pending_role_edges.clear();
         self.propagating_role_edges = false;
@@ -10126,6 +10193,7 @@ impl AlchReasoner {
         &mut self,
         cancel_token: Option<&crate::cancel::CancellationToken>,
     ) -> Result<Consistency, crate::cancel::Cancelled> {
+        self.root_branch_skipped_unconditionally = false;
         let (_cpu, owns_reservation) = match self.enter_process_saturation(cancel_token)? {
             Some(pair) => pair,
             None => return Ok(Consistency::Unknown),
@@ -10134,19 +10202,296 @@ impl AlchReasoner {
         if self.active_cancel_token.is_none() {
             self.active_cancel_token = cancel_token.cloned();
         }
-        let result = self.run_to_saturation_loop(cancel_token);
+        let step = self.run_to_saturation_loop(cancel_token);
         self.active_cancel_token = prev_token;
         if owns_reservation {
             self.active_memory_reservation.0 = None;
         }
+        // Release our ProcessAdmission CPU permit BEFORE spawning parallel
+        // Rayon sibling workers so workers acquire permits without deadlocking.
         drop(_cpu);
-        result
+        match step? {
+            SaturationStep::Finished(verdict) => Ok(verdict),
+            SaturationStep::SplitReady {
+                split_idx,
+                pre_branch_flags,
+                iterations_spent,
+            } => self.split_branch_parallel(
+                split_idx,
+                pre_branch_flags,
+                iterations_spent,
+                cancel_token,
+            ),
+        }
+    }
+
+    /// Fork all untried disjuncts at `self.branches[split_idx]` across parallel
+    /// Rayon workers while continuing disjunct `0..next_disjunct` on worker 0
+    /// (preserving all sequential warmup work).
+    ///
+    /// Three-valued soundness invariant:
+    /// - If ANY worker finds `Consistency::Consistent`, immediately cancel all
+    ///   siblings via a linked child [`crate::cancel::CancellationToken`], adopt
+    ///   the lowest-index open model into `self`, and return `Consistent`.
+    /// - If ANY worker discovers an unconditional (`deps == ∅`) root clash,
+    ///   immediately cancel all siblings and return `Inconsistent`.
+    /// - If ALL workers return `Consistency::Inconsistent` (with no soundness
+    ///   downgrade flags), return `Inconsistent`.
+    /// - Otherwise return `Consistency::Unknown` (or `Err(Cancelled)` if the
+    ///   caller's `cancel_token` tripped).
+    fn split_branch_parallel(
+        &mut self,
+        split_idx: usize,
+        pre_branch_flags: (bool, bool, bool, bool),
+        iterations_spent: usize,
+        cancel_token: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<Consistency, crate::cancel::Cancelled> {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        if cancel_token.is_some_and(crate::cancel::CancellationToken::is_cancelled) {
+            return Err(crate::cancel::Cancelled);
+        }
+
+        let orig_depth = self.parallel_branch_depth;
+        let orig_budget = self.shared_iteration_budget.clone();
+        let child_depth = orig_depth.saturating_sub(1);
+        let start_disjunct = self.branches[split_idx].next_disjunct;
+        let total_disjuncts = self.branches[split_idx].head_atoms.len();
+        if start_disjunct >= total_disjuncts {
+            self.parallel_branch_depth = child_depth;
+            let res = self.run_to_saturation(cancel_token);
+            self.parallel_branch_depth = orig_depth;
+            return res;
+        }
+
+        let shared_budget = orig_budget
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(iterations_spent)));
+
+        // 1. Build a single pre-branch base unwound cleanly to `branches[split_idx]`
+        //    so sibling workers `start_disjunct..total_disjuncts` inherit exact
+        //    pre-branch state without redundant warmup rollbacks.
+        let mut base = self.clone();
+        base.active_memory_reservation.0 = None;
+        base.active_cancel_token = None;
+        base.parallel_branch_depth = child_depth;
+        base.root_branch_skipped_unconditionally = false;
+        base.shared_iteration_budget = Some(Arc::clone(&shared_budget));
+        base.search_profile = SearchProfile::default();
+        while base.branches.len() > split_idx + 1 {
+            let _ = base.pop_branch_choice();
+        }
+        let mark = base.branches[split_idx].mark;
+        base.tableau.backjump_to(mark);
+        base.restore_branch_agenda(split_idx);
+        base.learned_nogoods.invalidate_entries();
+        base.witness_clash = None;
+        base.last_resource_halt = None;
+        base.pending_alternative_publication = None;
+        base.tableau.had_checker_error = pre_branch_flags.0;
+        base.tableau.had_datatype_choice = pre_branch_flags.1;
+        base.tableau.had_incomplete_datatype_refutation = pre_branch_flags.2;
+        base.tableau.had_incomplete_role_provenance = pre_branch_flags.3;
+        base.replace_branch_failure_state(split_idx, DependencySet::empty(), Vec::new());
+
+        // 2. Cap `self` IN-PLACE as worker 0 (zero extra clone, keeping all
+        //    warmup progress!) to only the disjuncts already taken (`0..start_disjunct`).
+        self.active_memory_reservation.0 = None;
+        self.active_cancel_token = None;
+        self.parallel_branch_depth = child_depth;
+        self.root_branch_skipped_unconditionally = false;
+        self.shared_iteration_budget = Some(shared_budget);
+        let dropped_alts = total_disjuncts - start_disjunct;
+        self.branches[split_idx].head_atoms.truncate(start_disjunct);
+        self.retained_branch_alternatives = self
+            .retained_branch_alternatives
+            .checked_sub(dropped_alts)
+            .expect("retained_branch_alternatives underflow on parallel split");
+        self.search_profile.parallel_branch_splits = self
+            .search_profile
+            .parallel_branch_splits
+            .saturating_add(1);
+
+        let num_siblings = total_disjuncts - start_disjunct;
+        let mut sibling_workers: Vec<AlchReasoner> = Vec::with_capacity(num_siblings);
+        let mut base_opt = Some(base);
+
+        for j in start_disjunct..total_disjuncts {
+            let mut w = if j + 1 == total_disjuncts {
+                base_opt.take().expect("last sibling moves pre-branch base")
+            } else {
+                base_opt
+                    .as_ref()
+                    .expect("base present for non-last sibling")
+                    .clone()
+            };
+            let atom_j = w.branches[split_idx].head_atoms[j];
+            let old_len = w.branches[split_idx].head_atoms.len();
+            w.branches[split_idx].head_atoms.clear();
+            w.branches[split_idx].head_atoms.push(atom_j);
+            w.retained_branch_alternatives = w
+                .retained_branch_alternatives
+                .checked_sub(old_len - 1)
+                .expect("retained_branch_alternatives underflow on sibling worker");
+            w.branches[split_idx].next_disjunct = 0;
+            w.pending_alternative_publication = Some(PendingAlternativePublication::CdbjRetry);
+            sibling_workers.push(w);
+        }
+
+        // 3. Linked child cancellation token: tripping `sibling_cancel` stops
+        //    siblings immediately without mutating caller's `cancel_token`.
+        let sibling_cancel = match cancel_token {
+            Some(parent) => parent.child(),
+            None => crate::cancel::CancellationToken::new(),
+        };
+        let early_uncond_clash = AtomicBool::new(false);
+
+        type WorkerOutcome = (AlchReasoner, Result<Consistency, crate::cancel::Cancelled>);
+        let (res0, sibling_outcomes): (
+            Result<Consistency, crate::cancel::Cancelled>,
+            Vec<WorkerOutcome>,
+        ) = rayon::join(
+            || {
+                let res = self.run_to_saturation(Some(&sibling_cancel));
+                match res {
+                    Ok(Consistency::Consistent) => {
+                        sibling_cancel.cancel();
+                    }
+                    Ok(Consistency::Inconsistent) if self.root_branch_skipped_unconditionally => {
+                        early_uncond_clash.store(true, Ordering::Release);
+                        sibling_cancel.cancel();
+                    }
+                    _ => {}
+                }
+                res
+            },
+            || {
+                sibling_workers
+                    .into_par_iter()
+                    .map(|mut w| {
+                        let res = w.run_to_saturation(Some(&sibling_cancel));
+                        match res {
+                            Ok(Consistency::Consistent) => {
+                                sibling_cancel.cancel();
+                            }
+                            Ok(Consistency::Inconsistent)
+                                if w.root_branch_skipped_unconditionally =>
+                            {
+                                early_uncond_clash.store(true, Ordering::Release);
+                                sibling_cancel.cancel();
+                            }
+                            _ => {}
+                        }
+                        (w, res)
+                    })
+                    .collect()
+            },
+        );
+
+        // 4. Deterministic three-valued verdict aggregation.
+        let mut merged_profile = self.search_profile.clone();
+        for (w, _) in &sibling_outcomes {
+            merged_profile.merge_from(&w.search_profile);
+        }
+
+        // 4a. First (lowest-index) open saturated model wins!
+        if matches!(res0, Ok(Consistency::Consistent)) {
+            self.parallel_branch_depth = orig_depth;
+            self.shared_iteration_budget = orig_budget;
+            self.search_profile = merged_profile;
+            return Ok(Consistency::Consistent);
+        }
+        if let Some(pos) = sibling_outcomes
+            .iter()
+            .position(|(_, r)| matches!(r, Ok(Consistency::Consistent)))
+        {
+            let (mut winner, _) = sibling_outcomes
+                .into_iter()
+                .nth(pos)
+                .expect("winner index valid");
+            winner.parallel_branch_depth = orig_depth;
+            winner.shared_iteration_budget = orig_budget;
+            winner.search_profile = merged_profile;
+            *self = winner;
+            return Ok(Consistency::Consistent);
+        }
+
+        // 4b. Propagate parent cancellation cleanly.
+        if cancel_token.is_some_and(crate::cancel::CancellationToken::is_cancelled) {
+            self.parallel_branch_depth = orig_depth;
+            self.shared_iteration_budget = orig_budget;
+            self.search_profile = merged_profile;
+            return Err(crate::cancel::Cancelled);
+        }
+
+        // 4c. Unconditional `deps == ∅` contradiction proved by any worker refutes all siblings.
+        if early_uncond_clash.load(Ordering::Acquire) {
+            if matches!(res0, Ok(Consistency::Inconsistent))
+                && self.root_branch_skipped_unconditionally
+            {
+                self.parallel_branch_depth = orig_depth;
+                self.shared_iteration_budget = orig_budget;
+                self.search_profile = merged_profile;
+                return Ok(Consistency::Inconsistent);
+            }
+            if let Some(pos) = sibling_outcomes.iter().position(|(w, r)| {
+                matches!(r, Ok(Consistency::Inconsistent)) && w.root_branch_skipped_unconditionally
+            }) {
+                let (mut winner, _) = sibling_outcomes
+                    .into_iter()
+                    .nth(pos)
+                    .expect("unconditional clash worker valid");
+                winner.parallel_branch_depth = orig_depth;
+                winner.shared_iteration_budget = orig_budget;
+                winner.search_profile = merged_profile;
+                *self = winner;
+                return Ok(Consistency::Inconsistent);
+            }
+        }
+
+        // 4d. All branches refuted -> Inconsistent (unless any soundness downgrade flag fired).
+        let all_inconsistent = matches!(res0, Ok(Consistency::Inconsistent))
+            && sibling_outcomes
+                .iter()
+                .all(|(_, r)| matches!(r, Ok(Consistency::Inconsistent)));
+        let any_checker_error = self.tableau.had_checker_error
+            || sibling_outcomes
+                .iter()
+                .any(|(w, _)| w.tableau.had_checker_error);
+        let any_incomplete_dt = self.tableau.had_incomplete_datatype_refutation
+            || sibling_outcomes
+                .iter()
+                .any(|(w, _)| w.tableau.had_incomplete_datatype_refutation);
+        let any_incomplete_role = self.tableau.had_incomplete_role_provenance
+            || sibling_outcomes
+                .iter()
+                .any(|(w, _)| w.tableau.had_incomplete_role_provenance);
+        let first_halt = self
+            .last_resource_halt
+            .or_else(|| sibling_outcomes.iter().find_map(|(w, _)| w.last_resource_halt));
+
+        self.parallel_branch_depth = orig_depth;
+        self.shared_iteration_budget = orig_budget;
+        self.search_profile = merged_profile;
+        self.tableau.had_checker_error = any_checker_error;
+        self.tableau.had_incomplete_datatype_refutation = any_incomplete_dt;
+        self.tableau.had_incomplete_role_provenance = any_incomplete_role;
+        if let Some(h) = first_halt {
+            self.last_resource_halt = Some(h);
+        }
+
+        if all_inconsistent && !any_checker_error && !any_incomplete_dt && !any_incomplete_role {
+            Ok(Consistency::Inconsistent)
+        } else {
+            Ok(Consistency::Unknown)
+        }
     }
 
     fn run_to_saturation_loop(
         &mut self,
         cancel_token: Option<&crate::cancel::CancellationToken>,
-    ) -> Result<Consistency, crate::cancel::Cancelled> {
+    ) -> Result<SaturationStep, crate::cancel::Cancelled> {
         // Power-of-two so the bit-mask check is one `AND` + branch.
         // 1024 was chosen so the per-iteration overhead is invisible
         // (one atomic load every ~1k tableau steps) while still
@@ -10166,13 +10511,25 @@ impl AlchReasoner {
 
         if self.compiled.clausifier_state.normalization_error.is_some() {
             let _ = self.terminal_limit_exceeded(cancel_token)?;
-            return Ok(Consistency::Unknown);
+            return Ok(SaturationStep::Finished(Consistency::Unknown));
         }
         let max_iterations = self
             .iteration_limit
             .unwrap_or_else(|| self.reasoning_limits.max_saturation_iterations());
+        const SHARED_BUDGET_BATCH: usize = 64;
         let mut iterations = 0_usize;
+        let mut unflushed_shared_iters = 0_usize;
         let mut cancel_counter: u32 = 0;
+        let parallel_enabled = self.parallel_branch_depth > 0 && rayon::current_num_threads() > 1;
+        let mut pre_split_flags = (
+            self.tableau.had_checker_error,
+            self.tableau.had_datatype_choice,
+            self.tableau.had_incomplete_datatype_refutation,
+            self.tableau.had_incomplete_role_provenance,
+        );
+        type ArmedSplit = (usize, BranchId, usize, (bool, bool, bool, bool));
+        let mut armed_split: Option<ArmedSplit> = None;
+
         loop {
             if self.bulk_rule_cancelled {
                 return Err(crate::cancel::Cancelled);
@@ -10181,13 +10538,72 @@ impl AlchReasoner {
                 if cancel_token.is_some_and(crate::CancellationToken::is_cancelled) {
                     return Err(crate::cancel::Cancelled);
                 }
-                return Ok(Consistency::Unknown);
+                return Ok(SaturationStep::Finished(Consistency::Unknown));
             }
             if self.tableau.had_incomplete_role_provenance {
                 let _ = self.terminal_limit_exceeded(cancel_token)?;
-                return Ok(Consistency::Unknown);
+                return Ok(SaturationStep::Finished(Consistency::Unknown));
+            }
+            if parallel_enabled {
+                let splittable = self.branches.iter().enumerate().find(|(_, b)| {
+                    b.data_witness.is_none()
+                        && b.next_disjunct > 0
+                        && b.next_disjunct < b.head_atoms.len()
+                });
+                match splittable {
+                    None => {
+                        armed_split = None;
+                        pre_split_flags = (
+                            self.tableau.had_checker_error,
+                            self.tableau.had_datatype_choice,
+                            self.tableau.had_incomplete_datatype_refutation,
+                            self.tableau.had_incomplete_role_provenance,
+                        );
+                    }
+                    Some((idx, b)) => {
+                        let bid = b.branch_id;
+                        match armed_split {
+                            Some((a_idx, a_bid, start_iter, flags))
+                                if a_idx == idx && a_bid == bid =>
+                            {
+                                if iterations.saturating_sub(start_iter)
+                                    >= self.parallel_branch_warmup_iters
+                                    && self.pending_alternative_publication.is_none()
+                                    && !self.tableau.is_inconsistent()
+                                {
+                                    if let Some(ref shared) = self.shared_iteration_budget {
+                                        if unflushed_shared_iters > 0 {
+                                            shared.fetch_add(
+                                                unflushed_shared_iters,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                    }
+                                    return Ok(SaturationStep::SplitReady {
+                                        split_idx: idx,
+                                        pre_branch_flags: flags,
+                                        iterations_spent: iterations,
+                                    });
+                                }
+                            }
+                            _ => {
+                                armed_split = Some((idx, bid, iterations, pre_split_flags));
+                            }
+                        }
+                    }
+                }
             }
             iterations += 1;
+            let mut effective_iterations = iterations;
+            if let Some(ref shared) = self.shared_iteration_budget {
+                unflushed_shared_iters += 1;
+                if unflushed_shared_iters >= SHARED_BUDGET_BATCH {
+                    effective_iterations = shared
+                        .fetch_add(unflushed_shared_iters, Ordering::Relaxed)
+                        .saturating_add(unflushed_shared_iters);
+                    unflushed_shared_iters = 0;
+                }
+            }
             self.search_profile.saturation_iterations =
                 self.search_profile.saturation_iterations.saturating_add(1);
             self.search_profile.max_queue_len = self
@@ -10198,9 +10614,9 @@ impl AlchReasoner {
                 .search_profile
                 .max_branch_depth
                 .max(self.branches.len() as u64);
-            if iterations >= max_iterations {
+            if effective_iterations >= max_iterations {
                 if self.terminal_limit_exceeded(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 // Livelock guard: abandon as Unknown (sound; no false edge)
                 // instead of panicking inside a library — mirrors the
@@ -10218,7 +10634,7 @@ impl AlchReasoner {
                          ReasoningLimits or the SROIQ_MAX_TABLEAU_ITERATIONS default."
                     );
                 }
-                return Ok(Consistency::Unknown);
+                return Ok(SaturationStep::Finished(Consistency::Unknown));
             }
             // Cooperative cancellation check (Phase 14 perf #2).
             // The mask test is a single `AND` + branch on the hot
@@ -10229,7 +10645,7 @@ impl AlchReasoner {
             if cancel_counter & CANCEL_CHECK_MASK == 0
                 && self.terminal_limit_exceeded(cancel_token)?
             {
-                return Ok(Consistency::Unknown);
+                return Ok(SaturationStep::Finished(Consistency::Unknown));
             }
             cancel_counter = cancel_counter.wrapping_add(1);
             // A prior request may have committed either one alternative's
@@ -10246,7 +10662,7 @@ impl AlchReasoner {
                     BranchOutcome::Cancelled => return Err(crate::cancel::Cancelled),
                     BranchOutcome::Exhausted => {
                         debug_assert!(false, "a pending CDBJ retry has a live alternative");
-                        return Ok(Consistency::Unknown);
+                        return Ok(SaturationStep::Finished(Consistency::Unknown));
                     }
                 }
             }
@@ -10290,16 +10706,16 @@ impl AlchReasoner {
                     }
                     BranchOutcome::Exhausted => {
                         if self.terminal_limit_exceeded(cancel_token)? {
-                            return Ok(Consistency::Unknown);
+                            return Ok(SaturationStep::Finished(Consistency::Unknown));
                         }
-                        return Ok(Consistency::Inconsistent);
+                        return Ok(SaturationStep::Finished(Consistency::Inconsistent));
                     }
                 }
             }
             if self.tableau.work_queue.is_empty() {
                 let progressed = self.complete_builtin_roles();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
@@ -10309,7 +10725,7 @@ impl AlchReasoner {
                 // propagation is exhausted, and recheck after every retry.
                 let progressed = self.complete_number_restrictions();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
@@ -10320,7 +10736,7 @@ impl AlchReasoner {
                 // obligation before treating an empty agenda as a model.
                 let progressed = self.complete_object_requirements();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
@@ -10330,7 +10746,7 @@ impl AlchReasoner {
                 // Satisfiable/unknown preflight results assert no model values.
                 let progressed = self.refute_joint_integer_requirements();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
@@ -10341,7 +10757,7 @@ impl AlchReasoner {
                 // observational; only a replayable conflict is retained.
                 let progressed = self.refute_merged_symbolic_witnesses();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
@@ -10352,7 +10768,7 @@ impl AlchReasoner {
                 // certified implication through the ordinary key merge.
                 let progressed = self.derive_forced_symbolic_key_equality();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
@@ -10362,27 +10778,27 @@ impl AlchReasoner {
                 // completion path below.
                 let progressed = self.complete_data_requirements(true);
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
                 }
                 let progressed = self.complete_joint_integer_requirements();
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
                 }
                 let progressed = self.complete_data_requirements(false);
                 if self.pending_resource_halt(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 if progressed {
                     continue;
                 }
                 if self.terminal_limit_exceeded(cancel_token)? {
-                    return Ok(Consistency::Unknown);
+                    return Ok(SaturationStep::Finished(Consistency::Unknown));
                 }
                 // Saturated without clash inside the current open
                 // branch (or the root, if `branches` is empty) — that's
@@ -10392,7 +10808,7 @@ impl AlchReasoner {
                 } else {
                     SATURATION_BRANCHED.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok(Consistency::Consistent);
+                return Ok(SaturationStep::Finished(Consistency::Consistent));
             }
             // One firing at a time. Draining into a local vec and
             // breaking on mid-batch clashes loses every queued firing
@@ -12634,6 +13050,14 @@ impl AlchReasoner {
                     ?popped_acc,
                     "skipping branch (no-good doesn't blame it)"
                 );
+                if self.branches.len() == 1
+                    && nogood.is_empty()
+                    && !self.tableau.had_checker_error
+                    && !self.tableau.had_incomplete_datatype_refutation
+                    && !self.tableau.had_incomplete_role_provenance
+                {
+                    self.root_branch_skipped_unconditionally = true;
+                }
                 let _ = self.pop_branch_choice();
                 let parent_mark = mark.saturating_sub(1);
                 self.tableau.backjump_to(parent_mark);

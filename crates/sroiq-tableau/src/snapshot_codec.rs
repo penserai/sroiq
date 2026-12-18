@@ -376,7 +376,7 @@ fn read_data_range(r: &mut impl Read, depth: usize) -> io::Result<DataRange> {
     }
 }
 
-fn write_concept(w: &mut impl Write, c: &Concept) -> io::Result<()> {
+pub(crate) fn write_concept(w: &mut impl Write, c: &Concept) -> io::Result<()> {
     match c {
         Concept::Top => write_u8(w, 0),
         Concept::Bottom => write_u8(w, 1),
@@ -462,6 +462,10 @@ fn write_concept(w: &mut impl Write, c: &Concept) -> io::Result<()> {
             write_data_range(w, dr)
         }
     }
+}
+
+pub(crate) fn read_concept_root(r: &mut impl Read) -> io::Result<Concept> {
+    read_concept(r, 0)
 }
 
 fn read_concept(r: &mut impl Read, depth: usize) -> io::Result<Concept> {

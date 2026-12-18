@@ -67,6 +67,7 @@ pub mod rules;
 pub mod services;
 pub mod shacl;
 pub mod shif;
+mod snapshot_codec;
 pub mod symbolic_data;
 pub mod told;
 pub mod trail;

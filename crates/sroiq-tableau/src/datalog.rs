@@ -59,6 +59,9 @@ use sroiq_syntax::{
 
 use crate::rl::{RlDeltaOutcome, RlProgram};
 
+#[path = "datalog_snapshot.rs"]
+mod snapshot;
+
 // ===================================================================== Values
 
 /// Total-ordered, hashable finite `f64` wrapper (`-0.0` canonicalized to `0.0`).

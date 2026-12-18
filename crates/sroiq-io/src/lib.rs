@@ -72,7 +72,9 @@ pub mod xml;
 
 pub use imports::{ImportError, load_with_imports, merge_ontology_into};
 pub use stream_rl::{
-    StreamOptions, StreamingAboxSink, StreamingLoadStats, stream_nquads_abox,
-    stream_ntriples_abox, stream_turtle_abox,
+    ParallelStreamOptions, StreamOptions, StreamingAboxSink, StreamingLoadStats,
+    stream_nquads_abox, stream_nquads_abox_parallel, stream_nquads_slice_parallel,
+    stream_ntriples_abox, stream_ntriples_abox_parallel, stream_ntriples_slice_parallel,
+    stream_turtle_abox,
 };
 pub use xml::{XmlParseError, emit_owlxml, parse_owlxml};

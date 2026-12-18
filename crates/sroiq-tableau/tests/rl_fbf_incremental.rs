@@ -2373,3 +2373,348 @@ fn horn_abox_realization_with_defined_classes_matches_sroiq_oracle() {
     assert!(!actual.assertions.contains(&(contrib, e2)));
     assert_realization_matches_oracle("horn_defined_classes", &ont, &actual);
 }
+
+#[test]
+fn o1_different_individuals_incremental_clash_and_scale() {
+    // 10,000 unrelated DifferentIndividuals pairs + local merges/splits/self-clashes.
+    let mut ont = Ontology::new();
+    let c = ont.interner_mut().intern_concept("urn:diff:C");
+    let mut pairs = Vec::with_capacity(10_000);
+    for i in 0..10_000usize {
+        let a = ont.interner_mut().intern_individual(&format!("urn:diff:a{i}"));
+        let b = ont.interner_mut().intern_individual(&format!("urn:diff:b{i}"));
+        ont.add_axiom(Axiom::DifferentIndividuals(vec![a, b]));
+        pairs.push((a, b));
+    }
+    let x = ont.interner_mut().intern_individual("urn:diff:x");
+    let y = ont.interner_mut().intern_individual("urn:diff:y");
+    let z = ont.interner_mut().intern_individual("urn:diff:z");
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(c), x));
+
+    let mut prog = RlProgram::from_ontology(&ont).unwrap();
+    prog.saturate();
+    assert!(!prog.is_inconsistent());
+
+    // 1. Merge pair 0 -> immediate O(1) clash detected!
+    let same0 = Axiom::SameIndividual(vec![pairs[0].0, pairs[0].1]);
+    let out1 = prog.apply_delta(&[same0.clone()], &[]);
+    assert!(out1.now_inconsistent);
+    assert!(prog.is_inconsistent());
+
+    // 2. Snapshot while clashing, reload, and verify post-reload split resolves clash!
+    let mut snap = Vec::new();
+    prog.save_snapshot(ont.interner(), &mut snap).unwrap();
+    let (mut restored, _) = RlProgram::load_snapshot(&mut std::io::Cursor::new(&snap)).unwrap();
+    assert!(restored.is_inconsistent());
+
+    let out2 = prog.apply_delta(&[], &[same0.clone()]);
+    let out2_r = restored.apply_delta(&[], &[same0]);
+    assert!(!out2.now_inconsistent);
+    assert!(!out2_r.now_inconsistent);
+    assert!(!prog.is_inconsistent());
+    assert!(!restored.is_inconsistent());
+
+    // 3. Add a 3-way DifferentIndividuals + overlapping pair + self-clash, then unwind cleanly.
+    let same_xy = Axiom::SameIndividual(vec![x, y]);
+    let same_yz = Axiom::SameIndividual(vec![y, z]);
+    let diff_xyz = Axiom::DifferentIndividuals(vec![x, y, z]);
+    let diff_xz = Axiom::DifferentIndividuals(vec![x, z]);
+    let self_diff = Axiom::DifferentIndividuals(vec![x, x]);
+
+    prog.apply_delta(&[same_xy.clone(), same_yz.clone()], &[]);
+    assert!(!prog.is_inconsistent());
+
+    // Adding diff_xyz creates 3 active clashes ({x,y}, {y,z}, {x,z}).
+    prog.apply_delta(&[diff_xyz.clone(), diff_xz.clone()], &[]);
+    assert!(prog.is_inconsistent());
+
+    // Removing diff_xyz still leaves diff_xz clashing!
+    prog.apply_delta(&[], &[diff_xyz]);
+    assert!(prog.is_inconsistent());
+
+    // Splitting {x,y,z} via removing same_xy resolves diff_xz (x != z now)!
+    prog.apply_delta(&[], &[same_xy]);
+    assert!(!prog.is_inconsistent());
+
+    // Self-pair DifferentIndividuals([x, x]) causes immediate clash even without SameIndividual!
+    prog.apply_delta(&[self_diff.clone()], &[]);
+    assert!(prog.is_inconsistent());
+    prog.apply_delta(&[], &[self_diff, diff_xz, same_yz]);
+    assert!(!prog.is_inconsistent());
+
+    // 4. Add & remove 200 DifferentIndividuals axioms in Fast Path A with 10k pairs live.
+    for i in 0..200usize {
+        let ax = Axiom::DifferentIndividuals(vec![pairs[i].0, pairs[i + 1].1]);
+        let o_add = prog.apply_delta(&[ax.clone()], &[]);
+        assert!(!o_add.now_inconsistent);
+        let o_del = prog.apply_delta(&[], &[ax]);
+        assert!(!o_del.now_inconsistent);
+    }
+}
+
+#[test]
+fn datalog_unified_snapshot_roundtrip_post_reload_delta_and_corruption() {
+    use sroiq_syntax::datatype::{Datatype, Literal};
+    use sroiq_tableau::datalog::{
+        AggregateAtom, BodyLiteral, BuiltinOp, DatalogAggregate, DatalogDeltaInput, DatalogHead,
+        DatalogRule, DatalogTerm, DatalogValue, SourceAtom, StratifiedProgram,
+    };
+
+    let mut ont = Ontology::new();
+    let person = ont.interner_mut().intern_concept("http://ex.org/Person");
+    let student = ont.interner_mut().intern_concept("http://ex.org/Student");
+    let honors = ont.interner_mut().intern_concept("http://ex.org/Honors");
+    let takes = ont.interner_mut().intern_role("http://ex.org/takes");
+    let score = ont.interner_mut().intern_data_property("http://ex.org/score");
+    let alice = ont.interner_mut().intern_individual("http://ex.org/alice");
+    let bob = ont.interner_mut().intern_individual("http://ex.org/bob");
+    let c1 = ont.interner_mut().intern_individual("http://ex.org/c1");
+    let c2 = ont.interner_mut().intern_individual("http://ex.org/c2");
+
+    ont.extend_axioms([
+        Axiom::SubClassOf(Concept::named(student), Concept::named(person)),
+        Axiom::ClassAssertion(Concept::named(student), alice),
+        Axiom::ClassAssertion(Concept::named(student), bob),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(takes), alice, c1),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(takes), alice, c2),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(takes), bob, c1),
+        Axiom::DataPropertyAssertion(score, alice, Literal::int_literal("95")),
+        Axiom::DataPropertyAssertion(score, bob, Literal::int_literal("72")),
+    ]);
+
+    let mut prog = StratifiedProgram::from_ontology(&ont).unwrap();
+    let overloaded = prog.intern_predicate("overloaded", 2).unwrap();
+    let non_honors = prog.intern_predicate("non_honors", 1).unwrap();
+
+    // SWRL rule (Stratum 0 RL head): Student(x) ∧ score(x, s) ∧ s >= 90 -> Honors(x)
+    prog.add_rule(DatalogRule {
+        name: Some("honors_rule".into()),
+        head: DatalogHead::RlClass(honors, DatalogTerm::var(0)),
+        body: vec![
+            BodyLiteral::Pos(SourceAtom::RlClass(student, DatalogTerm::var(0))),
+            BodyLiteral::Pos(SourceAtom::DataProp(
+                score,
+                DatalogTerm::var(0),
+                DatalogTerm::var(1),
+            )),
+            BodyLiteral::Builtin(BuiltinOp::HasDatatype(
+                DatalogTerm::var(1),
+                Datatype::Integer,
+            )),
+            BodyLiteral::Builtin(BuiltinOp::Ge(DatalogTerm::var(1), DatalogTerm::int(90))),
+        ],
+    });
+
+    // Stratified aggregate rule: Student(x) ∧ cnt = COUNT(c : takes(x, c)) ∧ cnt >= 2 -> overloaded(x, cnt)
+    prog.add_rule(DatalogRule {
+        name: Some("overload_agg".into()),
+        head: DatalogHead::Rel(overloaded, vec![DatalogTerm::var(0), DatalogTerm::var(2)]),
+        body: vec![
+            BodyLiteral::Pos(SourceAtom::RlClass(student, DatalogTerm::var(0))),
+            BodyLiteral::Aggregate(AggregateAtom {
+                op: DatalogAggregate::Count,
+                source: SourceAtom::RlRole(
+                    Role::Atomic(takes),
+                    DatalogTerm::var(0),
+                    DatalogTerm::var(1),
+                ),
+                group_by: vec![0],
+                agg_var: Some(1),
+                target: 2,
+                emit_on_empty: true,
+            }),
+            BodyLiteral::Builtin(BuiltinOp::Ge(DatalogTerm::var(2), DatalogTerm::int(2))),
+        ],
+    });
+
+    // Stratified NAF rule: Student(x) ∧ NOT Honors(x) -> non_honors(x)
+    prog.add_rule(DatalogRule {
+        name: Some("non_honors_naf".into()),
+        head: DatalogHead::Rel(non_honors, vec![DatalogTerm::var(0)]),
+        body: vec![
+            BodyLiteral::Pos(SourceAtom::RlClass(student, DatalogTerm::var(0))),
+            BodyLiteral::Not(SourceAtom::RlClass(honors, DatalogTerm::var(0))),
+        ],
+    });
+
+    prog.evaluate().unwrap();
+    assert!(prog.rl().has_class_membership(honors, alice));
+    assert!(!prog.rl().has_class_membership(honors, bob));
+    assert_eq!(prog.relation_tuples(overloaded).unwrap().len(), 1);
+    assert_eq!(prog.relation_tuples(non_honors).unwrap().len(), 1);
+
+    // Byte-deterministic serialization.
+    let mut bytes_a = Vec::new();
+    let mut bytes_b = Vec::new();
+    prog.save_snapshot(&mut bytes_a).unwrap();
+    prog.save_snapshot(&mut bytes_b).unwrap();
+    assert_eq!(bytes_a, bytes_b, "SROIQDL1 snapshot must be byte-deterministic");
+
+    // Round-trip reload + verify exact state.
+    let mut restored =
+        StratifiedProgram::load_snapshot(&mut std::io::Cursor::new(&bytes_a)).unwrap();
+    assert_eq!(
+        restored.rl().class_membership_btree(),
+        prog.rl().class_membership_btree()
+    );
+    assert_eq!(
+        restored.relation_tuples(overloaded),
+        prog.relation_tuples(overloaded)
+    );
+    assert_eq!(
+        restored.relation_tuples(non_honors),
+        prog.relation_tuples(non_honors)
+    );
+    assert!(restored.plan().is_some());
+
+    // Post-reload incremental delta parity: boost bob's score to 96 and add bob takes c2!
+    let delta = DatalogDeltaInput {
+        rl_adds: vec![Axiom::ObjectPropertyAssertion(
+            Role::Atomic(takes),
+            bob,
+            c2,
+        )],
+        data_adds: vec![(score, bob, Literal::int_literal("96"))],
+        ..DatalogDeltaInput::default()
+    };
+    let out_orig = prog.apply_delta(&delta).unwrap();
+    let out_restored = restored.apply_delta(&delta).unwrap();
+    assert_eq!(out_restored.added_tuples, out_orig.added_tuples);
+    assert_eq!(out_restored.removed_tuples, out_orig.removed_tuples);
+    assert!(restored.rl().has_class_membership(honors, bob));
+    assert!(restored.relation_tuples(non_honors).unwrap().is_empty());
+    assert_eq!(restored.relation_tuples(overloaded).unwrap().len(), 2);
+
+    // Corruption rejection (magic, version, bit-flip, truncation).
+    let mut bad_magic = bytes_a.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(matches!(
+        StratifiedProgram::load_snapshot(&mut std::io::Cursor::new(&bad_magic)),
+        Err(rl::SnapshotError::InvalidMagic)
+    ));
+    let mut bad_ver = bytes_a.clone();
+    bad_ver[8] = 77;
+    assert!(matches!(
+        StratifiedProgram::load_snapshot(&mut std::io::Cursor::new(&bad_ver)),
+        Err(rl::SnapshotError::UnsupportedVersion(77))
+    ));
+    let mut flipped = bytes_a.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x40;
+    assert!(StratifiedProgram::load_snapshot(&mut std::io::Cursor::new(&flipped)).is_err());
+    assert!(
+        StratifiedProgram::load_snapshot(&mut std::io::Cursor::new(&bytes_a[..bytes_a.len() - 3]))
+            .is_err()
+    );
+
+    // Keep DatalogValue imported/checked cleanly via tuple lookup.
+    assert!(restored.contains_tuple(
+        overloaded,
+        &smallvec::smallvec![DatalogValue::Individual(bob), DatalogValue::Int(2)]
+    ));
+}
+
+#[test]
+fn hybrid_unified_snapshot_roundtrip_post_reload_delta_and_corruption() {
+    use sroiq_tableau::hybrid::HybridReasoner;
+
+    let mut ont = Ontology::new();
+    let device = ont.interner_mut().intern_concept("http://ex.org/Device");
+    let sensor = ont.interner_mut().intern_concept("http://ex.org/Sensor");
+    let patient = ont.interner_mut().intern_concept("http://ex.org/Patient");
+    let low = ont.interner_mut().intern_concept("http://ex.org/Low");
+    let high = ont.interner_mut().intern_concept("http://ex.org/High");
+    let monitored = ont.interner_mut().intern_concept("http://ex.org/Monitored");
+    let link = ont.interner_mut().intern_role("http://ex.org/link");
+
+    ont.extend_axioms([
+        Axiom::SubClassOf(Concept::named(sensor), Concept::named(device)),
+        Axiom::SubClassOf(
+            Concept::named(patient),
+            Concept::or(vec![Concept::named(low), Concept::named(high)]),
+        ),
+        Axiom::SubClassOf(Concept::named(low), Concept::named(monitored)),
+        Axiom::SubClassOf(Concept::named(high), Concept::named(monitored)),
+    ]);
+
+    let mut sensors = Vec::new();
+    for i in 0..100usize {
+        let s = ont
+            .interner_mut()
+            .intern_individual(&format!("http://ex.org/s{i}"));
+        sensors.push(s);
+        ont.add_axiom(Axiom::ClassAssertion(Concept::named(sensor), s));
+    }
+    let p1 = ont.interner_mut().intern_individual("http://ex.org/p1");
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(patient), p1));
+
+    let mut hybrid = HybridReasoner::from_ontology(ont).unwrap();
+    assert_eq!(hybrid.stats().rl_pure_individuals, 100);
+    assert_eq!(hybrid.stats().escalated_individuals, 1);
+
+    // Byte-deterministic serialization.
+    let mut bytes_a = Vec::new();
+    let mut bytes_b = Vec::new();
+    hybrid.save_snapshot(&mut bytes_a).unwrap();
+    hybrid.save_snapshot(&mut bytes_b).unwrap();
+    assert_eq!(bytes_a, bytes_b, "SROIQHB1 snapshot must be byte-deterministic");
+
+    // Round-trip load + verify parity across stats, classify, realize, and queries.
+    let mut restored =
+        HybridReasoner::load_snapshot(&mut std::io::Cursor::new(&bytes_a)).unwrap();
+    assert_eq!(restored.stats(), hybrid.stats());
+    assert_eq!(restored.check_consistency(), hybrid.check_consistency());
+    assert_eq!(
+        restored.realize().unwrap().assertions,
+        hybrid.realize().unwrap().assertions
+    );
+    assert!(restored.is_instance_of(p1, &Concept::named(monitored)).unwrap());
+    assert!(restored.is_instance_of(sensors[0], &Concept::named(device)).unwrap());
+
+    // Post-reload incremental RL-pure edit + incremental escalation edit (zero rebuild!).
+    let rl_edit = Axiom::ObjectPropertyAssertion(Role::Atomic(link), sensors[0], sensors[1]);
+    let esc_edit = Axiom::ClassAssertion(Concept::named(patient), sensors[50]);
+
+    let o_rl_orig = hybrid.apply_abox_delta(&[rl_edit.clone()], &[]).unwrap();
+    let o_rl_rest = restored.apply_abox_delta(&[rl_edit], &[]).unwrap();
+    assert!(o_rl_rest.pure_rl_fast_path);
+    assert_eq!(o_rl_rest, o_rl_orig);
+
+    let o_esc_orig = hybrid.apply_abox_delta(&[esc_edit.clone()], &[]).unwrap();
+    let o_esc_rest = restored.apply_abox_delta(&[esc_edit], &[]).unwrap();
+    assert!(!o_esc_rest.pure_rl_fast_path);
+    assert!(o_esc_rest.escalated_session_updated);
+    assert!(!o_esc_rest.escalated_session_rebuilt);
+    assert_eq!(o_esc_rest, o_esc_orig);
+    assert_eq!(
+        restored.realize().unwrap().assertions,
+        hybrid.realize().unwrap().assertions
+    );
+    assert!(
+        restored
+            .is_instance_of(sensors[50], &Concept::named(monitored))
+            .unwrap()
+    );
+
+    // Corruption rejection (magic, version, bit-flip, truncation).
+    let mut bad_magic = bytes_a.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(matches!(
+        HybridReasoner::load_snapshot(&mut std::io::Cursor::new(&bad_magic)),
+        Err(rl::SnapshotError::InvalidMagic)
+    ));
+    let mut bad_ver = bytes_a.clone();
+    bad_ver[8] = 42;
+    assert!(matches!(
+        HybridReasoner::load_snapshot(&mut std::io::Cursor::new(&bad_ver)),
+        Err(rl::SnapshotError::UnsupportedVersion(42))
+    ));
+    let mut flipped = bytes_a.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x80;
+    assert!(HybridReasoner::load_snapshot(&mut std::io::Cursor::new(&flipped)).is_err());
+    assert!(
+        HybridReasoner::load_snapshot(&mut std::io::Cursor::new(&bytes_a[..bytes_a.len() - 4]))
+            .is_err()
+    );
+}

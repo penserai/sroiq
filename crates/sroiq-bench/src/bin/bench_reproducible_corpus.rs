@@ -33,7 +33,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use serde_json::json;
-use sroiq_io::{StreamOptions, StreamingAboxSink, stream_ntriples_abox};
+use sroiq_io::{
+    ParallelStreamOptions, StreamOptions, StreamingAboxSink, stream_ntriples_abox_parallel,
+};
 use sroiq_syntax::{
     Axiom, Concept, ConceptName, Datatype, IndividualName, Interner, Literal, Ontology, Role,
     RoleName, SubRoleExpression,
@@ -336,8 +338,16 @@ fn bench_lubm(num_univs: usize, label: &str) -> serde_json::Value {
     let t0 = Instant::now();
     let reader = BufReader::with_capacity(1 << 20, LubmNtStream::new(num_univs));
     let mut sink = RlSink(&mut prog);
-    let stats = stream_ntriples_abox(reader, &mut interner, &mut sink, StreamOptions::default())
-        .expect("stream LUBM");
+    let stats = stream_ntriples_abox_parallel(
+        reader,
+        &mut interner,
+        &mut sink,
+        ParallelStreamOptions {
+            stream: StreamOptions::default(),
+            ..ParallelStreamOptions::default()
+        },
+    )
+    .expect("stream LUBM");
     prog.finish_streaming_load(&interner);
     let load_s = t0.elapsed().as_secs_f64();
 

@@ -872,7 +872,7 @@ impl RlProgram {
         }
 
         // Deterministically rebuild static TBox/RBox trigger & B-step reverse
-        // indexes (takes sub-millisecond time even for giant ABoxes).
+        // indexes (including the incremental `DifferentIndividuals` clash index).
         prog.compile_static_rules();
 
         Ok((prog, interner))

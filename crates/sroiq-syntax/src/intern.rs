@@ -289,9 +289,7 @@ impl IndividualArena {
 
     #[inline]
     fn hash_str(s: &str) -> u64 {
-        let mut h = FxHasher::default();
-        s.hash(&mut h);
-        h.finish()
+        Self::hash_bytes(s.as_bytes())
     }
 
     #[inline]
@@ -312,30 +310,44 @@ impl IndividualArena {
     }
 
     #[inline]
-    fn slice_unchecked_valid(&self, id: u32) -> &str {
+    fn bytes_of(&self, id: u32) -> &[u8] {
         let idx = id as usize;
         let start = self.offsets[idx] as usize;
         let end = self.offsets[idx + 1] as usize;
-        debug_assert!(std::str::from_utf8(&self.bytes[start..end]).is_ok());
-        std::str::from_utf8(&self.bytes[start..end]).expect("arena holds valid UTF-8")
+        &self.bytes[start..end]
     }
 
-    fn get_named(&self, iri: &str) -> Option<IndividualName> {
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut h = FxHasher::default();
+        // Match `str::hash` (`write(bytes)` + `write_u8(0xff)`) so `hash_bytes`
+        // and `hash_str` produce identical hashes for any valid UTF-8 `&str`.
+        h.write(bytes);
+        h.write_u8(0xff);
+        h.finish()
+    }
+
+    fn get_named_with_hash(&self, iri: &str, hash: u64) -> Option<IndividualName> {
         if self.named_buckets.is_empty() {
             return None;
         }
+        let target = iri.as_bytes();
         let mask = self.named_buckets.len() - 1;
-        let mut slot = (Self::hash_str(iri) as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         loop {
             let entry = self.named_buckets[slot];
             if entry == Self::EMPTY {
                 return None;
             }
-            if self.slice_unchecked_valid(entry) == iri {
+            if self.bytes_of(entry) == target {
                 return Some(IndividualName::from_raw(entry));
             }
             slot = (slot + 1) & mask;
         }
+    }
+
+    fn get_named(&self, iri: &str) -> Option<IndividualName> {
+        self.get_named_with_hash(iri, Self::hash_str(iri))
     }
 
     fn contains_named(&self, iri: &str) -> bool {
@@ -343,22 +355,60 @@ impl IndividualArena {
     }
 
     fn intern_named(&mut self, iri: &str) -> IndividualName {
-        if let Some(id) = self.get_named(iri) {
-            return id;
+        self.intern_named_with_hash(iri, Self::hash_str(iri))
+    }
+
+    fn intern_named_with_hash(&mut self, iri: &str, hash: u64) -> IndividualName {
+        let target = iri.as_bytes();
+        if !self.named_buckets.is_empty() {
+            let mask = self.named_buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let entry = self.named_buckets[slot];
+                if entry == Self::EMPTY {
+                    if (self.named_len + 1) * 10 <= self.named_buckets.len() * 6 {
+                        let id_u32 = self.push_string(iri);
+                        self.named_buckets[slot] = id_u32;
+                        self.named_len += 1;
+                        return IndividualName::from_raw(id_u32);
+                    }
+                    break;
+                }
+                if self.bytes_of(entry) == target {
+                    return IndividualName::from_raw(entry);
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-        if (self.named_len + 1) * 10 > self.named_buckets.len() * 6 {
-            let new_cap = (self.named_buckets.len() * 2).max(64);
-            self.rehash(new_cap);
-        }
+        let new_cap = (self.named_buckets.len() * 2).max(64);
+        self.rehash(new_cap);
         let id_u32 = self.push_string(iri);
         let mask = self.named_buckets.len() - 1;
-        let mut slot = (Self::hash_str(iri) as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         while self.named_buckets[slot] != Self::EMPTY {
             slot = (slot + 1) & mask;
         }
         self.named_buckets[slot] = id_u32;
         self.named_len += 1;
         IndividualName::from_raw(id_u32)
+    }
+
+    fn reserve(&mut self, additional_individuals: usize, additional_bytes: usize) {
+        if additional_bytes > 0 {
+            self.bytes.reserve(additional_bytes);
+        }
+        if additional_individuals > 0 {
+            self.offsets.reserve(additional_individuals);
+            let target_named = self.named_len.saturating_add(additional_individuals);
+            let min_buckets = target_named
+                .saturating_mul(10)
+                .div_ceil(6)
+                .max(64)
+                .next_power_of_two();
+            if min_buckets > self.named_buckets.len() {
+                self.rehash(min_buckets);
+            }
+        }
     }
 
     /// Append an anonymous display label without registering it in `named_buckets`.
@@ -383,8 +433,8 @@ impl IndividualArena {
             if entry == Self::EMPTY {
                 continue;
             }
-            let s = self.slice_unchecked_valid(entry);
-            let mut slot = (Self::hash_str(s) as usize) & mask;
+            let b = self.bytes_of(entry);
+            let mut slot = (Self::hash_bytes(b) as usize) & mask;
             while new_buckets[slot] != Self::EMPTY {
                 slot = (slot + 1) & mask;
             }
@@ -474,6 +524,32 @@ impl Interner {
 
     pub fn intern_individual(&mut self, iri: &str) -> IndividualName {
         self.individual_arena.intern_named(iri)
+    }
+
+    /// Pre-compute the exact arena hash for a named individual IRI.
+    ///
+    /// Used by parallel ingestion workers to hash IRIs off the main thread and
+    /// pass the precomputed hash to [`Self::intern_individual_with_hash`].
+    #[inline]
+    #[must_use]
+    pub fn hash_individual_str(iri: &str) -> u64 {
+        IndividualArena::hash_str(iri)
+    }
+
+    /// Intern a named individual IRI using a hash previously computed by
+    /// [`Self::hash_individual_str`], avoiding redundant hashing during bulk
+    /// parallel merge.
+    #[inline]
+    pub fn intern_individual_with_hash(&mut self, iri: &str, hash: u64) -> IndividualName {
+        debug_assert_eq!(hash, IndividualArena::hash_str(iri));
+        self.individual_arena.intern_named_with_hash(iri, hash)
+    }
+
+    /// Pre-allocate contiguous UTF-8 arena and hash-table capacity for bulk
+    /// individual ingestion, eliminating repeated rehash passes.
+    pub fn reserve_individuals(&mut self, additional_individuals: usize, additional_bytes: usize) {
+        self.individual_arena
+            .reserve(additional_individuals, additional_bytes);
     }
 
     /// Steal-the-allocation variants — the OFN parser's prefix-name

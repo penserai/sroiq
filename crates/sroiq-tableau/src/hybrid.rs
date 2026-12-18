@@ -31,7 +31,7 @@
 //! completeness** across consistency, classification, realization, and
 //! instance queries.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use sroiq_syntax::{
     Axiom, AxiomId, Concept, ConceptName, FxMap, FxSet, IndividualName, Ontology, Role, RoleName,
@@ -42,6 +42,9 @@ use crate::precondition::AboxDelta;
 use crate::reasoner::{Consistency, ReasonerError};
 use crate::rl::{RlProgram, is_rl_axiom_supported, is_rl_delta_axiom};
 use crate::services::{ClassHierarchy, Realization, ReasonerSession};
+
+#[path = "hybrid_snapshot.rs"]
+mod snapshot;
 
 /// Diagnostic breakdown of the automatic RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$
 /// partition computed by [`HybridReasoner`].
@@ -71,24 +74,33 @@ pub struct HybridDeltaOutcome {
     /// `true` iff the escalated full-$\mathcal{SROIQ}(\mathcal{D})$ session was
     /// updated or rebuilt.
     pub escalated_session_updated: bool,
+    /// `true` iff the escalated full-$\mathcal{SROIQ}(\mathcal{D})$ session had
+    /// to be built from scratch (e.g. first-ever non-RL ABox axiom added to a
+    /// previously pure-RL ontology) rather than updated incrementally via
+    /// [`ReasonerSession::apply_abox_delta`].
+    pub escalated_session_rebuilt: bool,
     pub consistency: Option<Consistency>,
 }
 
 /// Automatic hybrid OWL 2 RL/FBF ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ reasoner.
 #[derive(Debug)]
 pub struct HybridReasoner {
-    source_ontology: Ontology,
-    /// TBox + RBox ontology (all non-ABox axioms, both RL and DL residue).
+    /// TBox + RBox ontology (all non-ABox axioms, both RL and DL residue),
+    /// carrying the authoritative vocabulary [`sroiq_syntax::Interner`].
     tbox_rbox: Ontology,
     /// `AxiomId`s inside `tbox_rbox` that belong to the non-RL DL residue `O_dl`.
     dl_residue_tbox_ids: FxSet<AxiomId>,
     /// Nominals mentioned anywhere in `tbox_rbox` (always coupled).
     tbox_nominals: FxSet<IndividualName>,
-    /// Non-RL ABox assertions (complex class assertions, data assertions, etc.).
-    dl_residue_abox: Vec<Axiom>,
-    /// Individuals mentioned directly in `dl_residue_abox` or `tbox_nominals`.
+    /// Non-RL ABox assertions as exact multiset (`Axiom -> count`).
+    dl_abox_counts: FxMap<Axiom, usize>,
+    /// Non-RL ABox assertions indexed by endpoint individual for O(1) local BFS.
+    dl_abox_by_ind: FxMap<IndividualName, Vec<Axiom>>,
+    /// Individuals mentioned directly in `dl_abox_counts` or `tbox_nominals`.
     dl_direct_individuals: FxSet<IndividualName>,
-    /// RL ABox assertions stored as exact multiset for clean escalated extraction.
+    /// RL ABox assertions as exact multiset (`Axiom -> count`).
+    rl_abox_counts: FxMap<Axiom, usize>,
+    /// RL ABox assertions indexed by endpoint individual for O(1) local extraction.
     rl_abox_by_ind: FxMap<IndividualName, Vec<Axiom>>,
     /// Materialized Phase 2 columnar/CSR RL+FBF engine over `O_rl`.
     rl_program: RlProgram,
@@ -96,6 +108,8 @@ pub struct HybridReasoner {
     sig_coupled_cache: FxMap<(BTreeSet<ConceptName>, BTreeSet<RoleName>), bool>,
     /// Individuals currently escalated to the full $\mathcal{SROIQ}(\mathcal{D})$ session.
     escalated_individuals: FxSet<IndividualName>,
+    /// Exact multiset of ABox axioms currently materialized inside `escalated_session`.
+    escalated_session_abox: FxMap<Axiom, usize>,
     /// Compact full-$\mathcal{SROIQ}(\mathcal{D})$ session over `tbox_rbox ∪ ABox(escalated)`.
     escalated_session: Option<ReasonerSession>,
     /// `true` iff global escalation is forced (non-$\bot$-local DL TBox/RBox axiom).
@@ -110,9 +124,11 @@ impl HybridReasoner {
     pub fn from_ontology(ontology: Ontology) -> Result<Self, ReasonerError> {
         let interner = ontology.interner().clone();
         let mut rl_ont = Ontology::with_interner(interner.clone());
-        let mut tbox_rbox = Ontology::with_interner(interner.clone());
+        let mut tbox_rbox = Ontology::with_interner(interner);
         let mut dl_residue_tbox_ids: FxSet<AxiomId> = FxSet::default();
-        let mut dl_residue_abox: Vec<Axiom> = Vec::new();
+        let mut dl_abox_counts: FxMap<Axiom, usize> = FxMap::default();
+        let mut dl_abox_by_ind: FxMap<IndividualName, Vec<Axiom>> = FxMap::default();
+        let mut rl_abox_counts: FxMap<Axiom, usize> = FxMap::default();
         let mut rl_abox_by_ind: FxMap<IndividualName, Vec<Axiom>> = FxMap::default();
         let mut tbox_nominals: FxSet<IndividualName> = FxSet::default();
 
@@ -127,10 +143,12 @@ impl HybridReasoner {
                 if is_rl_delta_axiom(ax) {
                     rl_axioms += 1;
                     rl_ont.add_axiom(ax.clone());
+                    *rl_abox_counts.entry(ax.clone()).or_default() += 1;
                     index_abox_axiom_by_ind(ax, &mut rl_abox_by_ind);
                 } else {
                     dl_residue_axioms += 1;
-                    dl_residue_abox.push(ax.clone());
+                    *dl_abox_counts.entry(ax.clone()).or_default() += 1;
+                    index_abox_axiom_by_ind(ax, &mut dl_abox_by_ind);
                 }
             } else {
                 let tid = tbox_rbox.add_axiom(ax.clone());
@@ -168,23 +186,25 @@ impl HybridReasoner {
         let mut rl_program = RlProgram::from_ontology(&rl_ont)?;
         rl_program.saturate();
 
-        // Collect directly coupled individuals (mentioned in dl_residue_abox or tbox_nominals).
+        // Collect directly coupled individuals (mentioned in dl_abox_counts or tbox_nominals).
         let mut dl_direct_individuals: FxSet<IndividualName> = tbox_nominals.clone();
-        for ax in &dl_residue_abox {
+        for ax in dl_abox_counts.keys() {
             collect_abox_individuals(ax, &mut dl_direct_individuals);
         }
 
         let mut hybrid = Self {
-            source_ontology: ontology,
             tbox_rbox,
             dl_residue_tbox_ids,
             tbox_nominals,
-            dl_residue_abox,
+            dl_abox_counts,
+            dl_abox_by_ind,
             dl_direct_individuals,
+            rl_abox_counts,
             rl_abox_by_ind,
             rl_program,
             sig_coupled_cache: FxMap::default(),
             escalated_individuals: FxSet::default(),
+            escalated_session_abox: FxMap::default(),
             escalated_session: None,
             global_escalation,
             stats: HybridStats {
@@ -198,6 +218,13 @@ impl HybridReasoner {
 
         hybrid.rebuild_escalation()?;
         Ok(hybrid)
+    }
+
+    /// Read-only access to the authoritative vocabulary [`sroiq_syntax::Interner`].
+    #[inline]
+    #[must_use]
+    pub fn interner(&self) -> &sroiq_syntax::Interner {
+        self.tbox_rbox.interner()
     }
 
     /// Diagnostic statistics for the RL vs. Full-$\mathcal{SROIQ}(\mathcal{D})$ partition.
@@ -236,7 +263,7 @@ impl HybridReasoner {
 
     /// Compute the exact full OWL 2 DL [`ClassHierarchy`] of the mixed ontology.
     pub fn classify(&self) -> Result<ClassHierarchy, ReasonerError> {
-        let orig_concepts = self.source_ontology.interner().concept_count();
+        let orig_concepts = self.tbox_rbox.interner().concept_count();
         if self.rl_program.is_inconsistent() {
             return Ok(self.rl_program.classify_now(orig_concepts));
         }
@@ -255,7 +282,7 @@ impl HybridReasoner {
         if self.check_consistency() == Consistency::Inconsistent {
             return Ok(Realization::default());
         }
-        let orig_concepts = self.source_ontology.interner().concept_count();
+        let orig_concepts = self.tbox_rbox.interner().concept_count();
         let Some(sess) = &self.escalated_session else {
             let hier = self.rl_program.classify_now(orig_concepts);
             return Ok(self.rl_program.realize_now(&hier, orig_concepts));
@@ -270,7 +297,7 @@ impl HybridReasoner {
         // full-DL hierarchy so RL-pure individuals project to the EXACT same
         // most-specific types as monolithic realization!
         let supers_map = hierarchy_transitive_supers(&hier);
-        let interner = self.source_ontology.interner();
+        let interner = self.tbox_rbox.interner();
 
         // 2. Realize all RL-pure named individuals directly from Phase 2's
         //    columnar `RlProgram` (zero tableau calls!).
@@ -349,167 +376,609 @@ impl HybridReasoner {
                 Concept::Named(c) => {
                     return Ok(self.rl_program.has_class_membership(*c, ind));
                 }
-                _ => {}
+                _ => {
+                    // Complex concept query on an RL-pure individual: build a
+                    // fresh ontology over `ind`'s component (or full ontology if
+                    // the query mentions nominals) so it always reflects post-delta
+                    // ABox assertions.
+                    let mut query_noms = FxSet::default();
+                    collect_concept_nominals(concept, &mut query_noms);
+                    let temp_ont = if query_noms.is_empty() {
+                        let mut seeds = FxSet::default();
+                        seeds.insert(ind);
+                        let local = self.collect_local_components(&seeds);
+                        self.build_ontology_for_individuals(&local.visited)
+                    } else {
+                        self.build_full_current_ontology()
+                    };
+                    let sess = ReasonerSession::from_ontology(temp_ont)?;
+                    return sess.is_instance_of(ind, concept);
+                }
             }
         }
         if let Some(sess) = &self.escalated_session {
             return sess.is_instance_of(ind, concept);
         }
-        // Pure-RL fallback for complex query concepts: construct temporary session.
-        let sess = ReasonerSession::from_ontology(self.source_ontology.clone())?;
+        let sess = ReasonerSession::from_ontology(self.build_full_current_ontology())?;
         sess.is_instance_of(ind, concept)
     }
 
     /// Apply an incremental ABox delta (`adds`, `removes`).
     ///
-    /// - If every edited assertion is an RL assertion AND neither the edited
-    ///   individuals nor their newly affected RL closure touch any DL-coupled
-    ///   component or DL residue signature, the edit runs in **microseconds**
+    /// - Uses component-local BFS ($O(|\text{touched components}|)$ instead of
+    ///   scanning the full graph) to determine coupling changes.
+    /// - If every edited assertion is an RL assertion AND the connected
+    ///   components touched by the delta remain strictly RL-pure, the edit runs
     ///   exclusively inside Phase 2's `RlProgram::apply_delta` with ZERO
     ///   hypertableau work (`pure_rl_fast_path == true`)!
-    /// - Otherwise, only the compact escalated DL session is updated/rebuilt.
+    /// - Otherwise, computes the exact multiset diff against the escalated
+    ///   session's ABox (including newly escalated / de-escalated component
+    ///   axioms and non-RL DL ABox edits) and forwards it incrementally via
+    ///   [`ReasonerSession::apply_abox_delta`] without rebuilding the escalated
+    ///   session from scratch (`escalated_session_rebuilt == false`).
     pub fn apply_abox_delta(
         &mut self,
         adds: &[Axiom],
         removes: &[Axiom],
     ) -> Result<HybridDeltaOutcome, ReasonerError> {
+        for ax in adds.iter().chain(removes.iter()) {
+            if !ax.is_abox() {
+                return Err(ReasonerError::TBoxChangeRequiresFullReclassify(format!(
+                    "HybridReasoner::apply_abox_delta only accepts ABox assertions; got {}",
+                    ax.kind()
+                )));
+            }
+        }
+
+        if adds.is_empty() && removes.is_empty() {
+            return Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: !self.global_escalation,
+                escalated_session_updated: false,
+                escalated_session_rebuilt: false,
+                consistency: Some(self.check_consistency()),
+            });
+        }
+
+        let had_any_dl = !self.dl_residue_tbox_ids.is_empty() || !self.dl_abox_counts.is_empty();
         let all_rl_delta =
             adds.iter().all(is_rl_delta_axiom) && removes.iter().all(is_rl_delta_axiom);
 
-        // Update source_ontology + tracked ABox maps cleanly.
-        if all_rl_delta && !self.global_escalation {
-            let rl_out = self.rl_program.apply_delta(adds, removes);
-            for ax in adds {
-                index_abox_axiom_by_ind(ax, &mut self.rl_abox_by_ind);
-            }
-            for ax in removes {
-                remove_abox_axiom_by_ind(ax, &mut self.rl_abox_by_ind);
-            }
-            // Collect every individual whose assertions or materialized RL facts changed.
-            let mut touched: FxSet<IndividualName> = FxSet::default();
-            for ax in adds.iter().chain(removes.iter()) {
-                collect_abox_individuals(ax, &mut touched);
-            }
-            for &(_, ind) in rl_out
-                .net_added_class
-                .iter()
-                .chain(rl_out.net_removed_class.iter())
-            {
-                touched.insert(ind);
-            }
-            for &(_, a, b) in rl_out
-                .net_added_role
-                .iter()
-                .chain(rl_out.net_removed_role.iter())
-            {
-                touched.insert(a);
-                touched.insert(b);
-            }
-
-            // Check whether ANY touched individual was escalated OR now has a
-            // DL-coupled component signature!
-            let touches_existing_escalated = touched
-                .iter()
-                .any(|ind| self.escalated_individuals.contains(ind));
-
-            let activates_dl = if touches_existing_escalated {
-                true
+        // Partition delta into RL vs non-RL ABox axioms and filter removes to
+        // axioms actually present in our tracked multisets so counts stay exact.
+        let mut rl_adds = Vec::new();
+        let mut rl_removes = Vec::new();
+        let mut dl_adds = Vec::new();
+        let mut dl_removes = Vec::new();
+        for ax in adds {
+            if is_rl_delta_axiom(ax) {
+                rl_adds.push(ax.clone());
             } else {
-                // Check materialized signature of each touched individual's component!
-                let mut sig_c = BTreeSet::new();
-                let mut sig_r = BTreeSet::new();
-                for &ind in &touched {
-                    for c in self.rl_program.saturated_classes_vec(ind) {
-                        sig_c.insert(c);
-                    }
-                    for rn in self.rl_program.active_public_roles() {
-                        if let Some(st) = self.rl_program.role_store().role(rn) {
-                            let rep = self.rl_program.canonical_individual(ind).as_u32();
-                            if st.has_source(rep) || st.has_target(rep) {
-                                sig_r.insert(rn);
-                            }
-                        }
-                    }
+                dl_adds.push(ax.clone());
+            }
+        }
+        // Track pending decrements per axiom so duplicate removes don't underflow.
+        let mut pending_rl_rem: FxMap<&Axiom, usize> = FxMap::default();
+        let mut pending_dl_rem: FxMap<&Axiom, usize> = FxMap::default();
+        for ax in removes {
+            if is_rl_delta_axiom(ax) {
+                let avail = self.rl_abox_counts.get(ax).copied().unwrap_or(0);
+                let used = pending_rl_rem.entry(ax).or_default();
+                if *used < avail {
+                    *used += 1;
+                    rl_removes.push(ax.clone());
                 }
-                self.is_signature_dl_coupled(&sig_c, &sig_r)
-            };
-
-            if !activates_dl {
-                // 100% RL-pure edit! Zero hypertableau work!
-                let consistency = Some(self.check_consistency());
-                return Ok(HybridDeltaOutcome {
-                    pure_rl_fast_path: true,
-                    escalated_session_updated: false,
-                    consistency,
-                });
+            } else {
+                let avail = self.dl_abox_counts.get(ax).copied().unwrap_or(0);
+                let used = pending_dl_rem.entry(ax).or_default();
+                if *used < avail {
+                    *used += 1;
+                    dl_removes.push(ax.clone());
+                }
             }
+        }
 
-            // If ONLY existing escalated individuals changed and no component
-            // membership changed, try applying directly to `escalated_session`
-            // via `ReasonerSession::apply_abox_delta` — or rebuild escalation cleanly!
-            let old_esc = self.escalated_individuals.clone();
-            self.recompute_coupled_individuals();
-            if self.escalated_individuals == old_esc
-                && let Some(sess) = &mut self.escalated_session
+        // Fast global-escalation path: all individuals are already escalated, so
+        // apply RL portion via FBF and forward the exact delta incrementally to
+        // `escalated_session` without any graph scan or session rebuild!
+        if self.global_escalation {
+            self.apply_tracked_abox_mutations(&rl_adds, &rl_removes, &dl_adds, &dl_removes);
+            if !rl_adds.is_empty() || !rl_removes.is_empty() {
+                let _ = self.rl_program.apply_delta(&rl_adds, &rl_removes);
+            }
+            let mut affected_axioms: FxSet<Axiom> = FxSet::default();
+            for ax in rl_adds
+                .iter()
+                .chain(rl_removes.iter())
+                .chain(dl_adds.iter())
+                .chain(dl_removes.iter())
             {
-                let _ = sess.apply_abox_delta(&AboxDelta {
-                    adds: adds.to_vec(),
-                    removes: removes.to_vec(),
-                })?;
-                let consistency = Some(self.check_consistency());
-                return Ok(HybridDeltaOutcome {
-                    pure_rl_fast_path: false,
-                    escalated_session_updated: true,
-                    consistency,
-                });
+                affected_axioms.insert(ax.clone());
             }
-            self.rebuild_escalated_session_only()?;
+            let (updated, rebuilt) = self.sync_escalated_session_incremental(&affected_axioms)?;
             let consistency = Some(self.check_consistency());
             return Ok(HybridDeltaOutcome {
                 pure_rl_fast_path: false,
-                escalated_session_updated: true,
+                escalated_session_updated: updated,
+                escalated_session_rebuilt: rebuilt,
                 consistency,
             });
         }
 
-        // General path (non-RL ABox axioms or global escalation): update maps +
-        // apply RL portion via FBF + rebuild compact escalated session.
-        let mut rl_adds = Vec::new();
-        let mut rl_removes = Vec::new();
-        for ax in adds {
-            if is_rl_delta_axiom(ax) {
-                rl_adds.push(ax.clone());
-                index_abox_axiom_by_ind(ax, &mut self.rl_abox_by_ind);
-            } else {
-                self.dl_residue_abox.push(ax.clone());
-                collect_abox_individuals(ax, &mut self.dl_direct_individuals);
+        // Collect pre-edit local components around all edited endpoints before
+        // mutating `rl_program` or ABox indexes (so edge deletions and
+        // `owl:sameAs` splits keep BOTH post-split halves seeded!).
+        let mut pre_seeds: FxSet<IndividualName> = FxSet::default();
+        for ax in rl_adds
+            .iter()
+            .chain(rl_removes.iter())
+            .chain(dl_adds.iter())
+            .chain(dl_removes.iter())
+        {
+            collect_abox_individuals(ax, &mut pre_seeds);
+        }
+        let pre_local = if had_any_dl {
+            Some(self.collect_local_components(&pre_seeds))
+        } else {
+            None
+        };
+
+        // Mutate tracked ABox multisets, indexes, `dl_direct_individuals`, and RL engine.
+        self.apply_tracked_abox_mutations(&rl_adds, &rl_removes, &dl_adds, &dl_removes);
+        let rl_out = if !rl_adds.is_empty() || !rl_removes.is_empty() {
+            Some(self.rl_program.apply_delta(&rl_adds, &rl_removes))
+        } else {
+            None
+        };
+
+        let has_any_dl = !self.dl_residue_tbox_ids.is_empty() || !self.dl_abox_counts.is_empty();
+
+        // Pure-RL ontology with zero DL axioms before AND after: zero tableau work!
+        if !had_any_dl && !has_any_dl {
+            let consistency = Some(self.check_consistency());
+            return Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: true,
+                escalated_session_updated: false,
+                escalated_session_rebuilt: false,
+                consistency,
+            });
+        }
+
+        // Transition between 0 DL axioms anywhere and >0 DL axioms (at most once
+        // when the very first DL ABox axiom is added or the very last is removed).
+        if had_any_dl != has_any_dl {
+            self.rebuild_escalation()?;
+            let consistency = Some(self.check_consistency());
+            return Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: false,
+                escalated_session_updated: true,
+                escalated_session_rebuilt: has_any_dl,
+                consistency,
+            });
+        }
+
+        // Both before and after have DL axioms (`had_any_dl && has_any_dl`).
+        let pre_local = pre_local.expect("pre_local computed when had_any_dl");
+        let mut post_seeds = pre_local.visited.clone();
+        let mut rl_escaped_pre = false;
+        if let Some(out) = &rl_out {
+            for &(_, ind) in out
+                .net_added_class
+                .iter()
+                .chain(out.net_removed_class.iter())
+            {
+                if !pre_local.visited.contains(&ind) {
+                    rl_escaped_pre = true;
+                }
+                post_seeds.insert(ind);
+            }
+            for &(_, a, b) in out
+                .net_added_role
+                .iter()
+                .chain(out.net_removed_role.iter())
+            {
+                if !pre_local.visited.contains(&a) || !pre_local.visited.contains(&b) {
+                    rl_escaped_pre = true;
+                }
+                post_seeds.insert(a);
+                post_seeds.insert(b);
             }
         }
-        for ax in removes {
-            if is_rl_delta_axiom(ax) {
-                rl_removes.push(ax.clone());
-                remove_abox_axiom_by_ind(ax, &mut self.rl_abox_by_ind);
-            } else if let Some(pos) = self.dl_residue_abox.iter().position(|a| a == ax) {
-                self.dl_residue_abox.swap_remove(pos);
+
+        let mut newly_escalated: Vec<IndividualName> = Vec::new();
+        let mut newly_deescalated: Vec<IndividualName> = Vec::new();
+        let mut any_touched_still_escalated = false;
+
+        if rl_escaped_pre {
+            // An equality rule (`HasKey`, `Functional`, `InverseFunctional`)
+            // merged a previously disjoint component outside `pre_local`:
+            // recompute exact global coupling partition, then still update
+            // `escalated_session` incrementally via `apply_abox_delta`!
+            let old_esc = self.escalated_individuals.clone();
+            self.recompute_coupled_individuals();
+            for &ind in &self.escalated_individuals {
+                if !old_esc.contains(&ind) {
+                    newly_escalated.push(ind);
+                }
+            }
+            for &ind in &old_esc {
+                if !self.escalated_individuals.contains(&ind) {
+                    newly_deescalated.push(ind);
+                }
+            }
+            any_touched_still_escalated = post_seeds
+                .iter()
+                .any(|ind| self.escalated_individuals.contains(ind));
+        } else {
+            // Component-local coupling update: O(|touched components|)!
+            let pre_comp_count = pre_local.components.len();
+            let pre_esc_comps = pre_local
+                .components
+                .iter()
+                .filter(|c| {
+                    c.members
+                        .iter()
+                        .any(|ind| self.escalated_individuals.contains(ind))
+                })
+                .count();
+            let pre_rl_pure_comps = pre_comp_count - pre_esc_comps;
+
+            let post_local = self.collect_local_components(&post_seeds);
+            let post_comp_count = post_local.components.len();
+            let mut post_esc_comps = 0usize;
+
+            for comp in &post_local.components {
+                let coupled = comp.has_direct_dl
+                    || self.is_signature_dl_coupled(&comp.sig_c, &comp.sig_r);
+                if coupled {
+                    post_esc_comps += 1;
+                    for &ind in &comp.members {
+                        if self.escalated_individuals.insert(ind) {
+                            newly_escalated.push(ind);
+                        } else {
+                            any_touched_still_escalated = true;
+                        }
+                    }
+                } else {
+                    for &ind in &comp.members {
+                        if self.escalated_individuals.swap_remove(&ind) {
+                            newly_deescalated.push(ind);
+                        }
+                    }
+                }
+            }
+            let post_rl_pure_comps = post_comp_count - post_esc_comps;
+
+            self.stats.total_components = self
+                .stats
+                .total_components
+                .saturating_add(post_comp_count)
+                .saturating_sub(pre_comp_count);
+            self.stats.escalated_components = self
+                .stats
+                .escalated_components
+                .saturating_add(post_esc_comps)
+                .saturating_sub(pre_esc_comps);
+            self.stats.rl_pure_components = self
+                .stats
+                .rl_pure_components
+                .saturating_add(post_rl_pure_comps)
+                .saturating_sub(pre_rl_pure_comps);
+            self.stats.escalated_individuals = self.escalated_individuals.len();
+            self.stats.rl_pure_individuals = self
+                .stats
+                .total_individuals
+                .saturating_sub(self.stats.escalated_individuals);
+        }
+
+        if all_rl_delta
+            && newly_escalated.is_empty()
+            && newly_deescalated.is_empty()
+            && !any_touched_still_escalated
+        {
+            // 100% RL-pure edit! Zero hypertableau work!
+            let consistency = Some(self.check_consistency());
+            return Ok(HybridDeltaOutcome {
+                pure_rl_fast_path: true,
+                escalated_session_updated: false,
+                escalated_session_rebuilt: false,
+                consistency,
+            });
+        }
+
+        // Collect all candidate ABox axioms whose membership or multiplicity in
+        // `escalated_session` may have changed, then apply incrementally via
+        // `ReasonerSession::apply_abox_delta`!
+        let mut affected_axioms: FxSet<Axiom> = FxSet::default();
+        for ax in rl_adds
+            .iter()
+            .chain(rl_removes.iter())
+            .chain(dl_adds.iter())
+            .chain(dl_removes.iter())
+        {
+            affected_axioms.insert(ax.clone());
+        }
+        for &ind in newly_escalated.iter().chain(newly_deescalated.iter()) {
+            if let Some(axs) = self.rl_abox_by_ind.get(&ind) {
+                for ax in axs {
+                    affected_axioms.insert(ax.clone());
+                }
+            }
+            if let Some(axs) = self.dl_abox_by_ind.get(&ind) {
+                for ax in axs {
+                    affected_axioms.insert(ax.clone());
+                }
             }
         }
-        // Recompute dl_direct_individuals cleanly after any dl_residue_abox removals.
-        if removes.iter().any(|ax| !is_rl_delta_axiom(ax)) {
-            self.dl_direct_individuals = self.tbox_nominals.clone();
-            for ax in &self.dl_residue_abox {
-                collect_abox_individuals(ax, &mut self.dl_direct_individuals);
-            }
-        }
-        if !rl_adds.is_empty() || !rl_removes.is_empty() {
-            let _ = self.rl_program.apply_delta(&rl_adds, &rl_removes);
-        }
-        self.rebuild_escalation()?;
+
+        let (updated, rebuilt) = self.sync_escalated_session_incremental(&affected_axioms)?;
         let consistency = Some(self.check_consistency());
         Ok(HybridDeltaOutcome {
             pure_rl_fast_path: false,
-            escalated_session_updated: true,
+            escalated_session_updated: updated,
+            escalated_session_rebuilt: rebuilt,
             consistency,
         })
+    }
+
+    fn apply_tracked_abox_mutations(
+        &mut self,
+        rl_adds: &[Axiom],
+        rl_removes: &[Axiom],
+        dl_adds: &[Axiom],
+        dl_removes: &[Axiom],
+    ) {
+        for ax in rl_adds {
+            *self.rl_abox_counts.entry(ax.clone()).or_default() += 1;
+            index_abox_axiom_by_ind(ax, &mut self.rl_abox_by_ind);
+            self.stats.total_axioms += 1;
+            self.stats.rl_axioms += 1;
+        }
+        for ax in rl_removes {
+            if let Some(cnt) = self.rl_abox_counts.get_mut(ax) {
+                *cnt -= 1;
+                if *cnt == 0 {
+                    self.rl_abox_counts.swap_remove(ax);
+                }
+                remove_abox_axiom_by_ind(ax, &mut self.rl_abox_by_ind);
+                self.stats.total_axioms = self.stats.total_axioms.saturating_sub(1);
+                self.stats.rl_axioms = self.stats.rl_axioms.saturating_sub(1);
+            }
+        }
+        for ax in dl_adds {
+            *self.dl_abox_counts.entry(ax.clone()).or_default() += 1;
+            index_abox_axiom_by_ind(ax, &mut self.dl_abox_by_ind);
+            collect_abox_individuals(ax, &mut self.dl_direct_individuals);
+            self.stats.total_axioms += 1;
+            self.stats.dl_residue_axioms += 1;
+        }
+        for ax in dl_removes {
+            if let Some(cnt) = self.dl_abox_counts.get_mut(ax) {
+                *cnt -= 1;
+                if *cnt == 0 {
+                    self.dl_abox_counts.swap_remove(ax);
+                }
+                remove_abox_axiom_by_ind(ax, &mut self.dl_abox_by_ind);
+                self.stats.total_axioms = self.stats.total_axioms.saturating_sub(1);
+                self.stats.dl_residue_axioms = self.stats.dl_residue_axioms.saturating_sub(1);
+                let mut inds = FxSet::default();
+                collect_abox_individuals(ax, &mut inds);
+                for ind in inds {
+                    if !self.tbox_nominals.contains(&ind)
+                        && self.dl_abox_by_ind.get(&ind).is_none_or(Vec::is_empty)
+                    {
+                        self.dl_direct_individuals.swap_remove(&ind);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronize `self.escalated_session` incrementally for `affected_axioms`
+    /// using [`ReasonerSession::apply_abox_delta`], returning
+    /// `(session_updated, session_rebuilt)`.
+    fn sync_escalated_session_incremental(
+        &mut self,
+        affected_axioms: &FxSet<Axiom>,
+    ) -> Result<(bool, bool), ReasonerError> {
+        if self.dl_residue_tbox_ids.is_empty() && self.dl_abox_counts.is_empty() {
+            let had = self.escalated_session.is_some();
+            self.escalated_session = None;
+            self.escalated_session_abox.clear();
+            return Ok((had, false));
+        }
+
+        let Some(sess) = &mut self.escalated_session else {
+            self.rebuild_escalated_session_only()?;
+            return Ok((true, true));
+        };
+
+        let mut session_adds = Vec::new();
+        let mut session_removes = Vec::new();
+        let mut pending_updates: Vec<(Axiom, usize)> = Vec::new();
+
+        for ax in affected_axioms {
+            let old_cnt = self.escalated_session_abox.get(ax).copied().unwrap_or(0);
+            let new_cnt = if is_rl_delta_axiom(ax) {
+                let mut inds = FxSet::default();
+                collect_abox_individuals(ax, &mut inds);
+                if inds.iter().any(|i| self.escalated_individuals.contains(i)) {
+                    self.rl_abox_counts.get(ax).copied().unwrap_or(0)
+                } else {
+                    0
+                }
+            } else {
+                self.dl_abox_counts.get(ax).copied().unwrap_or(0)
+            };
+
+            if new_cnt > old_cnt {
+                for _ in 0..(new_cnt - old_cnt) {
+                    session_adds.push(ax.clone());
+                }
+                pending_updates.push((ax.clone(), new_cnt));
+            } else if old_cnt > new_cnt {
+                for _ in 0..(old_cnt - new_cnt) {
+                    session_removes.push(ax.clone());
+                }
+                pending_updates.push((ax.clone(), new_cnt));
+            }
+        }
+
+        if session_adds.is_empty() && session_removes.is_empty() {
+            return Ok((false, false));
+        }
+
+        let _ = sess.apply_abox_delta(&AboxDelta {
+            adds: session_adds,
+            removes: session_removes,
+        })?;
+        for (ax, new_cnt) in pending_updates {
+            if new_cnt == 0 {
+                self.escalated_session_abox.swap_remove(&ax);
+            } else {
+                self.escalated_session_abox.insert(ax, new_cnt);
+            }
+        }
+        Ok((true, false))
+    }
+
+    fn build_ontology_for_individuals(&self, inds: &FxSet<IndividualName>) -> Ontology {
+        let mut ont = self.tbox_rbox.clone();
+        let mut seen: FxSet<Axiom> = FxSet::default();
+        let mut sorted: Vec<IndividualName> = inds.iter().copied().collect();
+        sorted.sort_unstable();
+        for ind in sorted {
+            if let Some(axs) = self.rl_abox_by_ind.get(&ind) {
+                for ax in axs {
+                    if seen.insert(ax.clone()) {
+                        let cnt = self.rl_abox_counts.get(ax).copied().unwrap_or(1);
+                        for _ in 0..cnt {
+                            ont.add_axiom(ax.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(axs) = self.dl_abox_by_ind.get(&ind) {
+                for ax in axs {
+                    if seen.insert(ax.clone()) {
+                        let cnt = self.dl_abox_counts.get(ax).copied().unwrap_or(1);
+                        for _ in 0..cnt {
+                            ont.add_axiom(ax.clone());
+                        }
+                    }
+                }
+            }
+        }
+        ont
+    }
+
+    fn build_full_current_ontology(&self) -> Ontology {
+        let mut ont = self.tbox_rbox.clone();
+        for (ax, &cnt) in &self.rl_abox_counts {
+            for _ in 0..cnt {
+                ont.add_axiom(ax.clone());
+            }
+        }
+        for (ax, &cnt) in &self.dl_abox_counts {
+            for _ in 0..cnt {
+                ont.add_axiom(ax.clone());
+            }
+        }
+        ont
+    }
+
+    /// Component-local undirected BFS over ONLY the connected components
+    /// reachable from `seeds`, collecting exact member lists and materialized
+    /// `(sig_c, sig_r)` signatures in $O(|\text{touched components}|)$ time.
+    fn collect_local_components(&self, seeds: &FxSet<IndividualName>) -> LocalComponents {
+        let orig_concepts = self.tbox_rbox.interner().concept_count();
+        let orig_roles = self.tbox_rbox.interner().role_count();
+        let mut visited: FxSet<IndividualName> = FxSet::default();
+        let mut components: Vec<LocalComponent> = Vec::new();
+        let mut sorted_seeds: Vec<IndividualName> = seeds.iter().copied().collect();
+        sorted_seeds.sort_unstable();
+
+        let mut queue: VecDeque<IndividualName> = VecDeque::new();
+        for start in sorted_seeds {
+            if !visited.insert(start) {
+                continue;
+            }
+            let mut members = Vec::new();
+            let mut has_direct_dl = false;
+            let mut sig_c = BTreeSet::new();
+            let mut sig_r = BTreeSet::new();
+            let mut visited_reps: FxSet<IndividualName> = FxSet::default();
+            queue.push_back(start);
+
+            while let Some(u) = queue.pop_front() {
+                members.push(u);
+                if self.dl_direct_individuals.contains(&u) {
+                    has_direct_dl = true;
+                }
+                for c in self.rl_program.saturated_classes_vec(u) {
+                    if (c.as_u32() as usize) < orig_concepts {
+                        sig_c.insert(c);
+                    }
+                }
+
+                // 1. `owl:sameAs` equivalence siblings
+                let rep = self.rl_program.canonical_individual(u);
+                if visited.insert(rep) {
+                    queue.push_back(rep);
+                }
+                if let Some(eq_members) = self.rl_program.equiv_members_slice(u) {
+                    for &m in eq_members {
+                        if visited.insert(m) {
+                            queue.push_back(m);
+                        }
+                    }
+                }
+
+                // 2. Materialized RL role edges (once per canonical rep)
+                if visited_reps.insert(rep) {
+                    self.rl_program
+                        .role_store()
+                        .for_each_live_incident_to(rep, |rn, a, b| {
+                            if (rn.as_u32() as usize) < orig_roles
+                                && self.tbox_rbox.interner().is_public_role(rn)
+                            {
+                                sig_r.insert(rn);
+                            }
+                            if visited.insert(a) {
+                                queue.push_back(a);
+                            }
+                            if visited.insert(b) {
+                                queue.push_back(b);
+                            }
+                        });
+                }
+
+                // 3. Explicit RL ABox edges (`ObjectPropertyAssertion`, `SameIndividual`, `DifferentIndividuals`)
+                if let Some(axs) = self.rl_abox_by_ind.get(&u) {
+                    for ax in axs {
+                        push_connected_abox_neighbors(ax, &mut visited, &mut queue);
+                    }
+                }
+
+                // 4. Explicit non-RL DL ABox edges
+                if let Some(axs) = self.dl_abox_by_ind.get(&u) {
+                    for ax in axs {
+                        push_connected_abox_neighbors(ax, &mut visited, &mut queue);
+                    }
+                }
+            }
+
+            components.push(LocalComponent {
+                members,
+                has_direct_dl,
+                sig_c,
+                sig_r,
+            });
+        }
+
+        LocalComponents {
+            visited,
+            components,
+        }
     }
 
     // --------------------------------------------------- Coupling & Locality
@@ -550,11 +1019,11 @@ impl HybridReasoner {
     }
 
     fn recompute_coupled_individuals(&mut self) {
-        let interner = self.source_ontology.interner();
+        let interner = self.tbox_rbox.interner();
         let ind_count = interner.individual_count();
         self.escalated_individuals.clear();
 
-        if self.dl_residue_tbox_ids.is_empty() && self.dl_residue_abox.is_empty() {
+        if self.dl_residue_tbox_ids.is_empty() && self.dl_abox_counts.is_empty() {
             self.stats.total_individuals = ind_count;
             self.stats.rl_pure_individuals = ind_count;
             self.stats.escalated_individuals = 0;
@@ -635,7 +1104,7 @@ impl HybridReasoner {
             }
         }
         // Union endpoints of non-RL ABox assertions too.
-        for ax in &self.dl_residue_abox {
+        for ax in self.dl_abox_counts.keys() {
             match ax {
                 Axiom::ObjectPropertyAssertion(_, a, b)
                 | Axiom::NegativeObjectPropertyAssertion(_, a, b) => {
@@ -678,7 +1147,7 @@ impl HybridReasoner {
 
         let mut escalated_components = 0usize;
         let mut rl_pure_components = 0usize;
-        let orig_concepts = self.source_ontology.interner().concept_count();
+        let orig_concepts = self.tbox_rbox.interner().concept_count();
 
         for (root, members) in &comp_members {
             let coupled = if comp_direct_dl.contains(root) {
@@ -719,17 +1188,21 @@ impl HybridReasoner {
     }
 
     fn rebuild_escalated_session_only(&mut self) -> Result<(), ReasonerError> {
+        self.escalated_session_abox.clear();
         // If there are ZERO non-RL axioms anywhere in the ontology, no full-DL
         // session is needed at all (100% pure Tier 0 RL!).
-        if self.dl_residue_tbox_ids.is_empty() && self.dl_residue_abox.is_empty() {
+        if self.dl_residue_tbox_ids.is_empty() && self.dl_abox_counts.is_empty() {
             self.escalated_session = None;
             return Ok(());
         }
 
-        // Build compact escalated ontology: `tbox_rbox ∪ dl_residue_abox ∪ rl_abox(escalated)`.
+        // Build compact escalated ontology: `tbox_rbox ∪ dl_abox ∪ rl_abox(escalated)`.
         let mut esc_ont = self.tbox_rbox.clone();
-        for ax in &self.dl_residue_abox {
-            esc_ont.add_axiom(ax.clone());
+        for (ax, &cnt) in &self.dl_abox_counts {
+            for _ in 0..cnt {
+                esc_ont.add_axiom(ax.clone());
+            }
+            self.escalated_session_abox.insert(ax.clone(), cnt);
         }
         // Deduplicate shared binary / n-ary RL ABox axioms touching escalated individuals.
         let mut seen_esc_abox: FxSet<Axiom> = FxSet::default();
@@ -740,7 +1213,11 @@ impl HybridReasoner {
             if let Some(axs) = self.rl_abox_by_ind.get(&ind) {
                 for ax in axs {
                     if seen_esc_abox.insert(ax.clone()) {
-                        esc_ont.add_axiom(ax.clone());
+                        let cnt = self.rl_abox_counts.get(ax).copied().unwrap_or(1);
+                        for _ in 0..cnt {
+                            esc_ont.add_axiom(ax.clone());
+                        }
+                        self.escalated_session_abox.insert(ax.clone(), cnt);
                     }
                 }
             }
@@ -751,6 +1228,44 @@ impl HybridReasoner {
 }
 
 // =========================================================== Internal Helpers
+
+struct LocalComponent {
+    members: Vec<IndividualName>,
+    has_direct_dl: bool,
+    sig_c: BTreeSet<ConceptName>,
+    sig_r: BTreeSet<RoleName>,
+}
+
+struct LocalComponents {
+    visited: FxSet<IndividualName>,
+    components: Vec<LocalComponent>,
+}
+
+fn push_connected_abox_neighbors(
+    ax: &Axiom,
+    visited: &mut FxSet<IndividualName>,
+    queue: &mut VecDeque<IndividualName>,
+) {
+    match ax {
+        Axiom::ObjectPropertyAssertion(_, a, b)
+        | Axiom::NegativeObjectPropertyAssertion(_, a, b) => {
+            if visited.insert(*a) {
+                queue.push_back(*a);
+            }
+            if visited.insert(*b) {
+                queue.push_back(*b);
+            }
+        }
+        Axiom::SameIndividual(inds) | Axiom::DifferentIndividuals(inds) => {
+            for &ind in inds {
+                if visited.insert(ind) {
+                    queue.push_back(ind);
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 fn hierarchy_transitive_supers(hier: &ClassHierarchy) -> FxMap<ConceptName, FxSet<ConceptName>> {
     let mut adj: FxMap<ConceptName, Vec<ConceptName>> = FxMap::default();
@@ -1015,7 +1530,8 @@ mod tests {
         );
 
         // Incremental edit 2: mutate an RL-pure sensor to ALSO become a CriticalPatient ->
-        // automatically detects DL coupling and escalates ONLY that component!
+        // automatically detects DL coupling and escalates ONLY that component INCREMENTALLY
+        // (zero full escalated-session rebuild)!
         let d_esc = hybrid
             .apply_abox_delta(
                 &[Axiom::ClassAssertion(Concept::named(critical), sensors[10])],
@@ -1024,6 +1540,7 @@ mod tests {
             .unwrap();
         assert!(!d_esc.pure_rl_fast_path);
         assert!(d_esc.escalated_session_updated);
+        assert!(!d_esc.escalated_session_rebuilt);
         assert!(
             hybrid
                 .is_instance_of(sensors[10], &Concept::named(has_care_team))
@@ -1071,5 +1588,258 @@ mod tests {
         );
         assert!(hybrid.is_instance_of(y, &Concept::named(m)).unwrap());
         assert!(!hybrid.is_instance_of(x, &Concept::named(m)).unwrap());
+    }
+
+    #[test]
+    fn hybrid_incremental_escalation_deescalation_and_dl_abox_zero_rebuild() {
+        let mut ont = Ontology::new();
+        let a = ont.interner_mut().intern_concept("http://ex.org/A");
+        let b = ont.interner_mut().intern_concept("http://ex.org/B");
+        let c = ont.interner_mut().intern_concept("http://ex.org/C");
+        let d = ont.interner_mut().intern_concept("http://ex.org/D");
+        let m = ont.interner_mut().intern_concept("http://ex.org/M");
+        let p = ont.interner_mut().intern_concept("http://ex.org/Pure");
+        let r = ont.interner_mut().intern_role("http://ex.org/r");
+        let link = ont.interner_mut().intern_role("http://ex.org/link");
+
+        let x = ont.interner_mut().intern_individual("http://ex.org/x");
+        let y = ont.interner_mut().intern_individual("http://ex.org/y");
+        let z = ont.interner_mut().intern_individual("http://ex.org/z");
+        let w = ont.interner_mut().intern_individual("http://ex.org/w");
+
+        ont.extend_axioms([
+            // Conjunctive existential DL residue: `A ⊓ ∃r.B ⊑ C ⊔ D`, `C ⊑ M`, `D ⊑ M`
+            Axiom::SubClassOf(
+                Concept::and(vec![
+                    Concept::named(a),
+                    Concept::exists(Role::Atomic(r), Concept::named(b)),
+                ]),
+                Concept::or(vec![Concept::named(c), Concept::named(d)]),
+            ),
+            Axiom::SubClassOf(Concept::named(c), Concept::named(m)),
+            Axiom::SubClassOf(Concept::named(d), Concept::named(m)),
+            // Initially: x --r--> y with A(x) only (RL-pure!), z and w isolated Pure
+            Axiom::ClassAssertion(Concept::named(a), x),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(r), x, y),
+            Axiom::ClassAssertion(Concept::named(p), z),
+            Axiom::ClassAssertion(Concept::named(p), w),
+        ]);
+
+        let mut hybrid = HybridReasoner::from_ontology(ont.clone()).unwrap();
+        assert!(hybrid.is_rl_pure_individual(x));
+        assert!(hybrid.is_rl_pure_individual(y));
+        assert_eq!(hybrid.stats().escalated_individuals, 0);
+
+        // 1. Add B(y): crosses edge r(x, y) to trigger `A ⊓ ∃r.B ⊑ C ⊔ D`!
+        //    Local component BFS MUST see {x, y} together and escalate incrementally (zero rebuild)!
+        let add_by = Axiom::ClassAssertion(Concept::named(b), y);
+        let out1 = hybrid.apply_abox_delta(&[add_by.clone()], &[]).unwrap();
+        assert!(!out1.pure_rl_fast_path);
+        assert!(out1.escalated_session_updated);
+        assert!(!out1.escalated_session_rebuilt);
+        assert!(!hybrid.is_rl_pure_individual(x));
+        assert!(!hybrid.is_rl_pure_individual(y));
+        assert!(hybrid.is_rl_pure_individual(z));
+        assert!(hybrid.is_instance_of(x, &Concept::named(m)).unwrap());
+
+        // 2. Add a bridge link `link(y, z)` + an unrelated RL-pure edit on `w` in the SAME batch!
+        let bridge = Axiom::ObjectPropertyAssertion(Role::Atomic(link), y, z);
+        let pure_w = Axiom::ClassAssertion(Concept::named(a), w);
+        let out2 = hybrid
+            .apply_abox_delta(&[bridge.clone(), pure_w], &[])
+            .unwrap();
+        assert!(!out2.pure_rl_fast_path);
+        assert!(out2.escalated_session_updated);
+        assert!(!out2.escalated_session_rebuilt);
+        assert!(!hybrid.is_rl_pure_individual(z));
+        assert!(hybrid.is_rl_pure_individual(w)); // w stays strictly RL-pure!
+
+        // 3. Remove bridge link `link(y, z)`: z MUST de-escalate back to RL-pure incrementally!
+        let out3 = hybrid.apply_abox_delta(&[], &[bridge]).unwrap();
+        assert!(!out3.pure_rl_fast_path);
+        assert!(out3.escalated_session_updated);
+        assert!(!out3.escalated_session_rebuilt);
+        assert!(hybrid.is_rl_pure_individual(z));
+        assert!(!hybrid.is_rl_pure_individual(x));
+
+        // 4. Add a non-RL DL ABox assertion `(C ⊔ D)(z)` incrementally (zero rebuild!)
+        let dl_ax = Axiom::ClassAssertion(
+            Concept::or(vec![Concept::named(c), Concept::named(d)]),
+            z,
+        );
+        let out4 = hybrid.apply_abox_delta(&[dl_ax.clone()], &[]).unwrap();
+        assert!(!out4.pure_rl_fast_path);
+        assert!(out4.escalated_session_updated);
+        assert!(!out4.escalated_session_rebuilt);
+        assert!(!hybrid.is_rl_pure_individual(z));
+        assert!(hybrid.is_instance_of(z, &Concept::named(m)).unwrap());
+
+        // 5. Remove `(C ⊔ D)(z)` AND `B(y)`: ALL components de-escalate back to 0 escalated!
+        let out5 = hybrid.apply_abox_delta(&[], &[dl_ax, add_by]).unwrap();
+        assert!(!out5.pure_rl_fast_path);
+        assert!(out5.escalated_session_updated);
+        assert!(!out5.escalated_session_rebuilt);
+        assert_eq!(hybrid.stats().escalated_individuals, 0);
+        assert!(!hybrid.is_instance_of(x, &Concept::named(m)).unwrap());
+        assert!(!hybrid.is_instance_of(z, &Concept::named(m)).unwrap());
+    }
+
+    #[test]
+    fn hybrid_global_escalation_deltas_are_incremental_without_rebuild() {
+        let mut ont = Ontology::new();
+        let c = ont.interner_mut().intern_concept("http://ex.org/C");
+        let d = ont.interner_mut().intern_concept("http://ex.org/D");
+        let r = ont.interner_mut().intern_role("http://ex.org/r");
+        let x = ont.interner_mut().intern_individual("http://ex.org/x");
+        let y = ont.interner_mut().intern_individual("http://ex.org/y");
+
+        // `⊤ ⊑ ∃r.C` forces `global_escalation == true`
+        ont.extend_axioms([
+            Axiom::SubClassOf(
+                Concept::Top,
+                Concept::exists(Role::Atomic(r), Concept::named(c)),
+            ),
+            Axiom::SubClassOf(
+                Concept::exists(Role::Atomic(r), Concept::named(c)),
+                Concept::named(d),
+            ),
+            Axiom::ClassAssertion(Concept::named(c), x),
+        ]);
+
+        let mut hybrid = HybridReasoner::from_ontology(ont.clone()).unwrap();
+        assert!(hybrid.stats().global_escalation);
+        assert!(hybrid.is_instance_of(x, &Concept::named(d)).unwrap());
+
+        let ax = Axiom::ClassAssertion(Concept::named(c), y);
+        let out = hybrid.apply_abox_delta(&[ax.clone()], &[]).unwrap();
+        assert!(!out.pure_rl_fast_path);
+        assert!(out.escalated_session_updated);
+        assert!(!out.escalated_session_rebuilt);
+
+        ont.add_axiom(ax);
+        let oracle = ReasonerSession::from_ontology(ont).unwrap();
+        assert_eq!(
+            hybrid.realize().unwrap().assertions,
+            oracle.realize().unwrap().assertions
+        );
+    }
+
+    #[test]
+    fn hybrid_randomized_delta_differential_parity_against_monolithic_oracle() {
+        let mut tbox = Ontology::new();
+        let a = tbox.interner_mut().intern_concept("http://ex.org/A");
+        let b = tbox.interner_mut().intern_concept("http://ex.org/B");
+        let c = tbox.interner_mut().intern_concept("http://ex.org/C");
+        let d = tbox.interner_mut().intern_concept("http://ex.org/D");
+        let m = tbox.interner_mut().intern_concept("http://ex.org/M");
+        let bad = tbox.interner_mut().intern_concept("http://ex.org/Bad");
+        let r = tbox.interner_mut().intern_role("http://ex.org/r");
+        let s = tbox.interner_mut().intern_role("http://ex.org/s");
+
+        let inds: Vec<IndividualName> = (0..10)
+            .map(|i| tbox.interner_mut().intern_individual(&format!("http://ex.org/i{i}")))
+            .collect();
+
+        tbox.extend_axioms([
+            Axiom::SubClassOf(Concept::named(a), Concept::named(b)),
+            Axiom::TransitiveObjectProperty(Role::Atomic(r)),
+            Axiom::SubClassOf(Concept::named(c), Concept::named(m)),
+            Axiom::SubClassOf(Concept::named(d), Concept::named(m)),
+            Axiom::DisjointClasses(vec![Concept::named(m), Concept::named(bad)]),
+            // Non-RL DL axiom: `B ⊓ ∃s.A ⊑ C ⊔ D`
+            Axiom::SubClassOf(
+                Concept::and(vec![
+                    Concept::named(b),
+                    Concept::exists(Role::Atomic(s), Concept::named(a)),
+                ]),
+                Concept::or(vec![Concept::named(c), Concept::named(d)]),
+            ),
+        ]);
+
+        let mut active_abox: Vec<Axiom> = vec![
+            Axiom::ClassAssertion(Concept::named(a), inds[0]),
+            Axiom::ClassAssertion(Concept::named(b), inds[1]),
+        ];
+        let mut init_ont = tbox.clone();
+        init_ont.extend_axioms(active_abox.iter().cloned());
+        let mut hybrid = HybridReasoner::from_ontology(init_ont).unwrap();
+
+        let pool: Vec<Axiom> = vec![
+            Axiom::ClassAssertion(Concept::named(a), inds[0]),
+            Axiom::ClassAssertion(Concept::named(a), inds[2]),
+            Axiom::ClassAssertion(Concept::named(b), inds[3]),
+            Axiom::ClassAssertion(Concept::named(bad), inds[1]),
+            Axiom::ClassAssertion(Concept::named(bad), inds[3]),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(s), inds[1], inds[0]),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(s), inds[3], inds[2]),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(r), inds[0], inds[4]),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(r), inds[4], inds[5]),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(r), inds[5], inds[6]),
+            Axiom::SameIndividual(vec![inds[6], inds[7]]),
+            Axiom::SameIndividual(vec![inds[2], inds[8]]),
+            Axiom::ClassAssertion(
+                Concept::or(vec![Concept::named(c), Concept::named(d)]),
+                inds[9],
+            ),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(r), inds[8], inds[9]),
+        ];
+
+        // Deterministic xorshift64 sequence of 30 mixed add/remove steps.
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        for step in 0..30 {
+            let mut adds = Vec::new();
+            let mut removes = Vec::new();
+            for _ in 0..2 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let idx = (rng as usize) % pool.len();
+                let ax = pool[idx].clone();
+                if let Some(pos) = active_abox.iter().position(|x| x == &ax) {
+                    active_abox.swap_remove(pos);
+                    removes.push(ax);
+                } else {
+                    active_abox.push(ax.clone());
+                    adds.push(ax);
+                }
+            }
+
+            let out = hybrid.apply_abox_delta(&adds, &removes).unwrap();
+            assert!(
+                !out.escalated_session_rebuilt,
+                "step {step} unexpectedly rebuilt escalated session"
+            );
+
+            let mut oracle_ont = tbox.clone();
+            oracle_ont.extend_axioms(active_abox.iter().cloned());
+            let fresh_hybrid = HybridReasoner::from_ontology(oracle_ont.clone()).unwrap();
+            let mono = ReasonerSession::from_ontology(oracle_ont).unwrap();
+
+            assert_eq!(
+                hybrid.check_consistency(),
+                mono.check_consistency(),
+                "consistency mismatch at step {step}"
+            );
+            assert_eq!(
+                hybrid.stats().escalated_individuals,
+                fresh_hybrid.stats().escalated_individuals,
+                "escalated_individuals count mismatch at step {step}"
+            );
+            assert_eq!(
+                hybrid.stats().escalated_components,
+                fresh_hybrid.stats().escalated_components,
+                "escalated_components count mismatch at step {step}"
+            );
+            assert_eq!(
+                hybrid.stats().total_components,
+                fresh_hybrid.stats().total_components,
+                "total_components count mismatch at step {step}"
+            );
+            assert_eq!(
+                hybrid.realize().unwrap().assertions,
+                mono.realize().unwrap().assertions,
+                "realization mismatch at step {step}"
+            );
+        }
     }
 }

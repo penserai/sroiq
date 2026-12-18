@@ -407,6 +407,37 @@ impl<'a> CqExecutor<'a> {
         path: &SparqlPropertyPath,
     ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
         check_cancelled(self.token)?;
+        // Zero-copy Phase 2 CSR fast path for property path traversal over `RlProgram`
+        // (avoids cloning `BTreeSet`s on every BFS hop).
+        if let Some(rl) = self.session.rl_program_if_exact(Some(self.token))?
+            && !rl.is_inconsistent()
+        {
+            let interner = self.session.compiled().source_ontology.interner();
+            let start_rep = rl.canonical_individual(start).as_u32();
+            let reached_reps = eval_path_csr_reps(rl, interner, start_rep, path, self.token)?;
+            let has_equiv = !rl.is_equiv_empty();
+            let mut out = BTreeSet::new();
+            for rep_raw in reached_reps {
+                let rep = IndividualName::from_raw(rep_raw);
+                if has_equiv {
+                    for m in rl.equiv_named_members(rep) {
+                        out.insert(m);
+                    }
+                } else if interner.is_named_individual(rep) {
+                    out.insert(rep);
+                }
+            }
+            return Ok(out);
+        }
+        self.eval_path_from_general(start, path)
+    }
+
+    fn eval_path_from_general(
+        &mut self,
+        start: IndividualName,
+        path: &SparqlPropertyPath,
+    ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
+        check_cancelled(self.token)?;
         match path {
             SparqlPropertyPath::Role(r) => self.get_object_values(start, *r),
             SparqlPropertyPath::Inverse(inner) => match inner.as_ref() {
@@ -423,37 +454,37 @@ impl<'a> CqExecutor<'a> {
                     }
                     Ok(out)
                 }
-                other => self.eval_path_from(start, &other.invert()),
+                other => self.eval_path_from_general(start, &other.invert()),
             },
             SparqlPropertyPath::Sequence(a, b) => {
-                let mids = self.eval_path_from(start, a)?;
+                let mids = self.eval_path_from_general(start, a)?;
                 let mut out = BTreeSet::new();
                 for mid in mids {
-                    out.extend(self.eval_path_from(mid, b)?);
+                    out.extend(self.eval_path_from_general(mid, b)?);
                 }
                 Ok(out)
             }
             SparqlPropertyPath::Alternative(a, b) => {
-                let mut out = self.eval_path_from(start, a)?;
-                out.extend(self.eval_path_from(start, b)?);
+                let mut out = self.eval_path_from_general(start, a)?;
+                out.extend(self.eval_path_from_general(start, b)?);
                 Ok(out)
             }
             SparqlPropertyPath::ZeroOrOne(inner) => {
-                let mut out = self.eval_path_from(start, inner)?;
+                let mut out = self.eval_path_from_general(start, inner)?;
                 out.insert(start);
                 Ok(out)
             }
             SparqlPropertyPath::OneOrMore(inner) => {
                 let mut reached = BTreeSet::new();
                 let mut queue = VecDeque::new();
-                for next in self.eval_path_from(start, inner)? {
+                for next in self.eval_path_from_general(start, inner)? {
                     if reached.insert(next) {
                         queue.push_back(next);
                     }
                 }
                 while let Some(cur) = queue.pop_front() {
                     check_cancelled(self.token)?;
-                    for next in self.eval_path_from(cur, inner)? {
+                    for next in self.eval_path_from_general(cur, inner)? {
                         if reached.insert(next) {
                             queue.push_back(next);
                         }
@@ -468,7 +499,7 @@ impl<'a> CqExecutor<'a> {
                 queue.push_back(start);
                 while let Some(cur) = queue.pop_front() {
                     check_cancelled(self.token)?;
-                    for next in self.eval_path_from(cur, inner)? {
+                    for next in self.eval_path_from_general(cur, inner)? {
                         if reached.insert(next) {
                             queue.push_back(next);
                         }
@@ -621,6 +652,21 @@ impl<'a> CqExecutor<'a> {
                 ) else {
                     return Ok(None);
                 };
+                // Bidirectional zero-copy CSR reachability fast path for bound-bound
+                // `p+` / `p*` paths over RL-exact graphs!
+                if matches!(
+                    path,
+                    SparqlPropertyPath::OneOrMore(_) | SparqlPropertyPath::ZeroOrMore(_)
+                ) && let Some(rl) = self.session.rl_program_if_exact(Some(self.token))?
+                    && !rl.is_inconsistent()
+                {
+                    let interner = self.session.compiled().source_ontology.interner();
+                    let s_rep = rl.canonical_individual(s).as_u32();
+                    let o_rep = rl.canonical_individual(o).as_u32();
+                    let reached =
+                        check_path_csr_bidirectional(rl, interner, s_rep, o_rep, path, self.token)?;
+                    return Ok(Some(reached));
+                }
                 let p = path.clone();
                 let vals = self.get_path_values(s, &p)?;
                 Ok(Some(vals.contains(&o)))
@@ -1198,8 +1244,24 @@ impl ReasonerSession {
             return Ok(vec![BTreeMap::new()]);
         }
 
+        // Zero-copy Phase 2 CSR fast path for ALL pure-individual RL BGPs
+        // (both acyclic star/chain/single-atom queries AND cyclic triangles/cliques,
+        // with exact `owl:sameAs` canonical expansion).
+        if let Some(rows) = super::wcoj::try_evaluate_rl_csr(
+            self,
+            &query.atoms,
+            &distinguished,
+            stop_after_first,
+            token,
+        )? {
+            return Ok(rows
+                .into_iter()
+                .map(|row| row.into_iter().collect())
+                .collect());
+        }
+
         // Dispatch cyclic pure-individual BGPs (e.g. triangles, LUBM-Q9,
-        // cliques) to Worst-Case Optimal Leapfrog Triejoin over RoleQueryIndex.
+        // cliques) on non-RL ontologies to Worst-Case Optimal Leapfrog Triejoin.
         if super::wcoj::is_cyclic_wcoj_eligible(&query.atoms) {
             let rows = super::wcoj::evaluate_wcoj(
                 self,
@@ -1402,6 +1464,46 @@ pub enum QueryFilter {
     Or(Box<QueryFilter>, Box<QueryFilter>),
     /// Logical negation (`!`).
     Not(Box<QueryFilter>),
+    /// Correlated pattern existence check (`FILTER EXISTS { ... }`;
+    /// `FILTER NOT EXISTS { ... }` lowers to `Not(Exists(...))`).
+    Exists(Box<GraphPattern>),
+}
+
+/// Term inside a SPARQL `CONSTRUCT` triple template.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ConstructTerm {
+    /// Query variable resolved from each solution row.
+    Var(QueryVar),
+    /// Constant IRI string.
+    Iri(String),
+    /// Constant RDF literal.
+    Literal(Literal),
+}
+
+/// One triple template inside a SPARQL `CONSTRUCT { ... }` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructTripleTemplate {
+    pub subject: ConstructTerm,
+    pub predicate: ConstructTerm,
+    pub object: ConstructTerm,
+}
+
+/// Concrete RDF triple emitted by [`ReasonerSession::query_sparql_construct`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConstructTriple {
+    /// Subject IRI.
+    pub subject: String,
+    /// Predicate IRI.
+    pub predicate: String,
+    /// Object IRI or literal value.
+    pub object: ConstructObject,
+}
+
+/// Object term of an emitted [`ConstructTriple`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ConstructObject {
+    Iri(String),
+    Literal(Literal),
 }
 
 /// Sort key for `ORDER BY` solution modifiers.
@@ -1753,7 +1855,243 @@ fn eval_filter(
         QueryFilter::And(a, b) => eval_filter(a, row, interner) && eval_filter(b, row, interner),
         QueryFilter::Or(a, b) => eval_filter(a, row, interner) || eval_filter(b, row, interner),
         QueryFilter::Not(inner) => !eval_filter(inner, row, interner),
+        QueryFilter::Exists(_) => false,
     }
+}
+
+/// Session-aware filter evaluation supporting correlated `FILTER EXISTS { ... }`
+/// and `FILTER NOT EXISTS { ... }` patterns.
+fn eval_filter_with_session(
+    filter: &QueryFilter,
+    row: &BTreeMap<QueryVar, QueryValue>,
+    session: &ReasonerSession,
+    token: &CancellationToken,
+) -> Result<bool, ReasonerError> {
+    check_cancelled(token)?;
+    let interner = session.compiled().source_ontology.interner();
+    match filter {
+        QueryFilter::And(a, b) => {
+            Ok(eval_filter_with_session(a, row, session, token)?
+                && eval_filter_with_session(b, row, session, token)?)
+        }
+        QueryFilter::Or(a, b) => {
+            Ok(eval_filter_with_session(a, row, session, token)?
+                || eval_filter_with_session(b, row, session, token)?)
+        }
+        QueryFilter::Not(inner) => Ok(!eval_filter_with_session(inner, row, session, token)?),
+        QueryFilter::Exists(sub_pat) => {
+            let Some(substituted) = substitute_pattern(sub_pat, row) else {
+                return Ok(false);
+            };
+            let rows = session.eval_graph_pattern_with_outer(&substituted, Some(row), token)?;
+            Ok(!rows.is_empty())
+        }
+        other => Ok(eval_filter(other, row, interner)),
+    }
+}
+
+/// Zero-copy Phase 2 CSR single-step neighbors for a [`SparqlPropertyPath`]
+/// over canonical representative `u32` IDs.
+fn eval_path_csr_reps(
+    rl: &crate::rl::RlProgram,
+    interner: &sroiq_syntax::Interner,
+    start: u32,
+    path: &SparqlPropertyPath,
+    token: &CancellationToken,
+) -> Result<FxSet<u32>, ReasonerError> {
+    check_cancelled(token)?;
+    match path {
+        SparqlPropertyPath::Role(r) => {
+            let mut out = FxSet::default();
+            match *r {
+                Role::Atomic(rn) => {
+                    if let Some(store) = rl.role_store().role(rn) {
+                        for &nb in store.targets_cow(start).as_ref() {
+                            out.insert(nb);
+                        }
+                    }
+                }
+                Role::Inverse(rn) => {
+                    if let Some(store) = rl.role_store().role(rn) {
+                        for &nb in store.sources_cow(start).as_ref() {
+                            out.insert(nb);
+                        }
+                    }
+                }
+                Role::Top => {
+                    for raw in 0..interner.individual_count() as u32 {
+                        let ind = IndividualName::from_raw(raw);
+                        if interner.is_named_individual(ind) {
+                            out.insert(rl.canonical_individual(ind).as_u32());
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        SparqlPropertyPath::Inverse(inner) => match inner.as_ref() {
+            SparqlPropertyPath::NegatedPropertySet(excluded) => {
+                let excl: FxSet<RoleName> = excluded.iter().copied().collect();
+                let mut out = FxSet::default();
+                for raw in 0..interner.role_count() {
+                    let rn = RoleName::from_raw(raw as u32);
+                    if interner.is_public_role(rn)
+                        && !excl.contains(&rn)
+                        && let Some(store) = rl.role_store().role(rn)
+                    {
+                        for &nb in store.sources_cow(start).as_ref() {
+                            out.insert(nb);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            other => eval_path_csr_reps(rl, interner, start, &other.invert(), token),
+        },
+        SparqlPropertyPath::Sequence(a, b) => {
+            let mids = eval_path_csr_reps(rl, interner, start, a, token)?;
+            let mut out = FxSet::default();
+            for mid in mids {
+                out.extend(eval_path_csr_reps(rl, interner, mid, b, token)?);
+            }
+            Ok(out)
+        }
+        SparqlPropertyPath::Alternative(a, b) => {
+            let mut out = eval_path_csr_reps(rl, interner, start, a, token)?;
+            out.extend(eval_path_csr_reps(rl, interner, start, b, token)?);
+            Ok(out)
+        }
+        SparqlPropertyPath::ZeroOrOne(inner) => {
+            let mut out = eval_path_csr_reps(rl, interner, start, inner, token)?;
+            out.insert(start);
+            Ok(out)
+        }
+        SparqlPropertyPath::OneOrMore(inner) => {
+            let mut reached = FxSet::default();
+            let mut queue = VecDeque::new();
+            for next in eval_path_csr_reps(rl, interner, start, inner, token)? {
+                if reached.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+            while let Some(cur) = queue.pop_front() {
+                check_cancelled(token)?;
+                for next in eval_path_csr_reps(rl, interner, cur, inner, token)? {
+                    if reached.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+            Ok(reached)
+        }
+        SparqlPropertyPath::ZeroOrMore(inner) => {
+            let mut reached = FxSet::default();
+            let mut queue = VecDeque::new();
+            reached.insert(start);
+            queue.push_back(start);
+            while let Some(cur) = queue.pop_front() {
+                check_cancelled(token)?;
+                for next in eval_path_csr_reps(rl, interner, cur, inner, token)? {
+                    if reached.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+            Ok(reached)
+        }
+        SparqlPropertyPath::NegatedPropertySet(excluded) => {
+            let excl: FxSet<RoleName> = excluded.iter().copied().collect();
+            let mut out = FxSet::default();
+            for raw in 0..interner.role_count() {
+                let rn = RoleName::from_raw(raw as u32);
+                if interner.is_public_role(rn)
+                    && !excl.contains(&rn)
+                    && let Some(store) = rl.role_store().role(rn)
+                {
+                    for &nb in store.targets_cow(start).as_ref() {
+                        out.insert(nb);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Bidirectional zero-copy CSR BFS for bound-bound `p+` and `p*` reachability.
+fn check_path_csr_bidirectional(
+    rl: &crate::rl::RlProgram,
+    interner: &sroiq_syntax::Interner,
+    start: u32,
+    target: u32,
+    path: &SparqlPropertyPath,
+    token: &CancellationToken,
+) -> Result<bool, ReasonerError> {
+    let (inner, allow_zero) = match path {
+        SparqlPropertyPath::ZeroOrMore(inner) => (inner.as_ref(), true),
+        SparqlPropertyPath::OneOrMore(inner) => (inner.as_ref(), false),
+        other => {
+            return Ok(eval_path_csr_reps(rl, interner, start, other, token)?.contains(&target));
+        }
+    };
+    if allow_zero && start == target {
+        return Ok(true);
+    }
+
+    let inv_inner = inner.invert();
+    let mut fwd_visited: FxSet<u32> = FxSet::default();
+    let mut bwd_visited: FxSet<u32> = FxSet::default();
+    let mut fwd_frontier: Vec<u32> = Vec::new();
+    let mut bwd_frontier: Vec<u32> = Vec::new();
+
+    // For `OneOrMore`, require at least 1 forward step before intersecting with `target`.
+    for next in eval_path_csr_reps(rl, interner, start, inner, token)? {
+        if next == target {
+            return Ok(true);
+        }
+        if fwd_visited.insert(next) {
+            fwd_frontier.push(next);
+        }
+    }
+    if fwd_frontier.is_empty() {
+        return Ok(false);
+    }
+    bwd_visited.insert(target);
+    bwd_frontier.push(target);
+
+    while !fwd_frontier.is_empty() && !bwd_frontier.is_empty() {
+        check_cancelled(token)?;
+        if fwd_frontier.len() <= bwd_frontier.len() {
+            let mut next_frontier = Vec::new();
+            for cur in fwd_frontier {
+                check_cancelled(token)?;
+                for nb in eval_path_csr_reps(rl, interner, cur, inner, token)? {
+                    if bwd_visited.contains(&nb) {
+                        return Ok(true);
+                    }
+                    if fwd_visited.insert(nb) {
+                        next_frontier.push(nb);
+                    }
+                }
+            }
+            fwd_frontier = next_frontier;
+        } else {
+            let mut next_frontier = Vec::new();
+            for cur in bwd_frontier {
+                check_cancelled(token)?;
+                for nb in eval_path_csr_reps(rl, interner, cur, &inv_inner, token)? {
+                    if fwd_visited.contains(&nb) {
+                        return Ok(true);
+                    }
+                    if bwd_visited.insert(nb) {
+                        next_frontier.push(nb);
+                    }
+                }
+            }
+            bwd_frontier = next_frontier;
+        }
+    }
+    Ok(false)
 }
 
 fn collect_atom_vars(atoms: &[QueryAtom]) -> Vec<QueryVar> {
@@ -2477,9 +2815,79 @@ impl ReasonerSession {
         self.execute_sparql_query_with_cancel(&parsed, token)
     }
 
+    /// Parse and execute a SPARQL-OWL 2 DL `CONSTRUCT` query string, returning
+    /// the deterministic deduplicated set of instantiated RDF triples.
+    pub fn query_sparql_construct(
+        &self,
+        sparql: &str,
+    ) -> Result<Vec<ConstructTriple>, ReasonerError> {
+        self.query_sparql_construct_with_cancel(sparql, &CancellationToken::new())
+    }
+
+    /// Cooperative-cancellation variant of [`ReasonerSession::query_sparql_construct`].
+    pub fn query_sparql_construct_with_cancel(
+        &self,
+        sparql: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<ConstructTriple>, ReasonerError> {
+        check_cancelled(token)?;
+        let interner = self.compiled().source_ontology.interner();
+        let (template, select_query) = super::sparql::parse_sparql_construct(sparql, interner)?;
+        let rows = match self.execute_sparql_query_with_cancel(&select_query, token)? {
+            SparqlResult::Solutions { rows, .. } => rows,
+            SparqlResult::Boolean(true) => vec![BTreeMap::new()],
+            SparqlResult::Boolean(false) => Vec::new(),
+        };
+        let mut seen: FxSet<ConstructTriple> = FxSet::default();
+        let mut triples: Vec<ConstructTriple> = Vec::new();
+        for row in &rows {
+            check_cancelled(token)?;
+            for tmpl in &template {
+                let Some(subj) = resolve_construct_iri(&tmpl.subject, row, interner) else {
+                    continue;
+                };
+                let Some(pred) = resolve_construct_iri(&tmpl.predicate, row, interner) else {
+                    continue;
+                };
+                let Some(obj) = resolve_construct_object(&tmpl.object, row, interner) else {
+                    continue;
+                };
+                let triple = ConstructTriple {
+                    subject: subj,
+                    predicate: pred,
+                    object: obj,
+                };
+                if seen.insert(triple.clone()) {
+                    triples.push(triple);
+                }
+            }
+        }
+        triples.sort_by(|a, b| {
+            a.subject
+                .cmp(&b.subject)
+                .then_with(|| a.predicate.cmp(&b.predicate))
+                .then_with(|| match (&a.object, &b.object) {
+                    (ConstructObject::Iri(x), ConstructObject::Iri(y)) => x.cmp(y),
+                    (ConstructObject::Iri(_), ConstructObject::Literal(_)) => Ordering::Less,
+                    (ConstructObject::Literal(_), ConstructObject::Iri(_)) => Ordering::Greater,
+                    (ConstructObject::Literal(x), ConstructObject::Literal(y)) => cmp_literal(x, y),
+                })
+        });
+        Ok(triples)
+    }
+
     fn eval_graph_pattern(
         &self,
         pattern: &GraphPattern,
+        token: &CancellationToken,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        self.eval_graph_pattern_with_outer(pattern, None, token)
+    }
+
+    fn eval_graph_pattern_with_outer(
+        &self,
+        pattern: &GraphPattern,
+        outer_row: Option<&BTreeMap<QueryVar, QueryValue>>,
         token: &CancellationToken,
     ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
         check_cancelled(token)?;
@@ -2491,7 +2899,20 @@ impl ReasonerSession {
                 self.answer_conjunctive_query_with_cancel(&cq, token)
             }
             GraphPattern::Join(left, right) => {
-                let left_rows = self.eval_graph_pattern(left, token)?;
+                let left_rows = self.eval_graph_pattern_with_outer(left, outer_row, token)?;
+                if left_rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // Hash Join fast path: when `right` is self-contained (no correlated
+                // `FILTER`/`BIND`/`EXISTS` referencing left-only variables), evaluate
+                // `right` ONCE and join in `O(|L| + |R| + |out|)` via key hashing!
+                if outer_row.is_none() && pattern_is_self_contained(right) {
+                    let right_rows = self.eval_graph_pattern_with_outer(right, None, token)?;
+                    if right_rows.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    return hash_inner_join(&left_rows, &right_rows, token);
+                }
                 if left_rows.len() >= 64 && rayon::current_num_threads() > 1 {
                     let batches: Result<Vec<Vec<BTreeMap<QueryVar, QueryValue>>>, ReasonerError> =
                         left_rows
@@ -2502,7 +2923,11 @@ impl ReasonerSession {
                                 let Some(sub_right) = substitute_pattern(right, lrow) else {
                                     return Ok(local);
                                 };
-                                let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                                let right_rows = self.eval_graph_pattern_with_outer(
+                                    &sub_right,
+                                    outer_row,
+                                    token,
+                                )?;
                                 for rrow in &right_rows {
                                     if let Some(merged) = merge_compatible(lrow, rrow) {
                                         local.push(merged);
@@ -2523,7 +2948,8 @@ impl ReasonerSession {
                     let Some(sub_right) = substitute_pattern(right, lrow) else {
                         continue;
                     };
-                    let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                    let right_rows =
+                        self.eval_graph_pattern_with_outer(&sub_right, outer_row, token)?;
                     for rrow in &right_rows {
                         if let Some(merged) = merge_compatible(lrow, rrow) {
                             out.push(merged);
@@ -2537,7 +2963,24 @@ impl ReasonerSession {
                 right,
                 filter,
             } => {
-                let left_rows = self.eval_graph_pattern(left, token)?;
+                let left_rows = self.eval_graph_pattern_with_outer(left, outer_row, token)?;
+                if left_rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // Hash LeftJoin fast path: evaluate independent `right` ONCE and probe
+                // in `O(|L| + |R| + |out|)`!
+                if outer_row.is_none() && pattern_is_self_contained(right) {
+                    let right_rows = self.eval_graph_pattern_with_outer(right, None, token)?;
+                    if right_rows.is_empty() {
+                        return Ok(left_rows);
+                    }
+                    return self.hash_left_join(
+                        &left_rows,
+                        &right_rows,
+                        filter.as_ref(),
+                        token,
+                    );
+                }
                 if left_rows.len() >= 64 && rayon::current_num_threads() > 1 {
                     let batches: Result<Vec<Vec<BTreeMap<QueryVar, QueryValue>>>, ReasonerError> =
                         left_rows
@@ -2547,12 +2990,23 @@ impl ReasonerSession {
                                 let mut local = Vec::new();
                                 let mut matched_any = false;
                                 if let Some(sub_right) = substitute_pattern(right, lrow) {
-                                    let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                                    let right_rows = self.eval_graph_pattern_with_outer(
+                                        &sub_right,
+                                        outer_row,
+                                        token,
+                                    )?;
                                     for rrow in &right_rows {
                                         if let Some(merged) = merge_compatible(lrow, rrow) {
-                                            let passes = filter
-                                                .as_ref()
-                                                .is_none_or(|f| eval_filter(f, &merged, interner));
+                                            let passes = match filter {
+                                                None => true,
+                                                Some(f) => {
+                                                    let eval_row =
+                                                        with_outer_fallback(&merged, outer_row);
+                                                    eval_filter_with_session(
+                                                        f, &eval_row, self, token,
+                                                    )?
+                                                }
+                                            };
                                             if passes {
                                                 local.push(merged);
                                                 matched_any = true;
@@ -2577,12 +3031,17 @@ impl ReasonerSession {
                     check_cancelled(token)?;
                     let mut matched_any = false;
                     if let Some(sub_right) = substitute_pattern(right, lrow) {
-                        let right_rows = self.eval_graph_pattern(&sub_right, token)?;
+                        let right_rows =
+                            self.eval_graph_pattern_with_outer(&sub_right, outer_row, token)?;
                         for rrow in &right_rows {
                             if let Some(merged) = merge_compatible(lrow, rrow) {
-                                let passes = filter
-                                    .as_ref()
-                                    .is_none_or(|f| eval_filter(f, &merged, interner));
+                                let passes = match filter {
+                                    None => true,
+                                    Some(f) => {
+                                        let eval_row = with_outer_fallback(&merged, outer_row);
+                                        eval_filter_with_session(f, &eval_row, self, token)?
+                                    }
+                                };
                                 if passes {
                                     out.push(merged);
                                     matched_any = true;
@@ -2597,33 +3056,27 @@ impl ReasonerSession {
                 Ok(out)
             }
             GraphPattern::Minus { left, right } => {
-                // W3C SPARQL 1.1 §8.2 exact `MINUS` semantics:
+                // W3C SPARQL 1.1 §8.2 exact `MINUS` semantics via O(|L| + |R|) Hash Anti-Join:
                 // Retain `lrow` iff for every `rrow` in `right`, either
                 // `lrow` and `rrow` are incompatible OR their domains are disjoint.
-                let left_rows = self.eval_graph_pattern(left, token)?;
-                let right_rows = self.eval_graph_pattern(right, token)?;
+                let left_rows = self.eval_graph_pattern_with_outer(left, outer_row, token)?;
+                if left_rows.is_empty() {
+                    return Ok(left_rows);
+                }
+                let right_rows = self.eval_graph_pattern_with_outer(right, outer_row, token)?;
                 if right_rows.is_empty() {
                     return Ok(left_rows);
                 }
-                let mut out = Vec::with_capacity(left_rows.len());
-                for lrow in left_rows {
-                    check_cancelled(token)?;
-                    let subtracted = right_rows.iter().any(|rrow| {
-                        let shares_domain = lrow.keys().any(|k| rrow.contains_key(k));
-                        shares_domain && merge_compatible(&lrow, rrow).is_some()
-                    });
-                    if !subtracted {
-                        out.push(lrow);
-                    }
-                }
-                Ok(out)
+                hash_anti_join_minus(left_rows, &right_rows, token)
             }
             GraphPattern::Union(branches) => {
                 if branches.len() >= 2 && rayon::current_num_threads() > 1 {
                     let parts: Result<Vec<Vec<BTreeMap<QueryVar, QueryValue>>>, ReasonerError> =
                         branches
                             .par_iter()
-                            .map(|branch| self.eval_graph_pattern(branch, token))
+                            .map(|branch| {
+                                self.eval_graph_pattern_with_outer(branch, outer_row, token)
+                            })
                             .collect();
                     let mut out = Vec::new();
                     for part in parts? {
@@ -2634,7 +3087,7 @@ impl ReasonerSession {
                 let mut out = Vec::new();
                 for branch in branches {
                     check_cancelled(token)?;
-                    out.extend(self.eval_graph_pattern(branch, token)?);
+                    out.extend(self.eval_graph_pattern_with_outer(branch, outer_row, token)?);
                 }
                 Ok(out)
             }
@@ -2644,19 +3097,30 @@ impl ReasonerSession {
                 SparqlResult::Boolean(false) => Ok(Vec::new()),
             },
             GraphPattern::Filter { pattern, filter } => {
-                let rows = self.eval_graph_pattern(pattern, token)?;
-                Ok(rows
-                    .into_iter()
-                    .filter(|row| eval_filter(filter, row, interner))
-                    .collect())
+                let rows = self.eval_graph_pattern_with_outer(pattern, outer_row, token)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    check_cancelled(token)?;
+                    let passes = if let Some(outer) = outer_row {
+                        let combined = with_outer_fallback(&row, Some(outer));
+                        eval_filter_with_session(filter, &combined, self, token)?
+                    } else {
+                        eval_filter_with_session(filter, &row, self, token)?
+                    };
+                    if passes {
+                        out.push(row);
+                    }
+                }
+                Ok(out)
             }
             GraphPattern::Values { rows, .. } => Ok(rows.clone()),
             GraphPattern::Extend { pattern, var, expr } => {
-                let rows = self.eval_graph_pattern(pattern, token)?;
+                let rows = self.eval_graph_pattern_with_outer(pattern, outer_row, token)?;
                 let mut out = Vec::with_capacity(rows.len());
                 for mut row in rows {
                     check_cancelled(token)?;
-                    if let Some(val) = eval_value_expr(expr, &row, interner) {
+                    let eval_row = with_outer_fallback(&row, outer_row);
+                    if let Some(val) = eval_value_expr(expr, &eval_row, interner) {
                         if let Some(existing) = row.get(var) {
                             if existing != &val {
                                 continue;
@@ -2674,7 +3138,7 @@ impl ReasonerSession {
                 group_vars,
                 aggregates,
             } => {
-                let rows = self.eval_graph_pattern(pattern, token)?;
+                let rows = self.eval_graph_pattern_with_outer(pattern, outer_row, token)?;
                 let mut groups: BTreeMap<Vec<Option<QueryValue>>, Vec<BTreeMap<QueryVar, QueryValue>>> =
                     BTreeMap::new();
                 for row in rows {
@@ -2706,6 +3170,497 @@ impl ReasonerSession {
                 Ok(out)
             }
         }
+    }
+
+    fn hash_left_join(
+        &self,
+        left_rows: &[BTreeMap<QueryVar, QueryValue>],
+        right_rows: &[BTreeMap<QueryVar, QueryValue>],
+        filter: Option<&QueryFilter>,
+        token: &CancellationToken,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        let keys = shared_always_bound_vars(left_rows, right_rows);
+        if keys.is_empty() {
+            let mut out = Vec::with_capacity(left_rows.len());
+            for lrow in left_rows {
+                check_cancelled(token)?;
+                let mut matched_any = false;
+                for rrow in right_rows {
+                    if let Some(merged) = merge_compatible(lrow, rrow) {
+                        let passes = match filter {
+                            None => true,
+                            Some(f) => eval_filter_with_session(f, &merged, self, token)?,
+                        };
+                        if passes {
+                            out.push(merged);
+                            matched_any = true;
+                        }
+                    }
+                }
+                if !matched_any {
+                    out.push(lrow.clone());
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut index: FxMap<Vec<QueryValue>, Vec<usize>> = FxMap::default();
+        for (ri, rrow) in right_rows.iter().enumerate() {
+            let key: Vec<QueryValue> = keys.iter().map(|v| rrow[v].clone()).collect();
+            index.entry(key).or_default().push(ri);
+        }
+
+        let mut out = Vec::with_capacity(left_rows.len());
+        let mut probe_key = Vec::with_capacity(keys.len());
+        for lrow in left_rows {
+            check_cancelled(token)?;
+            probe_key.clear();
+            for v in &keys {
+                probe_key.push(lrow[v].clone());
+            }
+            let mut matched_any = false;
+            if let Some(bucket) = index.get(&probe_key) {
+                for &ri in bucket {
+                    if let Some(merged) = merge_compatible(lrow, &right_rows[ri]) {
+                        let passes = match filter {
+                            None => true,
+                            Some(f) => eval_filter_with_session(f, &merged, self, token)?,
+                        };
+                        if passes {
+                            out.push(merged);
+                            matched_any = true;
+                        }
+                    }
+                }
+            }
+            if !matched_any {
+                out.push(lrow.clone());
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn with_outer_fallback<'a>(
+    row: &'a BTreeMap<QueryVar, QueryValue>,
+    outer: Option<&'a BTreeMap<QueryVar, QueryValue>>,
+) -> std::borrow::Cow<'a, BTreeMap<QueryVar, QueryValue>> {
+    match outer {
+        None => std::borrow::Cow::Borrowed(row),
+        Some(o) if o.is_empty() => std::borrow::Cow::Borrowed(row),
+        Some(o) => {
+            let mut combined = row.clone();
+            for (&k, v) in o {
+                combined.entry(k).or_insert_with(|| v.clone());
+            }
+            std::borrow::Cow::Owned(combined)
+        }
+    }
+}
+
+fn resolve_construct_iri(
+    term: &ConstructTerm,
+    row: &BTreeMap<QueryVar, QueryValue>,
+    interner: &sroiq_syntax::Interner,
+) -> Option<String> {
+    match term {
+        ConstructTerm::Iri(iri) => Some(iri.clone()),
+        ConstructTerm::Var(v) => match row.get(v) {
+            Some(QueryValue::Individual(ind)) => interner.resolve_individual(*ind).map(str::to_owned),
+            _ => None,
+        },
+        ConstructTerm::Literal(_) => None,
+    }
+}
+
+fn resolve_construct_object(
+    term: &ConstructTerm,
+    row: &BTreeMap<QueryVar, QueryValue>,
+    interner: &sroiq_syntax::Interner,
+) -> Option<ConstructObject> {
+    match term {
+        ConstructTerm::Iri(iri) => Some(ConstructObject::Iri(iri.clone())),
+        ConstructTerm::Literal(lit) => Some(ConstructObject::Literal(lit.clone())),
+        ConstructTerm::Var(v) => match row.get(v) {
+            Some(QueryValue::Individual(ind)) => interner
+                .resolve_individual(*ind)
+                .map(|s| ConstructObject::Iri(s.to_owned())),
+            Some(QueryValue::Literal(lit)) => Some(ConstructObject::Literal(lit.clone())),
+            None => None,
+        },
+    }
+}
+
+/// Compute the deterministic sorted list of variables bound in EVERY row of
+/// both `left_rows` and `right_rows`.
+fn shared_always_bound_vars(
+    left_rows: &[BTreeMap<QueryVar, QueryValue>],
+    right_rows: &[BTreeMap<QueryVar, QueryValue>],
+) -> Vec<QueryVar> {
+    if left_rows.is_empty() || right_rows.is_empty() {
+        return Vec::new();
+    }
+    let mut cands: Vec<QueryVar> = left_rows[0]
+        .keys()
+        .copied()
+        .filter(|v| right_rows[0].contains_key(v))
+        .collect();
+    if cands.is_empty() {
+        return cands;
+    }
+    for row in &left_rows[1..] {
+        cands.retain(|v| row.contains_key(v));
+        if cands.is_empty() {
+            return cands;
+        }
+    }
+    for row in &right_rows[1..] {
+        cands.retain(|v| row.contains_key(v));
+        if cands.is_empty() {
+            return cands;
+        }
+    }
+    cands
+}
+
+/// Deterministic `O(|L| + |R| + |out|)` key-indexed Hash Inner Join.
+fn hash_inner_join(
+    left_rows: &[BTreeMap<QueryVar, QueryValue>],
+    right_rows: &[BTreeMap<QueryVar, QueryValue>],
+    token: &CancellationToken,
+) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+    let keys = shared_always_bound_vars(left_rows, right_rows);
+    if keys.is_empty() {
+        let mut out = Vec::new();
+        for lrow in left_rows {
+            check_cancelled(token)?;
+            for rrow in right_rows {
+                if let Some(merged) = merge_compatible(lrow, rrow) {
+                    out.push(merged);
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut index: FxMap<Vec<QueryValue>, Vec<usize>> = FxMap::default();
+    for (ri, rrow) in right_rows.iter().enumerate() {
+        let key: Vec<QueryValue> = keys.iter().map(|v| rrow[v].clone()).collect();
+        index.entry(key).or_default().push(ri);
+    }
+
+    let mut out = Vec::new();
+    let mut probe_key = Vec::with_capacity(keys.len());
+    for lrow in left_rows {
+        check_cancelled(token)?;
+        probe_key.clear();
+        for v in &keys {
+            probe_key.push(lrow[v].clone());
+        }
+        if let Some(bucket) = index.get(&probe_key) {
+            for &ri in bucket {
+                if let Some(merged) = merge_compatible(lrow, &right_rows[ri]) {
+                    out.push(merged);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Always-exact W3C SPARQL 1.1 §8.2 `MINUS` via `O(|L| + |R|)` Hash Anti-Join.
+///
+/// - When `shared_always_bound_vars(L, R)` is non-empty, hashes `R` on that
+///   composite key and checks only colliding buckets (domain overlap is
+///   guaranteed by the shared key).
+/// - Otherwise (sparse `OPTIONAL` variables), builds an inverted
+///   `(QueryVar, QueryValue) -> Vec<usize>` index over `R`: any `rrow` that
+///   shares at least one domain variable AND is compatible with `lrow` MUST
+///   match `lrow` on at least one `(k, v)` pair!
+fn hash_anti_join_minus(
+    left_rows: Vec<BTreeMap<QueryVar, QueryValue>>,
+    right_rows: &[BTreeMap<QueryVar, QueryValue>],
+    token: &CancellationToken,
+) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+    let keys = shared_always_bound_vars(&left_rows, right_rows);
+    if !keys.is_empty() {
+        let mut index: FxMap<Vec<QueryValue>, Vec<usize>> = FxMap::default();
+        for (ri, rrow) in right_rows.iter().enumerate() {
+            let key: Vec<QueryValue> = keys.iter().map(|v| rrow[v].clone()).collect();
+            index.entry(key).or_default().push(ri);
+        }
+        let mut out = Vec::with_capacity(left_rows.len());
+        let mut probe_key = Vec::with_capacity(keys.len());
+        for lrow in left_rows {
+            check_cancelled(token)?;
+            probe_key.clear();
+            for v in &keys {
+                probe_key.push(lrow[v].clone());
+            }
+            let subtracted = index.get(&probe_key).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|&ri| merge_compatible(&lrow, &right_rows[ri]).is_some())
+            });
+            if !subtracted {
+                out.push(lrow);
+            }
+        }
+        return Ok(out);
+    }
+
+    // Sparse fallback: inverted `(QueryVar, QueryValue) -> Vec<usize>` index.
+    let mut inverted: FxMap<(QueryVar, QueryValue), Vec<usize>> = FxMap::default();
+    for (ri, rrow) in right_rows.iter().enumerate() {
+        for (&k, v) in rrow {
+            inverted.entry((k, v.clone())).or_default().push(ri);
+        }
+    }
+    let mut seen_stamp: Vec<u32> = vec![0; right_rows.len()];
+    let mut cur_stamp: u32 = 0;
+    let mut out = Vec::with_capacity(left_rows.len());
+    for lrow in left_rows {
+        check_cancelled(token)?;
+        cur_stamp = cur_stamp.wrapping_add(1);
+        if cur_stamp == 0 {
+            seen_stamp.fill(0);
+            cur_stamp = 1;
+        }
+        let mut subtracted = false;
+        'outer: for (&k, v) in &lrow {
+            if let Some(bucket) = inverted.get(&(k, v.clone())) {
+                for &ri in bucket {
+                    if seen_stamp[ri] == cur_stamp {
+                        continue;
+                    }
+                    seen_stamp[ri] = cur_stamp;
+                    if merge_compatible(&lrow, &right_rows[ri]).is_some() {
+                        subtracted = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if !subtracted {
+            out.push(lrow);
+        }
+    }
+    Ok(out)
+}
+
+fn filter_has_exists(f: &QueryFilter) -> bool {
+    match f {
+        QueryFilter::Exists(_) => true,
+        QueryFilter::And(a, b) | QueryFilter::Or(a, b) => {
+            filter_has_exists(a) || filter_has_exists(b)
+        }
+        QueryFilter::Not(inner) => filter_has_exists(inner),
+        _ => false,
+    }
+}
+
+fn collect_value_expr_vars(expr: &ValueExpr, out: &mut FxSet<QueryVar>) {
+    match expr {
+        ValueExpr::Var(v) => {
+            out.insert(*v);
+        }
+        ValueExpr::Value(_) => {}
+        ValueExpr::Add(a, b)
+        | ValueExpr::Sub(a, b)
+        | ValueExpr::Mul(a, b)
+        | ValueExpr::Div(a, b)
+        | ValueExpr::StrBefore(a, b)
+        | ValueExpr::StrAfter(a, b) => {
+            collect_value_expr_vars(a, out);
+            collect_value_expr_vars(b, out);
+        }
+        ValueExpr::Neg(a)
+        | ValueExpr::Abs(a)
+        | ValueExpr::Round(a)
+        | ValueExpr::Ceil(a)
+        | ValueExpr::Floor(a)
+        | ValueExpr::Str(a)
+        | ValueExpr::Lang(a)
+        | ValueExpr::Datatype(a)
+        | ValueExpr::LCase(a)
+        | ValueExpr::UCase(a)
+        | ValueExpr::StrLen(a) => collect_value_expr_vars(a, out),
+        ValueExpr::SubStr {
+            text,
+            start,
+            length,
+        } => {
+            collect_value_expr_vars(text, out);
+            collect_value_expr_vars(start, out);
+            if let Some(l) = length {
+                collect_value_expr_vars(l, out);
+            }
+        }
+        ValueExpr::Concat(parts) | ValueExpr::Coalesce(parts) => {
+            for p in parts {
+                collect_value_expr_vars(p, out);
+            }
+        }
+        ValueExpr::If(cond, t, e) => {
+            collect_filter_vars(cond, out);
+            collect_value_expr_vars(t, out);
+            collect_value_expr_vars(e, out);
+        }
+    }
+}
+
+fn collect_filter_expr_vars(expr: &FilterExpr, out: &mut FxSet<QueryVar>) {
+    match expr {
+        FilterExpr::Var(v) => {
+            out.insert(*v);
+        }
+        FilterExpr::Value(_) => {}
+        FilterExpr::Expr(ve) => collect_value_expr_vars(ve, out),
+    }
+}
+
+fn collect_filter_vars(f: &QueryFilter, out: &mut FxSet<QueryVar>) {
+    match f {
+        QueryFilter::Equals(a, b)
+        | QueryFilter::NotEquals(a, b)
+        | QueryFilter::LessThan(a, b)
+        | QueryFilter::LessOrEqual(a, b)
+        | QueryFilter::GreaterThan(a, b)
+        | QueryFilter::GreaterOrEqual(a, b) => {
+            collect_filter_expr_vars(a, out);
+            collect_filter_expr_vars(b, out);
+        }
+        QueryFilter::Bound(v)
+        | QueryFilter::IsIri(v)
+        | QueryFilter::IsLiteral(v)
+        | QueryFilter::LangMatches { var: v, .. }
+        | QueryFilter::Contains { var: v, .. }
+        | QueryFilter::StartsWith { var: v, .. }
+        | QueryFilter::EndsWith { var: v, .. } => {
+            out.insert(*v);
+        }
+        QueryFilter::Regex { expr, .. } => collect_value_expr_vars(expr, out),
+        QueryFilter::In(lhs, items) | QueryFilter::NotIn(lhs, items) => {
+            collect_filter_expr_vars(lhs, out);
+            for it in items {
+                collect_filter_expr_vars(it, out);
+            }
+        }
+        QueryFilter::And(a, b) | QueryFilter::Or(a, b) => {
+            collect_filter_vars(a, out);
+            collect_filter_vars(b, out);
+        }
+        QueryFilter::Not(inner) => collect_filter_vars(inner, out),
+        QueryFilter::Exists(_) => {}
+    }
+}
+
+fn collect_pattern_bound_vars(pat: &GraphPattern, out: &mut FxSet<QueryVar>) {
+    match pat {
+        GraphPattern::Bgp(atoms) => {
+            for v in collect_atom_vars(atoms) {
+                out.insert(v);
+            }
+        }
+        GraphPattern::Join(l, r)
+        | GraphPattern::LeftJoin {
+            left: l, right: r, ..
+        } => {
+            collect_pattern_bound_vars(l, out);
+            collect_pattern_bound_vars(r, out);
+        }
+        GraphPattern::Minus { left, .. } => collect_pattern_bound_vars(left, out),
+        GraphPattern::Union(branches) => {
+            for b in branches {
+                collect_pattern_bound_vars(b, out);
+            }
+        }
+        GraphPattern::Filter { pattern, .. } => collect_pattern_bound_vars(pattern, out),
+        GraphPattern::Values { vars, .. } => {
+            for &v in vars {
+                out.insert(v);
+            }
+        }
+        GraphPattern::Extend { pattern, var, .. } => {
+            collect_pattern_bound_vars(pattern, out);
+            out.insert(*var);
+        }
+        GraphPattern::Group {
+            group_vars,
+            aggregates,
+            ..
+        } => {
+            for &v in group_vars {
+                out.insert(v);
+            }
+            for agg in aggregates {
+                out.insert(agg.var);
+            }
+        }
+        GraphPattern::Subquery(sub) => {
+            if let SparqlQueryKind::Select { projected, .. } = &sub.kind {
+                for &v in projected {
+                    out.insert(v);
+                }
+            }
+        }
+    }
+}
+
+/// `true` iff `pattern` can be evaluated bottom-up independently of any outer
+/// `left` bindings (no `FILTER`/`BIND`/`EXISTS` referencing variables outside
+/// `pattern`'s own bound domain).
+fn pattern_is_self_contained(pat: &GraphPattern) -> bool {
+    match pat {
+        GraphPattern::Bgp(_) | GraphPattern::Values { .. } | GraphPattern::Subquery(_) => true,
+        GraphPattern::Join(l, r) | GraphPattern::Minus { left: l, right: r } => {
+            pattern_is_self_contained(l) && pattern_is_self_contained(r)
+        }
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            filter,
+        } => {
+            if !pattern_is_self_contained(left) || !pattern_is_self_contained(right) {
+                return false;
+            }
+            if let Some(f) = filter {
+                if filter_has_exists(f) {
+                    return false;
+                }
+                let mut bound = FxSet::default();
+                collect_pattern_bound_vars(left, &mut bound);
+                collect_pattern_bound_vars(right, &mut bound);
+                let mut fvars = FxSet::default();
+                collect_filter_vars(f, &mut fvars);
+                if !fvars.iter().all(|v| bound.contains(v)) {
+                    return false;
+                }
+            }
+            true
+        }
+        GraphPattern::Union(branches) => branches.iter().all(pattern_is_self_contained),
+        GraphPattern::Filter { pattern, filter } => {
+            if !pattern_is_self_contained(pattern) || filter_has_exists(filter) {
+                return false;
+            }
+            let mut bound = FxSet::default();
+            collect_pattern_bound_vars(pattern, &mut bound);
+            let mut fvars = FxSet::default();
+            collect_filter_vars(filter, &mut fvars);
+            fvars.iter().all(|v| bound.contains(v))
+        }
+        GraphPattern::Extend { pattern, expr, .. } => {
+            if !pattern_is_self_contained(pattern) {
+                return false;
+            }
+            let mut bound = FxSet::default();
+            collect_pattern_bound_vars(pattern, &mut bound);
+            let mut evars = FxSet::default();
+            collect_value_expr_vars(expr, &mut evars);
+            evars.iter().all(|v| bound.contains(v))
+        }
+        GraphPattern::Group { pattern, .. } => pattern_is_self_contained(pattern),
     }
 }
 

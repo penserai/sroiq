@@ -26,9 +26,9 @@ use spargebra::term::{
 use sroiq_syntax::{Concept, Datatype, Interner, Literal, Role};
 
 use super::cq::{
-    AggregateBinding, AggregateOp, DataTerm, FilterExpr, GraphPattern, IndividualTerm, OrderBy,
-    QueryAtom, QueryFilter, QueryValue, QueryVar, SparqlPropertyPath, SparqlQuery, SparqlQueryKind,
-    ValueExpr,
+    AggregateBinding, AggregateOp, ConstructTerm, ConstructTripleTemplate, DataTerm, FilterExpr,
+    GraphPattern, IndividualTerm, OrderBy, QueryAtom, QueryFilter, QueryValue, QueryVar,
+    SparqlPropertyPath, SparqlQuery, SparqlQueryKind, ValueExpr,
 };
 use crate::reasoner::ReasonerError;
 
@@ -352,6 +352,9 @@ impl<'a> Lowerer<'a> {
                 self.lower_filter_expr(b)?,
             )),
             SpExpr::Bound(v) => Ok(QueryFilter::Bound(self.intern_var(v))),
+            SpExpr::Exists(pat) => Ok(QueryFilter::Exists(Box::new(
+                self.lower_graph_pattern(pat)?,
+            ))),
             SpExpr::FunctionCall(func, args) => match (func, args.as_slice()) {
                 (SpFunc::IsIri, [SpExpr::Variable(v)]) => {
                     Ok(QueryFilter::IsIri(self.intern_var(v)))
@@ -812,12 +815,67 @@ pub fn parse_sparql_owl(sparql: &str, interner: &Interner) -> Result<SparqlQuery
             })
         }
         spargebra::Query::Construct { .. } => Err(ReasonerError::InvalidArgument(
-            "SPARQL-OWL execution supports SELECT and ASK queries (got CONSTRUCT)".into(),
+            "SPARQL-OWL parse_sparql_owl supports SELECT and ASK queries (use parse_sparql_construct / query_sparql_construct for CONSTRUCT)".into(),
         )),
         spargebra::Query::Describe { .. } => Err(ReasonerError::InvalidArgument(
-            "SPARQL-OWL execution supports SELECT and ASK queries (got DESCRIBE)".into(),
+            "SPARQL-OWL execution supports SELECT, ASK, and CONSTRUCT queries (got DESCRIBE)".into(),
         )),
     }
+}
+
+/// Parse a SPARQL-OWL 2 DL `CONSTRUCT` query string using
+/// [`spargebra::SparqlParser`] and lower it into its triple templates plus an
+/// underlying `SELECT *` [`SparqlQuery`] over `interner`.
+pub fn parse_sparql_construct(
+    sparql: &str,
+    interner: &Interner,
+) -> Result<(Vec<ConstructTripleTemplate>, SparqlQuery), ReasonerError> {
+    let parsed = parse_sparql_syntax(sparql)?;
+    let spargebra::Query::Construct {
+        template, pattern, ..
+    } = parsed
+    else {
+        return Err(ReasonerError::InvalidArgument(
+            "parse_sparql_construct expects a SPARQL CONSTRUCT query".into(),
+        ));
+    };
+
+    let mut lowerer = Lowerer::new(interner);
+    let select_query = lowerer.lower_select(&pattern)?;
+
+    let mut lowered_templates = Vec::with_capacity(template.len());
+    for tp in &template {
+        let subject = match &tp.subject {
+            SpTermPattern::Variable(v) => ConstructTerm::Var(lowerer.intern_var(v)),
+            SpTermPattern::NamedNode(nn) => ConstructTerm::Iri(nn.as_str().to_owned()),
+            other => {
+                return Err(ReasonerError::InvalidArgument(format!(
+                    "SPARQL-OWL CONSTRUCT subject must be a variable or IRI, got '{other}'"
+                )));
+            }
+        };
+        let predicate = match &tp.predicate {
+            SpPredPattern::Variable(v) => ConstructTerm::Var(lowerer.intern_var(v)),
+            SpPredPattern::NamedNode(nn) => ConstructTerm::Iri(nn.as_str().to_owned()),
+        };
+        let object = match &tp.object {
+            SpTermPattern::Variable(v) => ConstructTerm::Var(lowerer.intern_var(v)),
+            SpTermPattern::NamedNode(nn) => ConstructTerm::Iri(nn.as_str().to_owned()),
+            SpTermPattern::Literal(l) => ConstructTerm::Literal(lowerer.lower_literal(l)),
+            other => {
+                return Err(ReasonerError::InvalidArgument(format!(
+                    "SPARQL-OWL CONSTRUCT object must be a variable, IRI, or literal, got '{other}'"
+                )));
+            }
+        };
+        lowered_templates.push(ConstructTripleTemplate {
+            subject,
+            predicate,
+            object,
+        });
+    }
+
+    Ok((lowered_templates, select_query))
 }
 
 #[cfg(test)]
@@ -1340,5 +1398,182 @@ mod tests {
             QueryValue::Literal(Literal::string_literal("Alice Smith, Carol Jones"))
         );
         assert!(rows[0].contains_key(&vars[1].0));
+    }
+
+    #[test]
+    fn csr_acyclic_same_as_bidirectional_paths_hash_joins_exists_and_construct() {
+        let mut o = Ontology::new();
+        let person = o.interner_mut().intern_concept("http://example.org/Person");
+        let manager = o.interner_mut().intern_concept("http://example.org/Manager");
+        let active = o.interner_mut().intern_concept("http://example.org/Active");
+        let archived = o.interner_mut().intern_concept("http://example.org/Archived");
+        let reports_to = o.interner_mut().intern_role("http://example.org/reportsTo");
+        let blocks = o.interner_mut().intern_role("http://example.org/blocks");
+
+        let alice = o.interner_mut().intern_individual("http://example.org/alice");
+        let alice_alias = o
+            .interner_mut()
+            .intern_individual("http://example.org/alice_alias");
+        let bob = o.interner_mut().intern_individual("http://example.org/bob");
+        let carol = o.interner_mut().intern_individual("http://example.org/carol");
+        let dave = o.interner_mut().intern_individual("http://example.org/dave");
+
+        o.extend_axioms([
+            Axiom::SubClassOf(Concept::named(manager), Concept::named(person)),
+            Axiom::ClassAssertion(Concept::named(person), alice),
+            Axiom::ClassAssertion(Concept::named(active), alice),
+            Axiom::SameIndividual(vec![alice, alice_alias]),
+            Axiom::ClassAssertion(Concept::named(manager), bob),
+            Axiom::ClassAssertion(Concept::named(active), bob),
+            Axiom::ClassAssertion(Concept::named(manager), carol),
+            Axiom::ClassAssertion(Concept::named(archived), carol),
+            Axiom::ClassAssertion(Concept::named(person), dave),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(reports_to), alice, bob),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(reports_to), bob, carol),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(reports_to), carol, dave),
+            Axiom::ObjectPropertyAssertion(Role::Atomic(blocks), alice, carol),
+        ]);
+
+        let session = ReasonerSession::from_ontology(o).unwrap();
+
+        // 1. Acyclic zero-copy CSR join WITH active `owl:sameAs` expansion:
+        //    both `alice` and `alice_alias` report to `bob`.
+        let res_same = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?s ?m WHERE {
+                    ?s a ex:Person ;
+                       ex:reportsTo ?m .
+                    ?m a ex:Manager .
+                }
+                ORDER BY ASC(?s) ASC(?m)
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { vars, rows } = res_same else {
+            panic!("expected Solutions");
+        };
+        let pairs: Vec<_> = rows
+            .iter()
+            .map(|r| (r[&vars[0].0].clone(), r[&vars[1].0].clone()))
+            .collect();
+        assert!(pairs.contains(&(QueryValue::Individual(alice), QueryValue::Individual(bob))));
+        assert!(pairs.contains(&(
+            QueryValue::Individual(alice_alias),
+            QueryValue::Individual(bob)
+        )));
+        assert!(pairs.contains(&(QueryValue::Individual(bob), QueryValue::Individual(carol))));
+        assert_eq!(pairs.len(), 3);
+
+        // 2. Zero-copy CSR bidirectional property path (`reportsTo+` / `reportsTo*`).
+        assert_eq!(
+            session
+                .query_sparql(
+                    r#"
+                    PREFIX ex: <http://example.org/>
+                    ASK { ex:alice_alias ex:reportsTo+ ex:dave }
+                    "#,
+                )
+                .unwrap(),
+            SparqlResult::Boolean(true)
+        );
+        assert_eq!(
+            session
+                .query_sparql(
+                    r#"
+                    PREFIX ex: <http://example.org/>
+                    ASK { ex:dave ex:reportsTo+ ex:alice }
+                    "#,
+                )
+                .unwrap(),
+            SparqlResult::Boolean(false)
+        );
+
+        // 3. Correlated FILTER EXISTS & FILTER NOT EXISTS (including inner FILTER
+        //    referencing an outer variable `?m`!).
+        let res_exists = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?p WHERE {
+                    ?p a ex:Person .
+                    FILTER EXISTS { ?p ex:reportsTo ?m . ?m a ex:Archived }
+                    FILTER NOT EXISTS {
+                        ?p ex:blocks ?z .
+                        FILTER (?z = ex:carol)
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { vars, rows } = res_exists else {
+            panic!("expected Solutions");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][&vars[0].0], QueryValue::Individual(bob));
+
+        // 4. Hash Join + Hash LeftJoin + Always-Exact Hash Anti-Join (`MINUS`)
+        //    with sparse optional domains.
+        let res_minus_sparse = session
+            .query_sparql(
+                r#"
+                PREFIX ex: <http://example.org/>
+                SELECT ?p WHERE {
+                    { ?p a ex:Person }
+                    OPTIONAL { ?p ex:reportsTo ?boss }
+                    MINUS {
+                        { ?p a ex:Archived }
+                        UNION
+                        { ?boss a ex:Archived }
+                    }
+                }
+                ORDER BY ASC(?p)
+                "#,
+            )
+            .unwrap();
+        let SparqlResult::Solutions { vars, rows } = res_minus_sparse else {
+            panic!("expected Solutions");
+        };
+        let kept: Vec<_> = rows.iter().map(|r| r[&vars[0].0].clone()).collect();
+        // `carol` is subtracted by `?p a ex:Archived`, `bob` is subtracted by `?boss a ex:Archived`;
+        // `alice`, `alice_alias`, and `dave` (unbound `?boss`) survive!
+        assert_eq!(
+            kept,
+            vec![
+                QueryValue::Individual(alice),
+                QueryValue::Individual(alice_alias),
+                QueryValue::Individual(dave),
+            ]
+        );
+
+        // 5. CONSTRUCT graph emission over inferred OWL 2 RL facts.
+        let triples = session
+            .query_sparql_construct(
+                r#"
+                PREFIX ex: <http://example.org/>
+                CONSTRUCT {
+                    ?p ex:hasTransitiveManager ?m .
+                }
+                WHERE {
+                    ?p a ex:Active ;
+                       ex:reportsTo+ ?m .
+                    ?m a ex:Manager .
+                }
+                "#,
+            )
+            .unwrap();
+        assert!(triples.iter().any(|t| {
+            t.subject == "http://example.org/alice"
+                && t.predicate == "http://example.org/hasTransitiveManager"
+                && t.object
+                    == crate::services::ConstructObject::Iri("http://example.org/carol".into())
+        }));
+        assert!(triples.iter().any(|t| {
+            t.subject == "http://example.org/alice_alias"
+                && t.predicate == "http://example.org/hasTransitiveManager"
+                && t.object
+                    == crate::services::ConstructObject::Iri("http://example.org/bob".into())
+        }));
     }
 }

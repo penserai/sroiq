@@ -293,6 +293,54 @@ pub(super) fn is_cyclic_wcoj_eligible(atoms: &[QueryAtom]) -> bool {
     edges.len() + components > vars.len()
 }
 
+/// `true` iff `atoms` is a pure individual BGP eligible for the zero-copy
+/// Phase 2 CSR join engine (`try_evaluate_rl_csr`), covering both acyclic
+/// (star, chain, tree, single-atom) and cyclic (triangle, clique) BGPs over
+/// named/`⊤`/`⊥` classes and non-universal object properties.
+pub(super) fn is_rl_csr_eligible(atoms: &[QueryAtom]) -> bool {
+    !atoms.is_empty()
+        && atoms.iter().all(|a| match a {
+            QueryAtom::Class(c, _) => matches!(c, Concept::Named(_) | Concept::Top | Concept::Bottom),
+            QueryAtom::ObjectProperty(r, _, _) => !r.is_universal(),
+            _ => false,
+        })
+}
+
+/// Attempt zero-copy Phase 2 CSR evaluation directly over [`RlProgram`] for
+/// any acyclic or cyclic pure-individual RL BGP (including active `owl:sameAs`
+/// equivalence classes via canonical lookup + member expansion).
+///
+/// Returns `Ok(None)` when the session is not RL-exact or is inconsistent
+/// (letting the caller route to general full-DL evaluation).
+pub(super) type CsrBgpRows = BTreeSet<Vec<(QueryVar, QueryValue)>>;
+
+pub(super) fn try_evaluate_rl_csr(
+    session: &ReasonerSession,
+    atoms: &[QueryAtom],
+    distinguished: &[QueryVar],
+    stop_after_first: bool,
+    token: &CancellationToken,
+) -> Result<Option<CsrBgpRows>, ReasonerError> {
+    if !is_rl_csr_eligible(atoms) {
+        return Ok(None);
+    }
+    let Some(rl) = session.rl_program_if_exact(Some(token))? else {
+        return Ok(None);
+    };
+    if rl.is_inconsistent() {
+        return Ok(None);
+    }
+    let rows = evaluate_wcoj_csr(
+        rl,
+        session.compiled().source_ontology.interner(),
+        atoms,
+        distinguished,
+        stop_after_first,
+        token,
+    )?;
+    Ok(Some(rows))
+}
+
 /// Evaluate a cyclic pure-individual conjunctive query using Leapfrog Triejoin.
 ///
 /// Automatically dispatches to the **zero-copy Phase 2 CSR parallel fast path**
@@ -305,25 +353,9 @@ pub(super) fn evaluate_wcoj(
     stop_after_first: bool,
     token: &CancellationToken,
 ) -> Result<BTreeSet<Vec<(QueryVar, QueryValue)>>, ReasonerError> {
-    // Fast Path: zero-copy Phase 2 CSR Leapfrog Triejoin directly over `RlProgram`!
-    let all_simple_rl_atoms = atoms.iter().all(|a| match a {
-        QueryAtom::Class(c, _) => matches!(c, Concept::Named(_) | Concept::Top | Concept::Bottom),
-        QueryAtom::ObjectProperty(r, _, _) => !r.is_universal(),
-        _ => false,
-    });
-    if all_simple_rl_atoms
-        && let Some(rl) = session.rl_program_if_exact(Some(token))?
-        && !rl.is_inconsistent()
-        && rl.is_equiv_empty()
+    if let Some(rows) = try_evaluate_rl_csr(session, atoms, distinguished, stop_after_first, token)?
     {
-        return evaluate_wcoj_csr(
-            rl,
-            session.compiled().source_ontology.interner(),
-            atoms,
-            distinguished,
-            stop_after_first,
-            token,
-        );
+        return Ok(rows);
     }
 
     evaluate_wcoj_general(session, atoms, distinguished, stop_after_first, token)
@@ -331,7 +363,8 @@ pub(super) fn evaluate_wcoj(
 
 /// Zero-copy Phase 2 CSR Leapfrog Triejoin directly over `CompactClassStore`
 /// (`PagedBitset`) and `CompactRoleStore` (`PSO`/`POS` `u32` CSR slices), with
-/// deterministic Rayon parallelization over top-level bindings.
+/// deterministic Rayon parallelization over top-level bindings and exact
+/// `owl:sameAs` equivalence-class expansion.
 fn evaluate_wcoj_csr(
     rl: &RlProgram,
     interner: &Interner,
@@ -340,6 +373,23 @@ fn evaluate_wcoj_csr(
     stop_after_first: bool,
     token: &CancellationToken,
 ) -> Result<BTreeSet<Vec<(QueryVar, QueryValue)>>, ReasonerError> {
+    let has_equiv = !rl.is_equiv_empty();
+    let canon = |ind: IndividualName| -> u32 {
+        if has_equiv {
+            rl.canonical_individual(ind).as_u32()
+        } else {
+            ind.as_u32()
+        }
+    };
+    let valid_rep = |raw: u32| -> bool {
+        let ind = IndividualName::from_raw(raw);
+        if has_equiv {
+            rl.equiv_has_named(ind)
+        } else {
+            interner.is_named_individual(ind)
+        }
+    };
+
     // 1. Ground atoms check directly on CSR / PagedBitset.
     for atom in atoms {
         if token.is_cancelled() {
@@ -373,13 +423,11 @@ fn evaluate_wcoj_csr(
         }
     }
 
-    // 2. Collect sorted `u32` unary domains directly from `PagedBitset` & CSR.
+    // 2. Collect sorted canonical `u32` unary domains directly from `PagedBitset` & CSR.
     let mut vars_set: BTreeSet<QueryVar> = BTreeSet::new();
     let mut unary_domains: BTreeMap<QueryVar, Vec<u32>> = BTreeMap::new();
     let mut binary_edges: Vec<(Role, QueryVar, QueryVar)> = Vec::new();
     let mut self_loops: Vec<(Role, QueryVar)> = Vec::new();
-
-    let named_filter = |raw: u32| interner.is_named_individual(IndividualName::from_raw(raw));
 
     for atom in atoms {
         if token.is_cancelled() {
@@ -397,7 +445,7 @@ fn evaluate_wcoj_csr(
                 let sorted: Vec<u32> = rl
                     .class_store()
                     .concept_members(*c)
-                    .map(|bs| bs.iter().filter(|&raw| named_filter(raw)).collect())
+                    .map(|bs| bs.iter().filter(|&raw| valid_rep(raw)).collect())
                     .unwrap_or_default();
                 intersect_domain_u32(&mut unary_domains, *v, sorted);
                 if unary_domains.get(v).is_some_and(Vec::is_empty) {
@@ -406,10 +454,10 @@ fn evaluate_wcoj_csr(
             }
             QueryAtom::ObjectProperty(r, IndividualTerm::Constant(s), IndividualTerm::Var(v)) => {
                 vars_set.insert(*v);
-                let sorted: Vec<u32> = csr_neighbors_cow(rl, *r, s.as_u32())
+                let sorted: Vec<u32> = csr_neighbors_cow(rl, *r, canon(*s))
                     .iter()
                     .copied()
-                    .filter(|&raw| named_filter(raw))
+                    .filter(|&raw| valid_rep(raw))
                     .collect();
                 intersect_domain_u32(&mut unary_domains, *v, sorted);
                 if unary_domains.get(v).is_some_and(Vec::is_empty) {
@@ -418,10 +466,10 @@ fn evaluate_wcoj_csr(
             }
             QueryAtom::ObjectProperty(r, IndividualTerm::Var(v), IndividualTerm::Constant(o)) => {
                 vars_set.insert(*v);
-                let sorted: Vec<u32> = csr_neighbors_cow(rl, r.invert(), o.as_u32())
+                let sorted: Vec<u32> = csr_neighbors_cow(rl, r.invert(), canon(*o))
                     .iter()
                     .copied()
-                    .filter(|&raw| named_filter(raw))
+                    .filter(|&raw| valid_rep(raw))
                     .collect();
                 intersect_domain_u32(&mut unary_domains, *v, sorted);
                 if unary_domains.get(v).is_some_and(Vec::is_empty) {
@@ -441,26 +489,122 @@ fn evaluate_wcoj_csr(
         }
     }
 
-    let mut all_named: Option<Vec<u32>> = None;
-    for &v in &vars_set {
-        unary_domains.entry(v).or_insert_with(|| {
-            let inds = all_named.get_or_insert_with(|| {
-                (0..interner.individual_count() as u32)
-                    .filter(|&raw| named_filter(raw))
-                    .collect()
-            });
-            inds.clone()
-        });
-    }
-
-    // 3. Cardinality- and cycle-aware variable order.
+    // 3. Cardinality- and cycle-aware variable order (constrained vars first,
+    //    avoiding full-graph `all_named` scans whenever binary edges bind a var!).
     let (var_order, pos_of, back_constraints, loops_at) =
         plan_wcoj_order(&vars_set, &binary_edges, &self_loops, |v| {
-            unary_domains.get(&v).map_or(usize::MAX, Vec::len)
+            if let Some(dom) = unary_domains.get(&v) {
+                dom.len()
+            } else {
+                // Estimate unconstrained variable domain from smallest incident role edge count.
+                let mut best = usize::MAX - 1;
+                for &(r, a, b) in &binary_edges {
+                    if a == v || b == v {
+                        if let Some(rn) = r.name() {
+                            let edges = rl
+                                .role_store()
+                                .role(rn)
+                                .map_or(0, |st| st.live_edge_count());
+                            if edges < best {
+                                best = edges;
+                            }
+                        }
+                    }
+                }
+                for &(r, u) in &self_loops {
+                    if u == v {
+                        if let Some(rn) = r.name() {
+                            let edges = rl
+                                .role_store()
+                                .role(rn)
+                                .map_or(0, |st| st.live_edge_count());
+                            if edges < best {
+                                best = edges;
+                            }
+                        }
+                    }
+                }
+                best
+            }
         });
 
     if var_order.is_empty() {
         return Ok(BTreeSet::from([Vec::new()]));
+    }
+
+    // Populate domains ONLY for variables with `back_constraints[depth].is_empty()`
+    // that lack a unary domain (unconstrained component roots). Tighten via incident
+    // role active endpoints before ever scanning `all_named`!
+    let mut all_named_reps: Option<Vec<u32>> = None;
+    for (depth, &v) in var_order.iter().enumerate() {
+        if unary_domains.contains_key(&v) || !back_constraints[depth].is_empty() {
+            continue;
+        }
+        // Try tightening from the smallest incident role's live subjects/objects!
+        let mut best_role: Option<(Role, bool, usize)> = None; // (role, take_source, edge_count)
+        for &(r, a, b) in &binary_edges {
+            if a == v || b == v {
+                if let Some(rn) = r.name() {
+                    let edges = rl
+                        .role_store()
+                        .role(rn)
+                        .map_or(0, |st| st.live_edge_count());
+                    let take_src = matches!(
+                        (r, a == v),
+                        (Role::Atomic(_), true) | (Role::Inverse(_), false)
+                    );
+                    if best_role.is_none_or(|(_, _, c)| edges < c) {
+                        best_role = Some((r, take_src, edges));
+                    }
+                }
+            }
+        }
+        for &(r, u) in &self_loops {
+            if u == v {
+                if let Some(rn) = r.name() {
+                    let edges = rl
+                        .role_store()
+                        .role(rn)
+                        .map_or(0, |st| st.live_edge_count());
+                    if best_role.is_none_or(|(_, _, c)| edges < c) {
+                        best_role = Some((r, true, edges));
+                    }
+                }
+            }
+        }
+        let dom = if let Some((r, take_src, _)) = best_role {
+            let mut vals: Vec<u32> = Vec::new();
+            if let Some(rn) = r.name()
+                && let Some(store) = rl.role_store().role(rn)
+            {
+                store.for_each_live_pair(|a, b| {
+                    let raw = if take_src { a } else { b };
+                    if valid_rep(raw) {
+                        vals.push(raw);
+                    }
+                });
+            }
+            vals.sort_unstable();
+            vals.dedup();
+            vals
+        } else {
+            let reps = all_named_reps.get_or_insert_with(|| {
+                let mut v: Vec<u32> = (0..interner.individual_count() as u32)
+                    .filter(|&raw| interner.is_named_individual(IndividualName::from_raw(raw)))
+                    .map(|raw| canon(IndividualName::from_raw(raw)))
+                    .collect();
+                if has_equiv {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                v
+            });
+            reps.clone()
+        };
+        if dom.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        unary_domains.insert(v, dom);
     }
 
     let root_var = var_order[0];
@@ -491,6 +635,7 @@ fn evaluate_wcoj_csr(
         csr_dfs(
             rl,
             interner,
+            has_equiv,
             token,
             &var_order,
             &pos_of,
@@ -510,11 +655,14 @@ fn evaluate_wcoj_csr(
         && root_cands.len() >= PAR_WCOJ_THRESHOLD
         && rayon::current_num_threads() > 1
     {
+        let chunk_size = (root_cands.len() / (rayon::current_num_threads() * 4)).clamp(32, 512);
         let chunks: Result<Vec<Vec<WcojRow>>, ReasonerError> = root_cands
-            .par_iter()
-            .map(|&root_val| {
+            .par_chunks(chunk_size)
+            .map(|slice| {
                 let mut local = Vec::new();
-                run_branch(root_val, &mut local)?;
+                for &root_val in slice {
+                    run_branch(root_val, &mut local)?;
+                }
                 Ok(local)
             })
             .collect();
@@ -550,10 +698,60 @@ fn csr_neighbors_cow(rl: &RlProgram, role: Role, node_raw: u32) -> Cow<'_, [u32]
     }
 }
 
+fn emit_expanded_equiv_rows(
+    rl: &RlProgram,
+    distinguished: &[QueryVar],
+    pos_of: &FxMap<QueryVar, usize>,
+    binding: &[u32],
+    stop_after_first: bool,
+    out_rows: &mut Vec<WcojRow>,
+) {
+    let mut member_lists: Vec<(QueryVar, smallvec::SmallVec<[IndividualName; 2]>)> = distinguished
+        .iter()
+        .map(|&v| {
+            let rep = IndividualName::from_raw(binding[pos_of[&v]]);
+            (v, rl.equiv_named_members(rep))
+        })
+        .collect();
+    member_lists.sort_by_key(|(v, _)| *v);
+    if member_lists.iter().any(|(_, ms)| ms.is_empty()) {
+        return;
+    }
+
+    fn recurse(
+        lists: &[(QueryVar, smallvec::SmallVec<[IndividualName; 2]>)],
+        idx: usize,
+        cur: &mut Vec<(QueryVar, QueryValue)>,
+        stop_after_first: bool,
+        out_rows: &mut Vec<WcojRow>,
+    ) {
+        if stop_after_first && !out_rows.is_empty() {
+            return;
+        }
+        if idx == lists.len() {
+            out_rows.push(cur.clone());
+            return;
+        }
+        let (v, ref members) = lists[idx];
+        for &m in members {
+            cur.push((v, QueryValue::Individual(m)));
+            recurse(lists, idx + 1, cur, stop_after_first, out_rows);
+            cur.pop();
+            if stop_after_first && !out_rows.is_empty() {
+                return;
+            }
+        }
+    }
+
+    let mut cur = Vec::with_capacity(member_lists.len());
+    recurse(&member_lists, 0, &mut cur, stop_after_first, out_rows);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn csr_dfs(
     rl: &RlProgram,
     interner: &Interner,
+    has_equiv: bool,
     token: &CancellationToken,
     var_order: &[QueryVar],
     pos_of: &FxMap<QueryVar, usize>,
@@ -573,17 +771,21 @@ fn csr_dfs(
         return Ok(());
     }
     if depth == var_order.len() {
-        let mut row: Vec<(QueryVar, QueryValue)> = distinguished
-            .iter()
-            .map(|&v| {
-                (
-                    v,
-                    QueryValue::Individual(IndividualName::from_raw(binding[pos_of[&v]])),
-                )
-            })
-            .collect();
-        row.sort_by_key(|(v, _)| *v);
-        out_rows.push(row);
+        if has_equiv {
+            emit_expanded_equiv_rows(rl, distinguished, pos_of, binding, stop_after_first, out_rows);
+        } else {
+            let mut row: Vec<(QueryVar, QueryValue)> = distinguished
+                .iter()
+                .map(|&v| {
+                    (
+                        v,
+                        QueryValue::Individual(IndividualName::from_raw(binding[pos_of[&v]])),
+                    )
+                })
+                .collect();
+            row.sort_by_key(|(v, _)| *v);
+            out_rows.push(row);
+        }
         return Ok(());
     }
 
@@ -610,7 +812,13 @@ fn csr_dfs(
             iters.push(U32SliceIter::new(s));
         }
         leapfrog_intersect_u32(iters, |raw| {
-            if interner.is_named_individual(IndividualName::from_raw(raw)) {
+            let ind = IndividualName::from_raw(raw);
+            let ok = if has_equiv {
+                rl.equiv_has_named(ind)
+            } else {
+                interner.is_named_individual(ind)
+            };
+            if ok {
                 matched.push(raw);
             }
             Ok(true)
@@ -640,6 +848,7 @@ fn csr_dfs(
         csr_dfs(
             rl,
             interner,
+            has_equiv,
             token,
             var_order,
             pos_of,

@@ -71,6 +71,9 @@
 mod snapshot;
 pub use snapshot::SnapshotError;
 
+#[path = "rl_tbox_delta.rs"]
+mod tbox_delta;
+
 use crate::rl_store::{CompactClassStore, CompactRoleStore};
 use crate::services::{ClassHierarchy, Realization};
 use rayon::prelude::*;
@@ -385,6 +388,18 @@ fn is_concept_supported_eq(c: &Concept) -> bool {
 }
 
 // ---------------------------------------------------------------- rules
+
+/// Structural hash-consing key for program-internal synthetic concepts so
+/// identical compound sub-expressions across TBox axioms and incremental
+/// [`RlProgram::apply_tbox_delta`] rebuilds reuse the exact same synthetic ID.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum SynthConceptKey {
+    Or(Vec<ConceptName>),
+    And(Vec<ConceptName>),
+    ExistsValue(RoleName, IndividualName),
+    Exists(RoleName, Option<ConceptName>),
+    NestedForall(RoleName, Concept),
+}
 
 /// Binary role composition rule: `left(x, y) ∧ right(y, z) → head(x, z)`.
 /// Covers both `prp-trp` (`(R, R) → R`) and binarized `prp-spo2` chains.
@@ -890,6 +905,17 @@ pub struct RlProgram {
     subclass_seed: FxMap<ConceptName, FxSet<ConceptName>>,
     /// Initial subprop seed (sub → immediate supers).
     subprop_seed: FxMap<RoleName, FxSet<RoleName>>,
+
+    /// Exact multiset of source non-ABox (TBox/RBox) axioms absorbed into this
+    /// program, enabling exact incremental [`Self::apply_tbox_delta`] additions
+    /// and Rule-DRed retractions without re-ingesting or re-saturating the ABox.
+    source_tbox_axioms: FxMap<Axiom, usize>,
+    /// Structural hash-consing table for synthetic concepts minted during TBox
+    /// absorption, ensuring unchanged complex axioms preserve their synthetic
+    /// IDs across incremental TBox/RBox updates.
+    synth_concept_keys: FxMap<SynthConceptKey, ConceptName>,
+    /// Structural hash-consing table for binarized property-chain synthetic roles.
+    synth_role_keys: FxMap<(RoleName, RoleName), RoleName>,
 }
 
 impl RlProgram {
@@ -932,10 +958,10 @@ impl RlProgram {
         self.role_store.stage_explicit(r, a, b);
     }
 
-    /// Finalize zero-AST streaming ingestion: refresh public concept and named
-    /// individual vocabulary bit-vectors from `interner` and compact all staged
-    /// explicit role edges into flat `PSO` + `POS` CSRs.
-    pub fn finish_streaming_load(&mut self, interner: &sroiq_syntax::Interner) {
+    /// Refresh public concept and named individual vocabulary bit-vectors from
+    /// `interner` (e.g. after interning new schema concepts or individuals prior
+    /// to [`Self::apply_tbox_delta`] or [`Self::apply_delta`]).
+    pub fn sync_vocabulary(&mut self, interner: &sroiq_syntax::Interner) {
         let c_count = interner.concept_count();
         if self.public_concept_slots.len() < c_count {
             let start = self.public_concept_slots.len();
@@ -954,6 +980,13 @@ impl RlProgram {
                     .push(interner.is_named_individual(IndividualName::from_raw(raw as u32)));
             }
         }
+    }
+
+    /// Finalize zero-AST streaming ingestion: refresh public concept and named
+    /// individual vocabulary bit-vectors from `interner` and compact all staged
+    /// explicit role edges into flat `PSO` + `POS` CSRs.
+    pub fn finish_streaming_load(&mut self, interner: &sroiq_syntax::Interner) {
+        self.sync_vocabulary(interner);
         self.role_store.finalize_staging();
     }
 
@@ -972,113 +1005,6 @@ impl RlProgram {
         };
         for (_, axiom) in ontology.axioms() {
             match axiom {
-                Axiom::SubClassOf(lhs, rhs) => prog.absorb_subclass(lhs, rhs),
-                Axiom::EquivalentClasses(parts) => {
-                    if parts.len() < 2 {
-                        continue;
-                    }
-                    for window in parts.windows(2) {
-                        prog.absorb_subclass(&window[0], &window[1]);
-                    }
-                    if let (Some(first), Some(last)) = (parts.first(), parts.last()) {
-                        prog.absorb_subclass(last, first);
-                    }
-                    prog.absorb_intersection_def(parts);
-                }
-                Axiom::DisjointClasses(parts) => {
-                    for i in 0..parts.len() {
-                        for j in (i + 1)..parts.len() {
-                            if let (Concept::Named(a), Concept::Named(b)) = (&parts[i], &parts[j]) {
-                                prog.add_disjoint_pair(*a, *b);
-                            }
-                        }
-                    }
-                }
-                Axiom::SubObjectPropertyOf(
-                    SubRoleExpression::Role(Role::Atomic(p)),
-                    Role::Atomic(q),
-                ) if p != q => {
-                    prog.add_subprop_seed(*p, *q);
-                }
-                Axiom::SubObjectPropertyOf(SubRoleExpression::Chain(chain), Role::Atomic(q)) => {
-                    prog.absorb_property_chain(chain, *q);
-                }
-                Axiom::EquivalentObjectProperties(rs) => {
-                    if rs.len() < 2 {
-                        continue;
-                    }
-                    let names: Vec<RoleName> = rs
-                        .iter()
-                        .filter_map(|r| match r {
-                            Role::Atomic(n) => Some(*n),
-                            _ => None,
-                        })
-                        .collect();
-                    if names.len() < 2 {
-                        continue;
-                    }
-                    for i in 0..names.len() {
-                        for j in 0..names.len() {
-                            if i == j {
-                                continue;
-                            }
-                            prog.add_subprop_seed(names[i], names[j]);
-                        }
-                    }
-                }
-                Axiom::InverseObjectProperties(Role::Atomic(p), Role::Atomic(q)) => {
-                    let pair = if p <= q { (*p, *q) } else { (*q, *p) };
-                    prog.inverse.insert(pair);
-                }
-                Axiom::ObjectPropertyDomain(Role::Atomic(r), Concept::Named(c)) => {
-                    prog.domain.entry(*r).or_default().insert(*c);
-                }
-                Axiom::ObjectPropertyRange(Role::Atomic(r), Concept::Named(c)) => {
-                    prog.range.entry(*r).or_default().insert(*c);
-                }
-                Axiom::TransitiveObjectProperty(Role::Atomic(r)) => {
-                    prog.transitive.insert(*r);
-                }
-                Axiom::SymmetricObjectProperty(Role::Atomic(r)) => {
-                    prog.symmetric.insert(*r);
-                }
-                Axiom::AsymmetricObjectProperty(Role::Atomic(r)) => {
-                    prog.asymmetric_roles.insert(*r);
-                }
-                Axiom::IrreflexiveObjectProperty(Role::Atomic(r)) => {
-                    prog.irreflexive_roles.insert(*r);
-                }
-                Axiom::DisjointObjectProperties(rs) => {
-                    let names: Vec<RoleName> = rs
-                        .iter()
-                        .filter_map(|r| match r {
-                            Role::Atomic(n) => Some(*n),
-                            _ => None,
-                        })
-                        .collect();
-                    for i in 0..names.len() {
-                        for j in (i + 1)..names.len() {
-                            let pair = if names[i] <= names[j] {
-                                (names[i], names[j])
-                            } else {
-                                (names[j], names[i])
-                            };
-                            prog.disjoint_role_pairs.insert(pair);
-                        }
-                    }
-                }
-                Axiom::FunctionalObjectProperty(Role::Atomic(r)) => {
-                    prog.functional_roles.insert(*r);
-                }
-                Axiom::FunctionalObjectProperty(Role::Inverse(r)) => {
-                    prog.inverse_functional_roles.insert(*r);
-                }
-                Axiom::InverseFunctionalObjectProperty(Role::Atomic(r)) => {
-                    prog.inverse_functional_roles.insert(*r);
-                }
-                Axiom::InverseFunctionalObjectProperty(Role::Inverse(r)) => {
-                    prog.functional_roles.insert(*r);
-                }
                 Axiom::SameIndividual(inds) => {
                     let cur = prog.explicit_same_count(inds);
                     prog.set_explicit_same_count(inds, cur + 1);
@@ -1086,25 +1012,18 @@ impl RlProgram {
                 Axiom::DifferentIndividuals(inds) => {
                     *prog.explicit_diff_axioms.entry(inds.clone()).or_default() += 1;
                 }
-                Axiom::HasKey(class_expr, obj_props, data_props) if data_props.is_empty() => {
-                    if let Some(cls) = prog.materialize_sub_concept(class_expr) {
-                        let mut roles: Vec<Role> = obj_props
-                            .iter()
-                            .copied()
-                            .filter(|r| matches!(r, Role::Atomic(_) | Role::Inverse(_)))
-                            .collect();
-                        if roles.len() == obj_props.len() {
-                            roles.sort_unstable();
-                            roles.dedup();
-                            prog.raw_has_key_rules.push(HasKeyRule { class: cls, roles });
-                        }
-                    }
-                }
                 Axiom::ClassAssertion(Concept::Named(c), ind) => {
                     prog.class_store.add_explicit(*c, *ind);
                 }
                 Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b) => {
                     prog.role_store.stage_explicit(*r, *a, *b);
+                }
+                other if !other.is_abox() => {
+                    let entry = prog.source_tbox_axioms.entry(other.clone()).or_default();
+                    *entry += 1;
+                    if *entry == 1 {
+                        prog.absorb_tbox_axiom(other);
+                    }
                 }
                 _ => {
                     // Unsupported shapes — gated upstream by `classify_supported`.
@@ -1113,6 +1032,153 @@ impl RlProgram {
         }
         prog.role_store.finalize_staging();
         prog
+    }
+
+    /// Absorb one non-ABox OWL 2 RL TBox/RBox axiom into this program's rule tables.
+    pub(crate) fn absorb_tbox_axiom(&mut self, axiom: &Axiom) {
+        match axiom {
+            Axiom::SubClassOf(lhs, rhs) => self.absorb_subclass(lhs, rhs),
+            Axiom::EquivalentClasses(parts) => {
+                if parts.len() < 2 {
+                    return;
+                }
+                for window in parts.windows(2) {
+                    self.absorb_subclass(&window[0], &window[1]);
+                }
+                if let (Some(first), Some(last)) = (parts.first(), parts.last()) {
+                    self.absorb_subclass(last, first);
+                }
+                self.absorb_intersection_def(parts);
+            }
+            Axiom::DisjointClasses(parts) => {
+                for i in 0..parts.len() {
+                    for j in (i + 1)..parts.len() {
+                        if let (Concept::Named(a), Concept::Named(b)) = (&parts[i], &parts[j]) {
+                            self.add_disjoint_pair(*a, *b);
+                        }
+                    }
+                }
+            }
+            Axiom::SubObjectPropertyOf(
+                SubRoleExpression::Role(Role::Atomic(p)),
+                Role::Atomic(q),
+            ) if p != q => {
+                self.add_subprop_seed(*p, *q);
+            }
+            Axiom::SubObjectPropertyOf(SubRoleExpression::Chain(chain), Role::Atomic(q)) => {
+                self.absorb_property_chain(chain, *q);
+            }
+            Axiom::EquivalentObjectProperties(rs) => {
+                if rs.len() < 2 {
+                    return;
+                }
+                let names: Vec<RoleName> = rs
+                    .iter()
+                    .filter_map(|r| match r {
+                        Role::Atomic(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                if names.len() < 2 {
+                    return;
+                }
+                for i in 0..names.len() {
+                    for j in 0..names.len() {
+                        if i == j {
+                            continue;
+                        }
+                        self.add_subprop_seed(names[i], names[j]);
+                    }
+                }
+            }
+            Axiom::InverseObjectProperties(Role::Atomic(p), Role::Atomic(q)) => {
+                let pair = if p <= q { (*p, *q) } else { (*q, *p) };
+                self.inverse.insert(pair);
+            }
+            Axiom::ObjectPropertyDomain(Role::Atomic(r), Concept::Named(c)) => {
+                self.domain.entry(*r).or_default().insert(*c);
+            }
+            Axiom::ObjectPropertyRange(Role::Atomic(r), Concept::Named(c)) => {
+                self.range.entry(*r).or_default().insert(*c);
+            }
+            Axiom::TransitiveObjectProperty(Role::Atomic(r)) => {
+                self.transitive.insert(*r);
+            }
+            Axiom::SymmetricObjectProperty(Role::Atomic(r)) => {
+                self.symmetric.insert(*r);
+            }
+            Axiom::AsymmetricObjectProperty(Role::Atomic(r)) => {
+                self.asymmetric_roles.insert(*r);
+            }
+            Axiom::IrreflexiveObjectProperty(Role::Atomic(r)) => {
+                self.irreflexive_roles.insert(*r);
+            }
+            Axiom::DisjointObjectProperties(rs) => {
+                let names: Vec<RoleName> = rs
+                    .iter()
+                    .filter_map(|r| match r {
+                        Role::Atomic(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                for i in 0..names.len() {
+                    for j in (i + 1)..names.len() {
+                        let pair = if names[i] <= names[j] {
+                            (names[i], names[j])
+                        } else {
+                            (names[j], names[i])
+                        };
+                        self.disjoint_role_pairs.insert(pair);
+                    }
+                }
+            }
+            Axiom::FunctionalObjectProperty(Role::Atomic(r)) => {
+                self.functional_roles.insert(*r);
+            }
+            Axiom::FunctionalObjectProperty(Role::Inverse(r)) => {
+                self.inverse_functional_roles.insert(*r);
+            }
+            Axiom::InverseFunctionalObjectProperty(Role::Atomic(r)) => {
+                self.inverse_functional_roles.insert(*r);
+            }
+            Axiom::InverseFunctionalObjectProperty(Role::Inverse(r)) => {
+                self.functional_roles.insert(*r);
+            }
+            Axiom::HasKey(class_expr, obj_props, data_props) if data_props.is_empty() => {
+                if let Some(cls) = self.materialize_sub_concept(class_expr) {
+                    let mut roles: Vec<Role> = obj_props
+                        .iter()
+                        .copied()
+                        .filter(|r| matches!(r, Role::Atomic(_) | Role::Inverse(_)))
+                        .collect();
+                    if roles.len() == obj_props.len() {
+                        roles.sort_unstable();
+                        roles.dedup();
+                        self.raw_has_key_rules.push(HasKeyRule { class: cls, roles });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn intern_synth_concept(&mut self, key: SynthConceptKey) -> ConceptName {
+        if let Some(&existing) = self.synth_concept_keys.get(&key) {
+            return existing;
+        }
+        let c = self.mint_synth_concept();
+        self.synth_concept_keys.insert(key, c);
+        c
+    }
+
+    fn intern_synth_role(&mut self, left: RoleName, right: RoleName) -> RoleName {
+        let key = (left, right);
+        if let Some(&existing) = self.synth_role_keys.get(&key) {
+            return existing;
+        }
+        let r = self.mint_synth_role();
+        self.synth_role_keys.insert(key, r);
+        r
     }
 
     fn mint_synth_concept(&mut self) -> ConceptName {
@@ -1160,7 +1226,7 @@ impl RlProgram {
         }
         let mut acc = roles[0];
         for &next in &roles[1..roles.len() - 1] {
-            let aux = self.mint_synth_role();
+            let aux = self.intern_synth_role(acc, next);
             self.raw_chain_rules.push(BinaryChainRule {
                 left: acc,
                 right: next,
@@ -1195,7 +1261,7 @@ impl RlProgram {
                     0 => None,
                     1 => Some(materialized[0]),
                     _ => {
-                        let u = self.mint_synth_concept();
+                        let u = self.intern_synth_concept(SynthConceptKey::Or(materialized.clone()));
                         for name in materialized {
                             self.subclass_seed.entry(name).or_default().insert(u);
                         }
@@ -1215,7 +1281,7 @@ impl RlProgram {
                     0 => None,
                     1 => Some(conjuncts[0]),
                     _ => {
-                        let u = self.mint_synth_concept();
+                        let u = self.intern_synth_concept(SynthConceptKey::And(conjuncts.clone()));
                         self.one_way_intersections
                             .entry(u)
                             .or_default()
@@ -1226,7 +1292,7 @@ impl RlProgram {
             }
             Concept::Exists(Role::Atomic(r), inner) => {
                 if let Concept::Nominal(a) = inner.as_ref() {
-                    let u = self.mint_synth_concept();
+                    let u = self.intern_synth_concept(SynthConceptKey::ExistsValue(*r, *a));
                     self.has_value_lhs.push((u, *r, *a));
                     return Some(u);
                 }
@@ -1235,7 +1301,7 @@ impl RlProgram {
                 } else {
                     Some(self.materialize_sub_concept(inner)?)
                 };
-                let u = self.mint_synth_concept();
+                let u = self.intern_synth_concept(SynthConceptKey::Exists(*r, filler));
                 self.raw_exists_rules.push(ExistsRule {
                     role: *r,
                     filler,
@@ -1268,7 +1334,10 @@ impl RlProgram {
                 }
             }
             Concept::Forall(Role::Atomic(r2), inner2) => {
-                let aux = self.mint_synth_concept();
+                let aux = self.intern_synth_concept(SynthConceptKey::NestedForall(
+                    *r2,
+                    (**inner2).clone(),
+                ));
                 self.raw_forall_rules.push(ForallRule {
                     class: lhs_name,
                     role: r,
@@ -1557,6 +1626,44 @@ impl RlProgram {
     #[must_use]
     pub fn are_same_individual(&self, a: IndividualName, b: IndividualName) -> bool {
         self.equiv.find(a) == self.equiv.find(b)
+    }
+
+    /// `true` iff the equivalence class of canonical representative `rep`
+    /// contains at least one named individual.
+    #[inline]
+    pub(crate) fn equiv_has_named(&self, rep: IndividualName) -> bool {
+        self.equiv.has_named(rep, &self.named_individual_slots)
+    }
+
+    /// Return all named individuals in the equivalence class of canonical
+    /// representative `rep` in deterministic sorted order.
+    #[inline]
+    pub(crate) fn equiv_named_members(
+        &self,
+        rep: IndividualName,
+    ) -> smallvec::SmallVec<[IndividualName; 2]> {
+        let mut out = smallvec::SmallVec::new();
+        if let Some(members) = self.equiv.members_slice(rep) {
+            for &m in members {
+                if self
+                    .named_individual_slots
+                    .get(m.as_u32() as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    out.push(m);
+                }
+            }
+            out.sort_unstable();
+        } else if self
+            .named_individual_slots
+            .get(rep.as_u32() as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            out.push(rep);
+        }
+        out
     }
 
     /// `true` iff this program contains any equality / distinctness axioms or
@@ -1982,12 +2089,16 @@ impl RlProgram {
                 self.range_by_class.entry(d).or_default().push(r);
             }
         }
+        self.has_value_rhs.sort_unstable();
+        self.has_value_rhs.dedup();
         self.hv_rhs_by_class.clear();
         self.hv_rhs_by_role.clear();
         for (idx, &(c, r, _)) in self.has_value_rhs.iter().enumerate() {
             self.hv_rhs_by_class.entry(c).or_default().push(idx);
             self.hv_rhs_by_role.entry(r).or_default().push(idx);
         }
+        self.has_value_lhs.sort_unstable();
+        self.has_value_lhs.dedup();
         self.hv_lhs_by_role.clear();
         self.hv_lhs_by_class.clear();
         for (idx, &(c, r, _)) in self.has_value_lhs.iter().enumerate() {
@@ -2006,6 +2117,8 @@ impl RlProgram {
                 self.disjoint_role_partners.entry(q).or_default().push(p);
             }
         }
+        self.max_cardinality_zero.sort_unstable();
+        self.max_cardinality_zero.dedup();
         self.maxc0_by_class.clear();
         self.maxc0_by_role.clear();
         self.maxc0_by_filler.clear();
@@ -2877,106 +2990,118 @@ impl RlProgram {
         {
             for &idx in hk_idxs {
                 let rule = &self.has_key_rules[idx];
-                if rule.roles.is_empty() {
-                    // Empty key list: all named members of `rule.class` collapse
-                    // via star-topology to the minimum named member.
-                    if let Some(members) = self.class_store.concept_members(rule.class) {
-                        let mut first_other: Option<IndividualName> = None;
-                        for raw in members.iter() {
-                            if raw == a.as_u32() {
-                                continue;
-                            }
-                            let ind = IndividualName::from_raw(raw);
-                            if self.equiv.has_named(ind, &self.named_individual_slots) {
-                                first_other = Some(ind);
-                                break;
-                            }
-                        }
-                        if let Some(other) = first_other {
-                            eq_out.push((other, a));
-                        }
+                self.trigger_has_key_for_individual(rule, a, eq_out);
+            }
+        }
+    }
+
+    fn trigger_has_key_for_individual(
+        &self,
+        rule: &HasKeyRule,
+        a: IndividualName,
+        eq_out: &mut Vec<(IndividualName, IndividualName)>,
+    ) {
+        if !self.equiv.has_named(a, &self.named_individual_slots) {
+            return;
+        }
+        if rule.roles.is_empty() {
+            // Empty key list: all named members of `rule.class` collapse
+            // via star-topology to the minimum named member.
+            if let Some(members) = self.class_store.concept_members(rule.class) {
+                let mut first_other: Option<IndividualName> = None;
+                for raw in members.iter() {
+                    if raw == a.as_u32() {
+                        continue;
                     }
-                    continue;
-                }
-                // Pick the key role with minimal degree for `a` (early exit on 0).
-                let mut best_idx = 0usize;
-                let mut best_deg = usize::MAX;
-                for (ri, &role) in rule.roles.iter().enumerate() {
-                    let deg = match role {
-                        Role::Atomic(r) => {
-                            self.role_store.role(r).map_or(0, |s| s.degree_fwd(a.as_u32()))
-                        }
-                        Role::Inverse(r) => {
-                            self.role_store.role(r).map_or(0, |s| s.degree_inv(a.as_u32()))
-                        }
-                        Role::Top => 0,
-                    };
-                    if deg < best_deg {
-                        best_deg = deg;
-                        best_idx = ri;
-                        if deg == 0 {
-                            break;
-                        }
+                    let ind = IndividualName::from_raw(raw);
+                    if self.equiv.has_named(ind, &self.named_individual_slots) {
+                        first_other = Some(ind);
+                        break;
                     }
                 }
-                if best_deg == 0 {
-                    continue;
-                }
-                let best_role = rule.roles[best_idx];
-                match best_role {
-                    Role::Atomic(r) => {
-                        if let Some(store) = self.role_store.role(r) {
-                            store.for_each_target(a.as_u32(), |z_raw| {
-                                let z = IndividualName::from_raw(z_raw);
-                                if !self.equiv.has_named(z, &self.named_individual_slots) {
-                                    return;
-                                }
-                                store.for_each_source(z_raw, |y_raw| {
-                                    if y_raw == a.as_u32() {
-                                        return;
-                                    }
-                                    let y = IndividualName::from_raw(y_raw);
-                                    if self.class_store.contains_live(rule.class, y)
-                                        && self.equiv.has_named(y, &self.named_individual_slots)
-                                        && rule.roles.iter().enumerate().all(|(rj, &role)| {
-                                            rj == best_idx
-                                                || self.roles_share_named_witness(role, a, y)
-                                        })
-                                    {
-                                        eq_out.push((a, y));
-                                    }
-                                });
-                            });
-                        }
-                    }
-                    Role::Inverse(r) => {
-                        if let Some(store) = self.role_store.role(r) {
-                            store.for_each_source(a.as_u32(), |z_raw| {
-                                let z = IndividualName::from_raw(z_raw);
-                                if !self.equiv.has_named(z, &self.named_individual_slots) {
-                                    return;
-                                }
-                                store.for_each_target(z_raw, |y_raw| {
-                                    if y_raw == a.as_u32() {
-                                        return;
-                                    }
-                                    let y = IndividualName::from_raw(y_raw);
-                                    if self.class_store.contains_live(rule.class, y)
-                                        && self.equiv.has_named(y, &self.named_individual_slots)
-                                        && rule.roles.iter().enumerate().all(|(rj, &role)| {
-                                            rj == best_idx
-                                                || self.roles_share_named_witness(role, a, y)
-                                        })
-                                    {
-                                        eq_out.push((a, y));
-                                    }
-                                });
-                            });
-                        }
-                    }
-                    Role::Top => {}
+                if let Some(other) = first_other {
+                    eq_out.push((other, a));
                 }
             }
+            return;
+        }
+        // Pick the key role with minimal degree for `a` (early exit on 0).
+        let mut best_idx = 0usize;
+        let mut best_deg = usize::MAX;
+        for (ri, &role) in rule.roles.iter().enumerate() {
+            let deg = match role {
+                Role::Atomic(r) => {
+                    self.role_store.role(r).map_or(0, |s| s.degree_fwd(a.as_u32()))
+                }
+                Role::Inverse(r) => {
+                    self.role_store.role(r).map_or(0, |s| s.degree_inv(a.as_u32()))
+                }
+                Role::Top => 0,
+            };
+            if deg < best_deg {
+                best_deg = deg;
+                best_idx = ri;
+                if deg == 0 {
+                    break;
+                }
+            }
+        }
+        if best_deg == 0 {
+            return;
+        }
+        let best_role = rule.roles[best_idx];
+        match best_role {
+            Role::Atomic(r) => {
+                if let Some(store) = self.role_store.role(r) {
+                    store.for_each_target(a.as_u32(), |z_raw| {
+                        let z = IndividualName::from_raw(z_raw);
+                        if !self.equiv.has_named(z, &self.named_individual_slots) {
+                            return;
+                        }
+                        store.for_each_source(z_raw, |y_raw| {
+                            if y_raw == a.as_u32() {
+                                return;
+                            }
+                            let y = IndividualName::from_raw(y_raw);
+                            if self.class_store.contains_live(rule.class, y)
+                                && self.equiv.has_named(y, &self.named_individual_slots)
+                                && rule.roles.iter().enumerate().all(|(rj, &role)| {
+                                    rj == best_idx
+                                        || self.roles_share_named_witness(role, a, y)
+                                })
+                            {
+                                eq_out.push((a, y));
+                            }
+                        });
+                    });
+                }
+            }
+            Role::Inverse(r) => {
+                if let Some(store) = self.role_store.role(r) {
+                    store.for_each_source(a.as_u32(), |z_raw| {
+                        let z = IndividualName::from_raw(z_raw);
+                        if !self.equiv.has_named(z, &self.named_individual_slots) {
+                            return;
+                        }
+                        store.for_each_target(z_raw, |y_raw| {
+                            if y_raw == a.as_u32() {
+                                return;
+                            }
+                            let y = IndividualName::from_raw(y_raw);
+                            if self.class_store.contains_live(rule.class, y)
+                                && self.equiv.has_named(y, &self.named_individual_slots)
+                                && rule.roles.iter().enumerate().all(|(rj, &role)| {
+                                    rj == best_idx
+                                        || self.roles_share_named_witness(role, a, y)
+                                })
+                            {
+                                eq_out.push((a, y));
+                            }
+                        });
+                    });
+                }
+            }
+            Role::Top => {}
         }
     }
 

@@ -2395,6 +2395,356 @@ impl StratifiedProgram {
         Ok(outcome)
     }
 
+    /// Incrementally add and/or remove [`DatalogRule`]s (including SWRL
+    /// RL-head rules) with atomic stratification rollback and stratum-selective
+    /// re-evaluation: strata unaffected by modified rules or upstream diffs are
+    /// skipped completely (`0` recomputation).
+    pub fn apply_rule_delta(
+        &mut self,
+        adds: &[DatalogRule],
+        removes: &[DatalogRule],
+    ) -> Result<DatalogDeltaOutcome, StratifiedError> {
+        if !self.evaluated {
+            self.evaluate()?;
+        }
+        if adds.is_empty() && removes.is_empty() {
+            return Ok(DatalogDeltaOutcome::default());
+        }
+
+        let old_rules = self.rules.clone();
+        let old_plan = self.plan.clone();
+
+        // Apply multiset removals and additions to `self.rules`.
+        let mut removed_flags = vec![false; removes.len()];
+        let mut actual_removes: Vec<DatalogRule> = Vec::new();
+        let mut next_rules = Vec::with_capacity(self.rules.len() + adds.len());
+        for r in &self.rules {
+            if let Some(pos) = removes
+                .iter()
+                .enumerate()
+                .position(|(i, target)| !removed_flags[i] && target == r)
+            {
+                removed_flags[pos] = true;
+                actual_removes.push(r.clone());
+                continue;
+            }
+            next_rules.push(r.clone());
+        }
+        next_rules.extend(adds.iter().cloned());
+
+        self.rules = next_rules;
+        if let Err(err) = self.compile() {
+            // Atomic rollback on invalid / unstratifiable rule delta.
+            self.rules = old_rules;
+            self.plan = old_plan;
+            return Err(err);
+        }
+
+        let mut outcome = DatalogDeltaOutcome::default();
+        let mut directly_dirty_preds: FxSet<PredicateId> = FxSet::default();
+        let mut rl_head_changed = false;
+
+        for rule in adds.iter().chain(actual_removes.iter()) {
+            match &rule.head {
+                DatalogHead::Rel(pid, _) => {
+                    directly_dirty_preds.insert(*pid);
+                }
+                DatalogHead::RlClass(_, _)
+                | DatalogHead::RlRole(_, _, _)
+                | DatalogHead::SameAs(_, _) => {
+                    rl_head_changed = true;
+                }
+            }
+        }
+
+        // If any RL-head (SWRL) rule changed, refresh SWRL->RL fixpoint and
+        // capture changed RL classes/roles for downstream relational strata.
+        let mut changed_rl_classes: FxSet<ConceptName> = FxSet::default();
+        let mut changed_rl_roles: FxSet<RoleName> = FxSet::default();
+        if rl_head_changed {
+            let before_c = self.rl.class_membership_btree();
+            let before_r = self.rl.role_assertions_btree();
+
+            if !self.swrl_derived_classes.is_empty()
+                || !self.swrl_derived_roles.is_empty()
+                || !self.swrl_derived_same.is_empty()
+            {
+                let mut retract = Vec::new();
+                for &(c, ind) in &self.swrl_derived_classes {
+                    retract.push(Axiom::ClassAssertion(Concept::Named(c), ind));
+                }
+                for &(r, a, b) in &self.swrl_derived_roles {
+                    retract.push(Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b));
+                }
+                for &(a, b) in &self.swrl_derived_same {
+                    retract.push(Axiom::SameIndividual(vec![a, b]));
+                }
+                self.swrl_derived_classes.clear();
+                self.swrl_derived_roles.clear();
+                self.swrl_derived_same.clear();
+                let _ = self.rl.apply_delta(&[], &retract);
+            }
+
+            self.saturate_swrl_rl_fixpoint();
+
+            let after_c = self.rl.class_membership_btree();
+            let after_r = self.rl.role_assertions_btree();
+            for &(c, _) in after_c.symmetric_difference(&before_c) {
+                changed_rl_classes.insert(c);
+            }
+            for (r, pairs) in &after_r {
+                let old_p = before_r.get(r);
+                if pairs
+                    .iter()
+                    .any(|p| !old_p.is_some_and(|s| s.contains(p)))
+                {
+                    changed_rl_roles.insert(*r);
+                }
+            }
+            for (r, pairs) in &before_r {
+                let new_p = after_r.get(r);
+                if pairs
+                    .iter()
+                    .any(|p| !new_p.is_some_and(|s| s.contains(p)))
+                {
+                    changed_rl_roles.insert(*r);
+                }
+            }
+        }
+
+        // Propagate stratum-by-stratum: skip every stratum whose head
+        // predicates and upstream dependencies did not change.
+        let mut pred_changed: FxSet<PredicateId> = FxSet::default();
+        let num_strata = self.plan.as_ref().map_or(0, |p| p.strata.len());
+        for s_idx in 0..num_strata {
+            let sp = self.plan.as_ref().expect("plan").strata[s_idx].clone();
+            let head_modified = sp
+                .predicates
+                .iter()
+                .any(|p| directly_dirty_preds.contains(p));
+            let dep_pred_modified = sp.dep_preds.iter().any(|p| pred_changed.contains(p));
+            let dep_rl_c_modified = sp
+                .dep_rl_classes
+                .iter()
+                .any(|c| changed_rl_classes.contains(c));
+            let dep_rl_r_modified = sp
+                .dep_rl_roles
+                .iter()
+                .any(|r| changed_rl_roles.contains(r));
+
+            if !head_modified && !dep_pred_modified && !dep_rl_c_modified && !dep_rl_r_modified {
+                outcome.strata_skipped += 1;
+                continue;
+            }
+
+            outcome.strata_evaluated += 1;
+            let mut old_snapshot: FxMap<PredicateId, BTreeSet<Tuple>> = FxMap::default();
+            for &pid in &sp.predicates {
+                let idx = pid.0 as usize;
+                old_snapshot.insert(pid, self.relations[idx].live.clone());
+                self.relations[idx].clear_live();
+                let exp: Vec<Tuple> = self.relations[idx].explicit.keys().cloned().collect();
+                for t in exp {
+                    self.relations[idx].insert_live(t);
+                }
+            }
+            self.evaluate_stratum_cold(s_idx);
+
+            for &pid in &sp.predicates {
+                let old_set = old_snapshot.swap_remove(&pid).unwrap_or_default();
+                let new_set = &self.relations[pid.0 as usize].live;
+                let mut changed = false;
+                for t in old_set.difference(new_set) {
+                    changed = true;
+                    outcome
+                        .removed_tuples
+                        .entry(pid)
+                        .or_default()
+                        .insert(t.clone());
+                }
+                for t in new_set.difference(&old_set) {
+                    changed = true;
+                    outcome
+                        .added_tuples
+                        .entry(pid)
+                        .or_default()
+                        .insert(t.clone());
+                }
+                if changed {
+                    pred_changed.insert(pid);
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Incrementally apply OWL 2 RL TBox/RBox additions and removals directly
+    /// to the embedded [`RlProgram`] via [`RlProgram::apply_tbox_delta`] and
+    /// propagate exact diffs only to dependent Datalog strata.
+    pub fn apply_rl_tbox_delta(
+        &mut self,
+        adds: &[Axiom],
+        removes: &[Axiom],
+    ) -> Result<DatalogDeltaOutcome, StratifiedError> {
+        if !self.evaluated {
+            self.evaluate()?;
+        }
+        if adds.is_empty() && removes.is_empty() {
+            return Ok(DatalogDeltaOutcome::default());
+        }
+
+        if let Some(int) = &self.interner {
+            self.rl.sync_vocabulary(int);
+        }
+
+        let has_swrl = self
+            .plan
+            .as_ref()
+            .is_some_and(|p| !p.rl_head_rules.is_empty());
+
+        let mut outcome = DatalogDeltaOutcome::default();
+        let mut changed_rl_classes: FxSet<ConceptName> = FxSet::default();
+        let mut changed_rl_roles: FxSet<RoleName> = FxSet::default();
+
+        if !has_swrl {
+            let rl_out = self
+                .rl
+                .apply_tbox_delta(adds, removes)
+                .map_err(|e| StratifiedError::RlError(e.to_string()))?;
+            for &(c, _) in rl_out
+                .net_added_class
+                .iter()
+                .chain(rl_out.net_removed_class.iter())
+            {
+                changed_rl_classes.insert(c);
+            }
+            for &(r, _, _) in rl_out
+                .net_added_role
+                .iter()
+                .chain(rl_out.net_removed_role.iter())
+            {
+                changed_rl_roles.insert(r);
+            }
+            outcome.rl_outcome = rl_out;
+        } else {
+            let before_c = self.rl.class_membership_btree();
+            let before_r = self.rl.role_assertions_btree();
+            if !self.swrl_derived_classes.is_empty()
+                || !self.swrl_derived_roles.is_empty()
+                || !self.swrl_derived_same.is_empty()
+            {
+                let mut retract = Vec::new();
+                for &(c, ind) in &self.swrl_derived_classes {
+                    retract.push(Axiom::ClassAssertion(Concept::Named(c), ind));
+                }
+                for &(r, a, b) in &self.swrl_derived_roles {
+                    retract.push(Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b));
+                }
+                for &(a, b) in &self.swrl_derived_same {
+                    retract.push(Axiom::SameIndividual(vec![a, b]));
+                }
+                self.swrl_derived_classes.clear();
+                self.swrl_derived_roles.clear();
+                self.swrl_derived_same.clear();
+                let _ = self.rl.apply_delta(&[], &retract);
+            }
+            let rl_out = self
+                .rl
+                .apply_tbox_delta(adds, removes)
+                .map_err(|e| StratifiedError::RlError(e.to_string()))?;
+            self.saturate_swrl_rl_fixpoint();
+            let after_c = self.rl.class_membership_btree();
+            let after_r = self.rl.role_assertions_btree();
+            for &(c, _) in after_c.symmetric_difference(&before_c) {
+                changed_rl_classes.insert(c);
+            }
+            for (r, pairs) in &after_r {
+                let old_p = before_r.get(r);
+                if pairs
+                    .iter()
+                    .any(|p| !old_p.is_some_and(|s| s.contains(p)))
+                {
+                    changed_rl_roles.insert(*r);
+                }
+            }
+            for (r, pairs) in &before_r {
+                let new_p = after_r.get(r);
+                if pairs
+                    .iter()
+                    .any(|p| !new_p.is_some_and(|s| s.contains(p)))
+                {
+                    changed_rl_roles.insert(*r);
+                }
+            }
+            outcome.rl_outcome = rl_out;
+        }
+
+        if changed_rl_classes.is_empty() && changed_rl_roles.is_empty() {
+            return Ok(outcome);
+        }
+
+        let mut pred_changed: FxSet<PredicateId> = FxSet::default();
+        let num_strata = self.plan.as_ref().map_or(0, |p| p.strata.len());
+        for s_idx in 0..num_strata {
+            let sp = self.plan.as_ref().expect("plan").strata[s_idx].clone();
+            let dep_pred_modified = sp.dep_preds.iter().any(|p| pred_changed.contains(p));
+            let dep_rl_c_modified = sp
+                .dep_rl_classes
+                .iter()
+                .any(|c| changed_rl_classes.contains(c));
+            let dep_rl_r_modified = sp
+                .dep_rl_roles
+                .iter()
+                .any(|r| changed_rl_roles.contains(r));
+
+            if !dep_pred_modified && !dep_rl_c_modified && !dep_rl_r_modified {
+                outcome.strata_skipped += 1;
+                continue;
+            }
+
+            outcome.strata_evaluated += 1;
+            let mut old_snapshot: FxMap<PredicateId, BTreeSet<Tuple>> = FxMap::default();
+            for &pid in &sp.predicates {
+                let idx = pid.0 as usize;
+                old_snapshot.insert(pid, self.relations[idx].live.clone());
+                self.relations[idx].clear_live();
+                let exp: Vec<Tuple> = self.relations[idx].explicit.keys().cloned().collect();
+                for t in exp {
+                    self.relations[idx].insert_live(t);
+                }
+            }
+            self.evaluate_stratum_cold(s_idx);
+
+            for &pid in &sp.predicates {
+                let old_set = old_snapshot.swap_remove(&pid).unwrap_or_default();
+                let new_set = &self.relations[pid.0 as usize].live;
+                let mut changed = false;
+                for t in old_set.difference(new_set) {
+                    changed = true;
+                    outcome
+                        .removed_tuples
+                        .entry(pid)
+                        .or_default()
+                        .insert(t.clone());
+                }
+                for t in new_set.difference(&old_set) {
+                    changed = true;
+                    outcome
+                        .added_tuples
+                        .entry(pid)
+                        .or_default()
+                        .insert(t.clone());
+                }
+                if changed {
+                    pred_changed.insert(pid);
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn seed_positive_stratum_from_lower_adds(
         &mut self,

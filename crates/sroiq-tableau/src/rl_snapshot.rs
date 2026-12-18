@@ -19,6 +19,7 @@
 //! incremental [`RlProgram::apply_delta`] mutations.
 
 use super::*;
+use crate::snapshot_codec::{read_u8, write_u8};
 use sroiq_syntax::Interner;
 use std::fmt;
 use std::fs::File;
@@ -590,6 +591,75 @@ impl RlProgram {
                 }
             }
 
+            // Source TBox/RBox axioms & structural synthetic-key hash-consing tables.
+            let mut tbox_entries: Vec<(Vec<u8>, usize)> =
+                Vec::with_capacity(self.source_tbox_axioms.len());
+            for (ax, &cnt) in &self.source_tbox_axioms {
+                if cnt == 0 {
+                    continue;
+                }
+                let mut buf = Vec::new();
+                crate::snapshot_codec::write_axiom(&mut buf, ax)?;
+                tbox_entries.push((buf, cnt));
+            }
+            tbox_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            write_u64(&mut hw, tbox_entries.len() as u64)?;
+            for (bytes, cnt) in tbox_entries {
+                hw.write_all(&bytes)?;
+                write_u64(&mut hw, cnt as u64)?;
+            }
+
+            let mut synth_c_entries: Vec<(u32, Vec<u8>)> =
+                Vec::with_capacity(self.synth_concept_keys.len());
+            for (key, &cid) in &self.synth_concept_keys {
+                let mut buf = Vec::new();
+                match key {
+                    SynthConceptKey::Or(cs) => {
+                        write_u8(&mut buf, 0)?;
+                        write_concept_vec(&mut buf, cs)?;
+                    }
+                    SynthConceptKey::And(cs) => {
+                        write_u8(&mut buf, 1)?;
+                        write_concept_vec(&mut buf, cs)?;
+                    }
+                    SynthConceptKey::ExistsValue(r, a) => {
+                        write_u8(&mut buf, 2)?;
+                        write_u32(&mut buf, r.as_u32())?;
+                        write_u32(&mut buf, a.as_u32())?;
+                    }
+                    SynthConceptKey::Exists(r, filler) => {
+                        write_u8(&mut buf, 3)?;
+                        write_u32(&mut buf, r.as_u32())?;
+                        write_opt_concept(&mut buf, *filler)?;
+                    }
+                    SynthConceptKey::NestedForall(r, inner) => {
+                        write_u8(&mut buf, 4)?;
+                        write_u32(&mut buf, r.as_u32())?;
+                        crate::snapshot_codec::write_concept(&mut buf, inner)?;
+                    }
+                }
+                synth_c_entries.push((cid.as_u32(), buf));
+            }
+            synth_c_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            write_u64(&mut hw, synth_c_entries.len() as u64)?;
+            for (cid, bytes) in synth_c_entries {
+                write_u32(&mut hw, cid)?;
+                hw.write_all(&bytes)?;
+            }
+
+            let mut synth_r_entries: Vec<(u32, u32, u32)> = self
+                .synth_role_keys
+                .iter()
+                .map(|(&(l, r), &rid)| (rid.as_u32(), l.as_u32(), r.as_u32()))
+                .collect();
+            synth_r_entries.sort_unstable();
+            write_u64(&mut hw, synth_r_entries.len() as u64)?;
+            for (rid, l, r) in synth_r_entries {
+                write_u32(&mut hw, rid)?;
+                write_u32(&mut hw, l)?;
+                write_u32(&mut hw, r)?;
+            }
+
             // 4. Equivalence quotient + compact columnar class & CSR role stores.
             write_equiv_table(&self.equiv, &mut hw)?;
             self.class_store.write_binary(&mut hw)?;
@@ -854,6 +924,53 @@ impl RlProgram {
                     sups.insert(RoleName::from_raw(read_u32(&mut hr)?));
                 }
                 prog.subprop_seed.insert(k, sups);
+            }
+
+            let n = read_usize(&mut hr)?;
+            for _ in 0..n {
+                let ax = crate::snapshot_codec::read_axiom(&mut hr)?;
+                let cnt = read_usize(&mut hr)?;
+                if cnt > 0 {
+                    prog.source_tbox_axioms.insert(ax, cnt);
+                }
+            }
+
+            let n = read_usize(&mut hr)?;
+            for _ in 0..n {
+                let cid = ConceptName::from_raw(read_u32(&mut hr)?);
+                let key = match read_u8(&mut hr)? {
+                    0 => SynthConceptKey::Or(read_concept_vec(&mut hr)?),
+                    1 => SynthConceptKey::And(read_concept_vec(&mut hr)?),
+                    2 => {
+                        let r = RoleName::from_raw(read_u32(&mut hr)?);
+                        let a = IndividualName::from_raw(read_u32(&mut hr)?);
+                        SynthConceptKey::ExistsValue(r, a)
+                    }
+                    3 => {
+                        let r = RoleName::from_raw(read_u32(&mut hr)?);
+                        let f = read_opt_concept(&mut hr)?;
+                        SynthConceptKey::Exists(r, f)
+                    }
+                    4 => {
+                        let r = RoleName::from_raw(read_u32(&mut hr)?);
+                        let inner = crate::snapshot_codec::read_concept_root(&mut hr)?;
+                        SynthConceptKey::NestedForall(r, inner)
+                    }
+                    tag => {
+                        return Err(SnapshotError::CorruptData(format!(
+                            "invalid SynthConceptKey tag {tag}"
+                        )));
+                    }
+                };
+                prog.synth_concept_keys.insert(key, cid);
+            }
+
+            let n = read_usize(&mut hr)?;
+            for _ in 0..n {
+                let rid = RoleName::from_raw(read_u32(&mut hr)?);
+                let l = RoleName::from_raw(read_u32(&mut hr)?);
+                let r = RoleName::from_raw(read_u32(&mut hr)?);
+                prog.synth_role_keys.insert((l, r), rid);
             }
 
             prog.equiv = read_equiv_table(&mut hr)?;

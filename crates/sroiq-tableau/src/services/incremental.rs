@@ -358,7 +358,53 @@ impl ReasonerSession {
         let new_ontology = apply_multiset_delta(old_ontology, delta);
         check_cancelled(token)?;
         let new_compiled = Arc::new(CompiledOntology::compile(new_ontology)?);
-        let staged = self.fork_for_compiled(new_compiled);
+        let mut staged = self.fork_for_compiled(new_compiled);
+
+        // Incremental RL TBox + ABox transfer: when `self.rl_program` is already
+        // materialized and both the updated ontology and every delta axiom stay
+        // within the OWL 2 RL fast path, update a clone of `RlProgram`
+        // incrementally (`apply_tbox_delta_with_cancel` + `apply_delta_with_cancel`)
+        // instead of discarding the materialized bitset/CSR store.
+        if let Some(old_rl) = self.rl_program.get()
+            && staged.compiled().is_rl_realize_supported()
+            && delta.adds.iter().chain(delta.removes.iter()).all(|ax| {
+                if ax.is_abox() {
+                    crate::rl::is_rl_delta_axiom(ax)
+                } else {
+                    crate::rl::is_rl_axiom_supported(ax)
+                }
+            })
+        {
+            let mut tbox_adds = Vec::new();
+            let mut tbox_removes = Vec::new();
+            let mut abox_adds = Vec::new();
+            let mut abox_removes = Vec::new();
+            for ax in &delta.adds {
+                if ax.is_abox() {
+                    abox_adds.push(ax.clone());
+                } else {
+                    tbox_adds.push(ax.clone());
+                }
+            }
+            for ax in &delta.removes {
+                if ax.is_abox() {
+                    abox_removes.push(ax.clone());
+                } else {
+                    tbox_removes.push(ax.clone());
+                }
+            }
+            let mut next_rl = old_rl.clone();
+            next_rl.sync_vocabulary(staged.compiled().source_ontology.interner());
+            if !tbox_adds.is_empty() || !tbox_removes.is_empty() {
+                next_rl.apply_tbox_delta_with_cancel(&tbox_adds, &tbox_removes, Some(token))?;
+            }
+            if !abox_adds.is_empty() || !abox_removes.is_empty() {
+                next_rl
+                    .apply_delta_with_cancel(&abox_adds, &abox_removes, Some(token))
+                    .map_err(|_| ReasonerError::Cancelled)?;
+            }
+            staged.rl_program = Arc::new(std::sync::OnceLock::from(next_rl));
+        }
 
         // Determine whether selective locality-based cache transfer is sound.
         let empty_sig = Signature::new();

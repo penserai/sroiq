@@ -24,9 +24,9 @@ and raw empirical benchmark datasets accompanying:
 | `lean/SroiqProofs/DirectedConeIsolation.lean` | **Theorem 2**: Intra-component directed influence-cone isolation via `Dom ⊕ Nat` clique top-extension |
 | `lean/SroiqProofs/FbfSoundness.lean` | **Theorem 3a, 3b & 3c**: Backward-pruned FBF/DRed exactness, `O(\|touched\|)` cancellation rollback atomicity, & `O(\|net_added\|)` incremental clash soundness |
 | `lean/SroiqProofs/WcojSoundness.lean` | **Theorem 4a & 4b**: `RoleQueryIndex` two-sided sandwich exactness & Leapfrog Triejoin sorted intersection / cyclic triangle exactness |
-| `lean/SroiqProofs/StratifiedDatalog.lean` | **Theorem 5a–5h**: Stratified Datalog uniqueness, `O(1)` unchanged-stratum skip, stratum-by-stratum FBF exactness, key-local SHACL maintenance, canonical `owl:sameAs` quotient soundness/completeness, & hybrid $\bot$-locality non-interference |
+| `lean/SroiqProofs/StratifiedDatalog.lean` | **Theorem 5a–5n**: Stratified Datalog uniqueness, `O(1)` unchanged-stratum skip, stratum-by-stratum FBF exactness, key-local SHACL maintenance, canonical `owl:sameAs` quotient soundness/completeness, redundant `owl:sameAs` retraction & component-local split FBF exactness, `O(1)` `DifferentIndividuals` clash conservation, & component-local hybrid $\bot$-locality delta coupling |
 | `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates`, kernel-verified via `by decide` & constructive modus ponens |
-| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 53 exported theorems & certificates |
+| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 59 exported theorems & certificates |
 | `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
 | `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
 | `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
@@ -54,7 +54,7 @@ cd paper/lean
 
 Expected final line:
 ```text
-==> PASS: 53 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 59 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
 ```
 
 ## 2. Verify Cryptographic Checksums

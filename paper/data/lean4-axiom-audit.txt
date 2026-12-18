@@ -50,6 +50,12 @@ Build completed successfully (22 jobs).
 'SroiqProofs.equiv_quotient_complete' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.equiv_quotient_iff' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.hybrid_rl_pure_sound' does not depend on any axioms
+'SroiqProofs.redundant_same_retraction_exact' does not depend on any axioms
+'SroiqProofs.local_equality_split_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.diff_clash_merge_exact' does not depend on any axioms
+'SroiqProofs.diff_clash_local_split_count_exact' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.diff_clash_count_pos_iff' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.hybrid_local_delta_coupling_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -57,4 +63,4 @@ Build completed successfully (22 jobs).
 'SroiqModel_b_not_sub_a.b_not_sub_a_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqConstructive_a_sub_c.a_sub_c' does not depend on any axioms
 'SroiqProofs.sample_b_not_sub_a_semantically_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
-==> PASS: 53 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 59 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).

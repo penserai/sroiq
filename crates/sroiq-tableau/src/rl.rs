@@ -867,10 +867,21 @@ pub struct RlProgram {
     explicit_same_by_ind: FxMap<IndividualName, FxSet<Vec<IndividualName>>>,
     /// Exact multiplicities of explicit `Axiom::DifferentIndividuals(inds)`.
     explicit_diff_axioms: FxMap<Vec<IndividualName>, usize>,
-    /// Compiled pairwise distinctness constraints from active `explicit_diff_axioms`.
-    diff_pairs: FxSet<(IndividualName, IndividualName)>,
-    /// True iff any active `DifferentIndividuals` lists the same individual twice.
-    self_diff_clash: bool,
+    /// Reference-counted active unordered distinct pairs `(a, b)` (`a < b`)
+    /// derived from `explicit_diff_axioms`, maintained incrementally in
+    /// `O(|inds|^2)` per axiom delta without rescanning all `DifferentIndividuals`.
+    diff_pair_counts: FxMap<(IndividualName, IndividualName), usize>,
+    /// Inverted adjacency index `ind -> distinct partners` for active pairs in
+    /// `diff_pair_counts`, enabling `O(min(|C_a|, |C_b|) * deg_diff)` clash
+    /// maintenance on `owl:sameAs` merges and local splits.
+    diff_by_ind: FxMap<IndividualName, FxSet<IndividualName>>,
+    /// Number of duplicate self-pairs `(a == b)` across active
+    /// `DifferentIndividuals` axioms (e.g. `DifferentIndividuals([a, a])`).
+    self_diff_clash_count: usize,
+    /// Exact number of active distinct pairs `(a, b)` in `diff_pair_counts`
+    /// currently sharing an equivalence class (`equiv.find(a) == equiv.find(b)`),
+    /// enabling strict `O(1)` `eq-diff1/2/3` clash checks!
+    active_diff_clash_count: usize,
 
     /// Set after `saturate()` / `apply_delta*()`. `inconsistent` ⇔ a clash holds.
     inconsistent: bool,
@@ -1581,22 +1592,156 @@ impl RlProgram {
         self.equiv.find(ind)
     }
 
-    fn rebuild_diff_pairs(&mut self) {
-        self.diff_pairs.clear();
-        self.self_diff_clash = false;
+    /// Update the multiplicity of `Axiom::DifferentIndividuals(inds)` and
+    /// incrementally maintain `diff_pair_counts`, `diff_by_ind`,
+    /// `self_diff_clash_count`, and `active_diff_clash_count` in `O(|inds|^2)`.
+    fn set_explicit_diff_count(&mut self, inds: &[IndividualName], new_cnt: usize) {
+        let was_active = self.explicit_diff_axioms.get(inds).copied().unwrap_or(0) > 0;
+        if new_cnt == 0 {
+            self.explicit_diff_axioms.swap_remove(inds);
+        } else {
+            self.explicit_diff_axioms.insert(inds.to_vec(), new_cnt);
+        }
+        let is_active = new_cnt > 0;
+        if was_active == is_active || inds.len() < 2 {
+            return;
+        }
+        if is_active {
+            for i in 0..inds.len() {
+                let a = inds[i];
+                for &b in &inds[(i + 1)..] {
+                    if a == b {
+                        self.self_diff_clash_count += 1;
+                    } else {
+                        let pair = if a < b { (a, b) } else { (b, a) };
+                        let cnt = self.diff_pair_counts.entry(pair).or_default();
+                        *cnt += 1;
+                        if *cnt == 1 {
+                            self.diff_by_ind.entry(pair.0).or_default().insert(pair.1);
+                            self.diff_by_ind.entry(pair.1).or_default().insert(pair.0);
+                            if self.equiv.find(pair.0) == self.equiv.find(pair.1) {
+                                self.active_diff_clash_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..inds.len() {
+                let a = inds[i];
+                for &b in &inds[(i + 1)..] {
+                    if a == b {
+                        self.self_diff_clash_count -= 1;
+                    } else {
+                        let pair = if a < b { (a, b) } else { (b, a) };
+                        let became_zero = if let Some(cnt) = self.diff_pair_counts.get_mut(&pair) {
+                            *cnt -= 1;
+                            *cnt == 0
+                        } else {
+                            false
+                        };
+                        if became_zero {
+                            self.diff_pair_counts.swap_remove(&pair);
+                            if let Some(partners) = self.diff_by_ind.get_mut(&pair.0) {
+                                partners.swap_remove(&pair.1);
+                                if partners.is_empty() {
+                                    self.diff_by_ind.swap_remove(&pair.0);
+                                }
+                            }
+                            if let Some(partners) = self.diff_by_ind.get_mut(&pair.1) {
+                                partners.swap_remove(&pair.0);
+                                if partners.is_empty() {
+                                    self.diff_by_ind.swap_remove(&pair.1);
+                                }
+                            }
+                            if self.equiv.find(pair.0) == self.equiv.find(pair.1) {
+                                self.active_diff_clash_count -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Increment `active_diff_clash_count` for all distinct pairs `(u, v)`
+    /// crossing between two currently disjoint equivalence classes `ra != rb`.
+    /// Must be called right BEFORE `self.equiv.union(ra, rb, ...)`.
+    #[inline]
+    fn record_diff_clashes_for_merge(&mut self, ra: IndividualName, rb: IndividualName) {
+        if self.diff_by_ind.is_empty() || ra == rb {
+            return;
+        }
+        let ma_len = self.equiv.members_slice(ra).map_or(1, <[IndividualName]>::len);
+        let mb_len = self.equiv.members_slice(rb).map_or(1, <[IndividualName]>::len);
+        let (small_root, other_root) = if ma_len <= mb_len { (ra, rb) } else { (rb, ra) };
+        let small_slice: &[IndividualName] = self
+            .equiv
+            .members_slice(small_root)
+            .unwrap_or(std::slice::from_ref(&small_root));
+        let mut newly_clashing = 0usize;
+        for &u in small_slice {
+            if let Some(partners) = self.diff_by_ind.get(&u) {
+                for &v in partners {
+                    if self.equiv.find(v) == other_root {
+                        newly_clashing += 1;
+                    }
+                }
+            }
+        }
+        self.active_diff_clash_count += newly_clashing;
+    }
+
+    /// Count active distinct pairs `(u, v)` (`u < v`) whose endpoints lie inside
+    /// a closed union of equivalence classes `affected_members` and currently
+    /// satisfy `equiv.find(u) == equiv.find(v)`.
+    fn count_diff_clashes_within(&self, affected_members: &FxSet<IndividualName>) -> usize {
+        if self.diff_by_ind.is_empty() {
+            return 0;
+        }
+        let mut clashes = 0usize;
+        for &u in affected_members {
+            if let Some(partners) = self.diff_by_ind.get(&u) {
+                let ru = self.equiv.find(u);
+                for &v in partners {
+                    if u < v && self.equiv.find(v) == ru {
+                        clashes += 1;
+                    }
+                }
+            }
+        }
+        clashes
+    }
+
+    /// Full linear rebuild of `diff_pair_counts`, `diff_by_ind`,
+    /// `self_diff_clash_count`, and `active_diff_clash_count` from
+    /// `explicit_diff_axioms` and `self.equiv` (used only during initial
+    /// saturation and binary snapshot reload, never during incremental deltas).
+    pub(crate) fn rebuild_diff_pairs(&mut self) {
+        self.diff_pair_counts.clear();
+        self.diff_by_ind.clear();
+        self.self_diff_clash_count = 0;
+        self.active_diff_clash_count = 0;
         for (inds, &cnt) in &self.explicit_diff_axioms {
             if cnt == 0 || inds.len() < 2 {
                 continue;
             }
             for i in 0..inds.len() {
-                for j in (i + 1)..inds.len() {
-                    let a = inds[i];
-                    let b = inds[j];
+                let a = inds[i];
+                for &b in &inds[(i + 1)..] {
                     if a == b {
-                        self.self_diff_clash = true;
+                        self.self_diff_clash_count += 1;
                     } else {
                         let pair = if a < b { (a, b) } else { (b, a) };
-                        self.diff_pairs.insert(pair);
+                        let entry = self.diff_pair_counts.entry(pair).or_default();
+                        *entry += 1;
+                        if *entry == 1 {
+                            self.diff_by_ind.entry(pair.0).or_default().insert(pair.1);
+                            self.diff_by_ind.entry(pair.1).or_default().insert(pair.0);
+                            if self.equiv.find(pair.0) == self.equiv.find(pair.1) {
+                                self.active_diff_clash_count += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -2025,6 +2170,7 @@ impl RlProgram {
             }
         }
 
+        self.record_diff_clashes_for_merge(ra, rb);
         let Some((keep, drop, keep_was_named, drop_was_named)) =
             self.equiv.union(ra, rb, &self.named_individual_slots)
         else {
@@ -3069,6 +3215,7 @@ impl RlProgram {
 
         // Seed initial explicit `SameIndividual` equivalence classes in deterministic order.
         self.equiv.clear();
+        self.active_diff_clash_count = 0;
         if !self.explicit_same_axioms.is_empty() {
             let mut same_lists: Vec<Vec<IndividualName>> = self
                 .explicit_same_axioms
@@ -3080,7 +3227,12 @@ impl RlProgram {
             for inds in same_lists {
                 let first = inds[0];
                 for &other in &inds[1..] {
-                    self.equiv.union(first, other, &self.named_individual_slots);
+                    let ra = self.equiv.find(first);
+                    let rb = self.equiv.find(other);
+                    if ra != rb {
+                        self.record_diff_clashes_for_merge(ra, rb);
+                        self.equiv.union(ra, rb, &self.named_individual_slots);
+                    }
                 }
             }
         }
@@ -3439,13 +3591,8 @@ impl RlProgram {
         // class/role facts or equivalence classes; only updates clash state).
         if class_old_new.is_empty() && role_old_new.is_empty() && same_old_new.is_empty() {
             for (inds, _, new) in diff_old_new {
-                if new == 0 {
-                    self.explicit_diff_axioms.swap_remove(&inds);
-                } else {
-                    self.explicit_diff_axioms.insert(inds, new);
-                }
+                self.set_explicit_diff_count(&inds, new);
             }
-            self.rebuild_diff_pairs();
             if prev_inconsistent {
                 if removed_effective_diff {
                     self.inconsistent = false;
@@ -3518,14 +3665,9 @@ impl RlProgram {
                     self.set_explicit_same_count(inds, *new);
                 }
                 for (inds, _, new) in &diff_old_new {
-                    if *new == 0 {
-                        self.explicit_diff_axioms.swap_remove(inds);
-                    } else {
-                        self.explicit_diff_axioms.insert(inds.clone(), *new);
-                    }
+                    self.set_explicit_diff_count(inds, *new);
                 }
                 if !diff_old_new.is_empty() {
-                    self.rebuild_diff_pairs();
                     if prev_inconsistent {
                         if removed_effective_diff {
                             self.inconsistent = false;
@@ -3709,14 +3851,7 @@ impl RlProgram {
             self.role_store.set_explicit_count(key.0, key.1, key.2, new);
         }
         for (inds, _, new) in &diff_old_new {
-            if *new == 0 {
-                self.explicit_diff_axioms.swap_remove(inds);
-            } else {
-                self.explicit_diff_axioms.insert(inds.clone(), *new);
-            }
-        }
-        if !diff_old_new.is_empty() {
-            self.rebuild_diff_pairs();
+            self.set_explicit_diff_count(inds, *new);
         }
         for &(c, a) in &overdeleted_class {
             self.remove_class_live(c, a);
@@ -4071,15 +4206,9 @@ impl RlProgram {
             self.set_explicit_same_count(inds, *new);
         }
         for (inds, _, new) in diff_old_new {
-            if *new == 0 {
-                self.explicit_diff_axioms.swap_remove(inds);
-            } else {
-                self.explicit_diff_axioms.insert(inds.clone(), *new);
-            }
+            self.set_explicit_diff_count(inds, *new);
         }
-        if !diff_old_new.is_empty() {
-            self.rebuild_diff_pairs();
-        }
+        let post_diff_clash_count = self.active_diff_clash_count;
 
         let mut pending_class: VecDeque<(ConceptName, IndividualName)> =
             VecDeque::with_capacity(seed_add_class.len());
@@ -4161,6 +4290,7 @@ impl RlProgram {
             if let Some(snap) = equiv_snap {
                 self.equiv = snap;
             }
+            self.active_diff_clash_count = post_diff_clash_count;
             for &(key, old, _) in class_old_new {
                 self.class_store.set_explicit_count(key.0, key.1, old);
             }
@@ -4171,14 +4301,7 @@ impl RlProgram {
                 self.set_explicit_same_count(inds, *old);
             }
             for (inds, old, _) in diff_old_new {
-                if *old == 0 {
-                    self.explicit_diff_axioms.swap_remove(inds);
-                } else {
-                    self.explicit_diff_axioms.insert(inds.clone(), *old);
-                }
-            }
-            if !diff_old_new.is_empty() {
-                self.rebuild_diff_pairs();
+                self.set_explicit_diff_count(inds, *old);
             }
             self.inconsistent = prev_inconsistent;
             return Err(cancelled);
@@ -4615,15 +4738,10 @@ impl RlProgram {
             self.set_explicit_same_count(inds, *new);
         }
         for (inds, _, new) in diff_old_new {
-            if *new == 0 {
-                self.explicit_diff_axioms.swap_remove(inds);
-            } else {
-                self.explicit_diff_axioms.insert(inds.clone(), *new);
-            }
+            self.set_explicit_diff_count(inds, *new);
         }
-        if !diff_old_new.is_empty() {
-            self.rebuild_diff_pairs();
-        }
+        let post_diff_clash_count = self.active_diff_clash_count;
+        let old_local_clashes = self.count_diff_clashes_within(&affected_members);
         for &(c, a) in &overdeleted_class {
             self.remove_class_live(c, a);
         }
@@ -4632,6 +4750,9 @@ impl RlProgram {
         }
         self.equiv
             .replace_components(&affected_old_reps, new_groups, &self.named_individual_slots);
+        let new_local_clashes = self.count_diff_clashes_within(&affected_members);
+        self.active_diff_clash_count =
+            self.active_diff_clash_count - old_local_clashes + new_local_clashes;
 
         // 5. B-step (1-step backward re-derivation on surviving `M \ D` for
         //    canonical post-delta reps) + local explicit re-seeding of
@@ -4667,6 +4788,7 @@ impl RlProgram {
         }
         if bstep_cancelled {
             self.equiv.restore_components(&affected_members, equiv_snap);
+            self.active_diff_clash_count = post_diff_clash_count;
             for (inds, old, _) in same_old_new {
                 self.set_explicit_same_count(inds, *old);
             }
@@ -4768,6 +4890,7 @@ impl RlProgram {
                 self.remove_role_live(r, a, b);
             }
             self.equiv.restore_components(&affected_members, equiv_snap);
+            self.active_diff_clash_count = post_diff_clash_count;
             for (inds, old, _) in same_old_new {
                 self.set_explicit_same_count(inds, *old);
             }
@@ -4952,18 +5075,12 @@ impl RlProgram {
             candidate.set_explicit_same_count(inds, *new);
         }
         for (inds, _, new) in diff_old_new {
-            if *new == 0 {
-                candidate.explicit_diff_axioms.swap_remove(inds);
-            } else {
-                candidate.explicit_diff_axioms.insert(inds.clone(), *new);
-            }
-        }
-        if !diff_old_new.is_empty() {
-            candidate.rebuild_diff_pairs();
+            candidate.set_explicit_diff_count(inds, *new);
         }
         candidate.class_store.clear_live();
         candidate.role_store.reset_all_live_to_unseeded();
         candidate.equiv.clear();
+        candidate.active_diff_clash_count = 0;
         candidate.inconsistent = false;
         candidate.saturated = false;
         candidate.saturate_live_only(cancel)?;
@@ -5075,14 +5192,7 @@ impl RlProgram {
             self.role_store.set_explicit_count(key.0, key.1, key.2, old);
         }
         for (inds, old, _) in diff_old_new {
-            if *old == 0 {
-                self.explicit_diff_axioms.swap_remove(inds);
-            } else {
-                self.explicit_diff_axioms.insert(inds.clone(), *old);
-            }
-        }
-        if !diff_old_new.is_empty() {
-            self.rebuild_diff_pairs();
+            self.set_explicit_diff_count(inds, *old);
         }
         self.inconsistent = prev_inconsistent;
     }
@@ -5647,16 +5757,12 @@ impl RlProgram {
 
     /// `eq-diff1/2/3`: `DifferentIndividuals(a, b) ∧ a = b → ⊥` (including
     /// duplicate entries within the same `DifferentIndividuals` axiom).
+    ///
+    /// Runs in strict `O(1)` time via the incrementally maintained
+    /// `self_diff_clash_count` and `active_diff_clash_count` invariants.
+    #[inline]
     fn has_different_individuals_clash(&self) -> bool {
-        if self.self_diff_clash {
-            return true;
-        }
-        if self.diff_pairs.is_empty() || self.equiv.is_empty() {
-            return false;
-        }
-        self.diff_pairs
-            .iter()
-            .any(|&(a, b)| self.equiv.find(a) == self.equiv.find(b))
+        self.self_diff_clash_count > 0 || self.active_diff_clash_count > 0
     }
 
     /// Incremental `O(|net_added|)` clash check when `self.inconsistent` was

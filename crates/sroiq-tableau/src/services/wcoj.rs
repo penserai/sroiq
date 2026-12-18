@@ -872,14 +872,10 @@ fn evaluate_wcoj_general(
         && root_cands.len() >= PAR_WCOJ_THRESHOLD
         && rayon::current_num_threads() > 1
     {
+        let chunk_size = (root_cands.len() / (rayon::current_num_threads() * 4)).clamp(32, 512);
         let chunks: Result<Vec<Vec<WcojRow>>, ReasonerError> = root_cands
-            .par_iter()
-            .map(|&root_val| {
-                for &r in &loops_at[0] {
-                    if !session.is_related(root_val, r, root_val)? {
-                        return Ok(Vec::new());
-                    }
-                }
+            .par_chunks(chunk_size)
+            .map(|slice| {
                 let mut ctx = WcojCtx {
                     session,
                     token,
@@ -894,8 +890,20 @@ fn evaluate_wcoj_general(
                     results: Vec::new(),
                 };
                 let mut binding = vec![IndividualName::from_raw(0); var_order.len()];
-                binding[0] = root_val;
-                dfs(&mut ctx, 1, &mut binding)?;
+                for &root_val in slice {
+                    let mut ok = true;
+                    for &r in &loops_at[0] {
+                        if !session.is_related(root_val, r, root_val)? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    binding[0] = root_val;
+                    dfs(&mut ctx, 1, &mut binding)?;
+                }
                 Ok(ctx.results)
             })
             .collect();

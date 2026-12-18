@@ -4911,7 +4911,7 @@ impl ReasonerSession {
         &self,
         token: Option<&CancellationToken>,
     ) -> Result<Option<&crate::rl::RlProgram>, ReasonerError> {
-        if !crate::rl::realize_supported_validated(&self.compiled().source_ontology) {
+        if !self.compiled().is_rl_realize_supported() {
             return Ok(None);
         }
         let dummy;

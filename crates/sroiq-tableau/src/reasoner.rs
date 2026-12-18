@@ -2349,6 +2349,10 @@ pub struct CompiledOntology {
     unrewritten_augmentations: Arc<Vec<Axiom>>,
     pub(crate) builtin_roles: crate::builtins::BuiltinRoles,
     pub(crate) nonempty_fast_index: Arc<std::sync::OnceLock<crate::services::nonempty::NonemptyFastIndex>>,
+    /// Cached result of `crate::rl::realize_supported_validated(&self.source_ontology)`
+    /// so repeated `object_property_values` / `is_related` / WCOJ calls check
+    /// RL-exact eligibility in O(1) instead of rescanning all source axioms.
+    pub(crate) rl_realize_supported: Arc<std::sync::OnceLock<bool>>,
     /// Phase 13 — recognised absorption pre-pass over the source
     /// ontology. Computed once at compile time, propagated to
     /// extensions unchanged. Consumers (clausifier integration,
@@ -2438,6 +2442,16 @@ pub enum DefinitionPreparation {
 }
 
 impl CompiledOntology {
+    /// Cached O(1) check for whether `self.source_ontology` lies completely
+    /// inside the exact OWL 2 RL realization fragment.
+    #[inline]
+    #[must_use]
+    pub fn is_rl_realize_supported(&self) -> bool {
+        *self
+            .rl_realize_supported
+            .get_or_init(|| crate::rl::realize_supported_validated(&self.source_ontology))
+    }
+
     /// True when the compiled clause/definition/absorption set has no syntactic
     /// disjunctive branching (`head.len() > 1`, `Definition::Or` with `>= 2`
     /// disjuncts, non-zero `AtMost` / `DataAtMost`, or disjunctive absorbed
@@ -2899,6 +2913,7 @@ impl CompiledOntology {
             clausifier_state,
             builtin_roles: crate::builtins::scan(&source_ontology),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
+            rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
             population,
             source_ontology,
             definition_plan,
@@ -3275,6 +3290,7 @@ impl CompiledOntology {
             clausifier_state: extension.state,
             builtin_roles,
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
+            rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
             population: if Arc::ptr_eq(&source_ontology, &self.source_ontology) {
                 self.population.clone()
             } else {
@@ -3409,6 +3425,7 @@ impl CompiledOntology {
             clausifier_state,
             builtin_roles: crate::builtins::rescan(&source_ontology, &self.builtin_roles),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
+            rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
             population: Arc::new(crate::population::derive(
                 source_ontology.clone(),
                 crate::population::Limits::default(),
@@ -3552,6 +3569,7 @@ impl CompiledOntology {
             clausifier_state,
             builtin_roles: crate::builtins::rescan(&source_ontology, &self.builtin_roles),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
+            rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
             population: Arc::new(crate::population::derive(
                 source_ontology.clone(),
                 crate::population::Limits::default(),
@@ -3669,6 +3687,7 @@ impl CompiledOntology {
             clausifier_state,
             builtin_roles: crate::builtins::rescan(&source_ontology, &self.builtin_roles),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
+            rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
             population: Arc::new(crate::population::derive(
                 source_ontology.clone(),
                 crate::population::Limits::default(),

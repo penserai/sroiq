@@ -14,7 +14,9 @@
 //!    triple graph
 //! 5. Byte-determinism verification across `threads = 1` vs `auto` (on small tier)
 
-use sroiq_io::{StreamOptions, StreamingAboxSink, stream_ntriples_abox};
+use sroiq_io::{
+    ParallelStreamOptions, StreamOptions, StreamingAboxSink, stream_ntriples_abox_parallel,
+};
 use sroiq_syntax::{Axiom, Concept, ConceptName, IndividualName, Interner, Ontology, Role, RoleName, SubRoleExpression};
 use sroiq_tableau::rl::RlProgram;
 use std::io::{BufReader, Read};
@@ -333,12 +335,15 @@ fn run_tier(num_univs: usize, threads: Option<usize>) {
         let t_load = Instant::now();
         let stream = LubmNtStream::new(num_univs);
         let reader = BufReader::with_capacity(256 * 1024, stream);
-        let stats = stream_ntriples_abox(
+        let stats = stream_ntriples_abox_parallel(
             reader,
             &mut interner,
             &mut RlProgSink(&mut prog),
-            StreamOptions {
-                intern_undeclared_vocabulary: false,
+            ParallelStreamOptions {
+                stream: StreamOptions {
+                    intern_undeclared_vocabulary: false,
+                },
+                ..ParallelStreamOptions::default()
             },
         )
         .expect("stream parse");

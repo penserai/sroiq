@@ -24,7 +24,7 @@
 
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use sroiq_syntax::{ConceptName, FxMap, IndividualName, RoleName};
+use sroiq_syntax::{ConceptName, FxMap, FxSet, IndividualName, RoleName};
 
 /// Threshold above which sorting `(u32, u32)` edge buffers uses Rayon's
 /// parallel sort (`(u32, u32)` has a total order, so output is 100% deterministic).
@@ -518,6 +518,25 @@ impl CompactClassStore {
                     f(c, IndividualName::from_raw(ind_raw));
                 }
             }
+        }
+    }
+
+    /// Visit every concept `c` with an explicit assertion `(c, a)` in strictly
+    /// ascending `ConceptName` order (`O(|explicit_concepts|)`, independent of `|I|`).
+    pub fn for_each_explicit_class_of(&self, a: IndividualName, mut f: impl FnMut(ConceptName)) {
+        if self.explicit_bits.is_empty() {
+            return;
+        }
+        let raw = a.as_u32();
+        let mut out: SmallVec<[ConceptName; 8]> = SmallVec::new();
+        for (&c, bits) in &self.explicit_bits {
+            if bits.contains(raw) {
+                out.push(c);
+            }
+        }
+        out.sort_unstable();
+        for c in out {
+            f(c);
         }
     }
 
@@ -1231,6 +1250,54 @@ impl PerRoleStore {
             for (a, b) in extra {
                 f(a, b);
             }
+        }
+    }
+
+    /// Visit every explicit `(a, b)` edge touching at least one individual in
+    /// `members` in strictly ascending `(a, b)` order, in
+    /// `O(sum_{m in members} deg(m) + |explicit_overrides|)` time (independent
+    /// of total graph size `|E|`).
+    pub fn for_each_explicit_touching(
+        &self,
+        members: &FxSet<u32>,
+        mut f: impl FnMut(u32, u32),
+    ) {
+        if self.explicit_unique_count == 0 || members.is_empty() {
+            return;
+        }
+        let mut found: Vec<(u32, u32)> = Vec::new();
+        for &m in members {
+            if let Some((start, end)) = self.pso.range(m) {
+                for (offset, &b) in self.pso.values[start..end].iter().enumerate() {
+                    let is_ex = if !self.explicit_overrides.is_empty()
+                        && let Some(&cnt) = self.explicit_overrides.get(&(m, b))
+                    {
+                        cnt > 0
+                    } else {
+                        bit_get(&self.csr_explicit_bits, start + offset)
+                    };
+                    if is_ex {
+                        found.push((m, b));
+                    }
+                }
+            }
+            for &a in self.pos.slice(m) {
+                if !members.contains(&a) && self.explicit_count(a, m) > 0 {
+                    found.push((a, m));
+                }
+            }
+        }
+        if !self.explicit_overrides.is_empty() {
+            for (&(a, b), &cnt) in &self.explicit_overrides {
+                if cnt > 0 && (members.contains(&a) || members.contains(&b)) {
+                    found.push((a, b));
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        for (a, b) in found {
+            f(a, b);
         }
     }
 
@@ -2166,6 +2233,59 @@ impl CompactRoleStore {
         }
     }
 
+    /// Visit every explicit `(r, a, b)` edge touching at least one individual in
+    /// `members` in strictly ascending `(r, a, b)` order.
+    pub fn for_each_explicit_touching(
+        &self,
+        members: &FxSet<u32>,
+        mut f: impl FnMut(RoleName, IndividualName, IndividualName),
+    ) {
+        if members.is_empty() {
+            return;
+        }
+        let mut role_names: Vec<RoleName> = self
+            .roles
+            .iter()
+            .filter_map(|(&r, s)| (s.explicit_unique_count > 0).then_some(r))
+            .collect();
+        role_names.sort_unstable();
+        for r in role_names {
+            if let Some(store) = self.roles.get(&r) {
+                store.for_each_explicit_touching(members, |a, b| {
+                    f(r, IndividualName::from_raw(a), IndividualName::from_raw(b));
+                });
+            }
+        }
+    }
+
+    /// Visit every live `(r, a, b)` edge incident to `ind` (`a == ind` or
+    /// `b == ind`) in deterministic role order.
+    pub fn for_each_live_incident_to(
+        &self,
+        ind: IndividualName,
+        mut f: impl FnMut(RoleName, IndividualName, IndividualName),
+    ) {
+        let raw = ind.as_u32();
+        let mut role_names: Vec<RoleName> = self
+            .roles
+            .iter()
+            .filter_map(|(&r, s)| (s.has_source(raw) || s.has_target(raw)).then_some(r))
+            .collect();
+        role_names.sort_unstable();
+        for r in role_names {
+            if let Some(store) = self.roles.get(&r) {
+                store.for_each_target(raw, |y| {
+                    f(r, ind, IndividualName::from_raw(y));
+                });
+                store.for_each_source(raw, |x| {
+                    if x != raw {
+                        f(r, IndividualName::from_raw(x), ind);
+                    }
+                });
+            }
+        }
+    }
+
     #[inline]
     pub fn insert_live(&mut self, r: RoleName, a: IndividualName, b: IndividualName) -> bool {
         self.roles
@@ -2227,6 +2347,676 @@ impl CompactRoleStore {
             total += v.capacity() * std::mem::size_of::<(u32, u32)>();
         }
         total
+    }
+}
+
+// =========================================================== binary snapshot IO
+
+const STORE_BIN_CHUNK_BYTES: usize = 64 * 1024;
+
+fn write_u16_le(w: &mut impl std::io::Write, v: u16) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u32_le(w: &mut impl std::io::Write, v: u32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u64_le(w: &mut impl std::io::Write, v: u64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn read_u8(r: &mut impl std::io::Read) -> std::io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn read_u16_le(r: &mut impl std::io::Read) -> std::io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_u32_le(r: &mut impl std::io::Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_usize_checked(r: &mut impl std::io::Read) -> std::io::Result<usize> {
+    let v = read_u64_le(r)?;
+    usize::try_from(v).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "store binary length overflows usize",
+        )
+    })
+}
+
+fn write_u32_slice_le(w: &mut impl std::io::Write, slice: &[u32]) -> std::io::Result<()> {
+    write_u64_le(w, slice.len() as u64)?;
+    let mut buf = [0u8; STORE_BIN_CHUNK_BYTES];
+    let elems = STORE_BIN_CHUNK_BYTES / 4;
+    for chunk in slice.chunks(elems) {
+        for (i, &val) in chunk.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        w.write_all(&buf[..chunk.len() * 4])?;
+    }
+    Ok(())
+}
+
+fn read_u32_vec_le(r: &mut impl std::io::Read) -> std::io::Result<Vec<u32>> {
+    let len = read_usize_checked(r)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "store u32 vec length exceeds available memory",
+        )
+    })?;
+    let mut buf = [0u8; STORE_BIN_CHUNK_BYTES];
+    let elems = STORE_BIN_CHUNK_BYTES / 4;
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(elems);
+        let bytes = &mut buf[..take * 4];
+        r.read_exact(bytes)?;
+        for b in bytes.chunks_exact(4) {
+            out.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        }
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+fn write_u64_slice_le(w: &mut impl std::io::Write, slice: &[u64]) -> std::io::Result<()> {
+    write_u64_le(w, slice.len() as u64)?;
+    let mut buf = [0u8; STORE_BIN_CHUNK_BYTES];
+    let elems = STORE_BIN_CHUNK_BYTES / 8;
+    for chunk in slice.chunks(elems) {
+        for (i, &val) in chunk.iter().enumerate() {
+            buf[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        w.write_all(&buf[..chunk.len() * 8])?;
+    }
+    Ok(())
+}
+
+fn read_u64_vec_le(r: &mut impl std::io::Read) -> std::io::Result<Vec<u64>> {
+    let len = read_usize_checked(r)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "store u64 vec length exceeds available memory",
+        )
+    })?;
+    let mut buf = [0u8; STORE_BIN_CHUNK_BYTES];
+    let elems = STORE_BIN_CHUNK_BYTES / 8;
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(elems);
+        let bytes = &mut buf[..take * 8];
+        r.read_exact(bytes)?;
+        for b in bytes.chunks_exact(8) {
+            out.push(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]));
+        }
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+impl PagedBitset {
+    pub(crate) fn write_binary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        write_u64_le(w, self.len as u64)?;
+        write_u32_slice_le(w, &self.synth)?;
+        write_u64_le(w, self.pages.len() as u64)?;
+        let non_empty: u64 = self.pages.iter().filter(|p| p.is_some()).count() as u64;
+        write_u64_le(w, non_empty)?;
+        let mut page_buf = [0u8; PAGE_WORDS * 8];
+        for (idx, slot) in self.pages.iter().enumerate() {
+            if let Some(page) = slot {
+                write_u32_le(w, idx as u32)?;
+                write_u16_le(w, page.count)?;
+                for (wi, &word) in page.words.iter().enumerate() {
+                    page_buf[wi * 8..wi * 8 + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                w.write_all(&page_buf)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_binary(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let len = read_usize_checked(r)?;
+        let synth_vec = read_u32_vec_le(r)?;
+        let synth: SmallVec<[u32; 2]> = synth_vec.into_iter().collect();
+        let pages_len = read_usize_checked(r)?;
+        let non_empty = read_usize_checked(r)?;
+        if non_empty > pages_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "paged bitset non-empty page count exceeds pages length",
+            ));
+        }
+        let mut pages: Vec<Option<Box<BitPage>>> = Vec::new();
+        pages.try_reserve_exact(pages_len).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "paged bitset pages length exceeds available memory",
+            )
+        })?;
+        pages.resize_with(pages_len, || None);
+
+        let mut page_buf = [0u8; PAGE_WORDS * 8];
+        let mut counted = synth.len();
+        for _ in 0..non_empty {
+            let idx = read_u32_le(r)? as usize;
+            if idx >= pages_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "paged bitset page index out of bounds",
+                ));
+            }
+            let count = read_u16_le(r)?;
+            r.read_exact(&mut page_buf)?;
+            let mut words = [0u64; PAGE_WORDS];
+            let mut actual_ones = 0u32;
+            for (wi, chunk) in page_buf.chunks_exact(8).enumerate() {
+                let w = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                words[wi] = w;
+                actual_ones += w.count_ones();
+            }
+            if actual_ones != u32::from(count) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "paged bitset page popcount mismatch",
+                ));
+            }
+            counted += usize::from(count);
+            pages[idx] = Some(Box::new(BitPage { count, words }));
+        }
+        if counted != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "paged bitset total len mismatch",
+            ));
+        }
+        Ok(Self { pages, synth, len })
+    }
+}
+
+impl CompactClassStore {
+    pub(crate) fn write_binary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        // Explicit bitsets (sorted by ConceptName for determinism).
+        let mut exp_keys: Vec<ConceptName> = self.explicit_bits.keys().copied().collect();
+        exp_keys.sort_unstable();
+        write_u64_le(w, exp_keys.len() as u64)?;
+        for c in exp_keys {
+            write_u32_le(w, c.as_u32())?;
+            self.explicit_bits[&c].write_binary(w)?;
+        }
+
+        let mut ovf: Vec<(ConceptName, IndividualName, usize)> = self
+            .explicit_overflow
+            .iter()
+            .map(|(&(c, a), &cnt)| (c, a, cnt))
+            .collect();
+        ovf.sort_unstable();
+        write_u64_le(w, ovf.len() as u64)?;
+        for (c, a, cnt) in ovf {
+            write_u32_le(w, c.as_u32())?;
+            write_u32_le(w, a.as_u32())?;
+            write_u64_le(w, cnt as u64)?;
+        }
+        write_u64_le(w, self.explicit_unique_len as u64)?;
+
+        // Dense concept slots.
+        let slot_raws: Vec<u32> = self.slot_to_concept.iter().map(|c| c.as_u32()).collect();
+        write_u32_slice_le(w, &slot_raws)?;
+
+        // Live forward index (by_concept).
+        let mut live_keys: Vec<ConceptName> = self.by_concept.keys().copied().collect();
+        live_keys.sort_unstable();
+        write_u64_le(w, live_keys.len() as u64)?;
+        for c in live_keys {
+            write_u32_le(w, c.as_u32())?;
+            self.by_concept[&c].write_binary(w)?;
+        }
+
+        // Live reverse index (by_ind).
+        match &self.by_ind {
+            ReverseClassStorage::BitMatrix {
+                words_per_ind,
+                words,
+            } => {
+                w.write_all(&[0u8])?;
+                write_u64_le(w, *words_per_ind as u64)?;
+                write_u64_slice_le(w, words)?;
+            }
+            ReverseClassStorage::SparseSlots(rows) => {
+                w.write_all(&[1u8])?;
+                write_u64_le(w, rows.len() as u64)?;
+                for row in rows {
+                    write_u32_slice_le(w, row)?;
+                }
+            }
+        }
+
+        self.active_inds.write_binary(w)?;
+
+        let mut synth_keys: Vec<u32> = self.synth_by_ind.keys().copied().collect();
+        synth_keys.sort_unstable();
+        write_u64_le(w, synth_keys.len() as u64)?;
+        for ind_raw in synth_keys {
+            write_u32_le(w, ind_raw)?;
+            let cs: Vec<u32> = self.synth_by_ind[&ind_raw]
+                .iter()
+                .map(|c| c.as_u32())
+                .collect();
+            write_u32_slice_le(w, &cs)?;
+        }
+
+        write_u64_le(w, self.live_len as u64)
+    }
+
+    pub(crate) fn read_binary(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let exp_len = read_usize_checked(r)?;
+        let mut explicit_bits: FxMap<ConceptName, PagedBitset> =
+            FxMap::with_capacity_and_hasher(exp_len.min(65_536), Default::default());
+        for _ in 0..exp_len {
+            let c = ConceptName::from_raw(read_u32_le(r)?);
+            let bs = PagedBitset::read_binary(r)?;
+            explicit_bits.insert(c, bs);
+        }
+
+        let ovf_len = read_usize_checked(r)?;
+        let mut explicit_overflow: FxMap<(ConceptName, IndividualName), usize> =
+            FxMap::with_capacity_and_hasher(ovf_len.min(65_536), Default::default());
+        for _ in 0..ovf_len {
+            let c = ConceptName::from_raw(read_u32_le(r)?);
+            let a = IndividualName::from_raw(read_u32_le(r)?);
+            let cnt = read_usize_checked(r)?;
+            explicit_overflow.insert((c, a), cnt);
+        }
+        let explicit_unique_len = read_usize_checked(r)?;
+
+        let slot_raws = read_u32_vec_le(r)?;
+        let mut slot_to_concept = Vec::with_capacity(slot_raws.len());
+        let mut concept_to_slot: FxMap<ConceptName, u32> =
+            FxMap::with_capacity_and_hasher(slot_raws.len(), Default::default());
+        for (idx, raw) in slot_raws.into_iter().enumerate() {
+            let c = ConceptName::from_raw(raw);
+            slot_to_concept.push(c);
+            concept_to_slot.insert(c, idx as u32);
+        }
+
+        let live_keys_len = read_usize_checked(r)?;
+        let mut by_concept: FxMap<ConceptName, PagedBitset> =
+            FxMap::with_capacity_and_hasher(live_keys_len.min(65_536), Default::default());
+        for _ in 0..live_keys_len {
+            let c = ConceptName::from_raw(read_u32_le(r)?);
+            let bs = PagedBitset::read_binary(r)?;
+            by_concept.insert(c, bs);
+        }
+
+        let by_ind = match read_u8(r)? {
+            0 => {
+                let words_per_ind = read_usize_checked(r)?;
+                if words_per_ind == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "bit-matrix words_per_ind cannot be zero",
+                    ));
+                }
+                let words = read_u64_vec_le(r)?;
+                if words.len() % words_per_ind != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "bit-matrix words length not divisible by words_per_ind",
+                    ));
+                }
+                ReverseClassStorage::BitMatrix {
+                    words_per_ind,
+                    words,
+                }
+            }
+            1 => {
+                let n = read_usize_checked(r)?;
+                let mut rows: Vec<SmallVec<[u32; 4]>> = Vec::new();
+                rows.try_reserve_exact(n).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "sparse class slots length exceeds available memory",
+                    )
+                })?;
+                for _ in 0..n {
+                    rows.push(read_u32_vec_le(r)?.into_iter().collect());
+                }
+                ReverseClassStorage::SparseSlots(rows)
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unknown ReverseClassStorage tag",
+                ));
+            }
+        };
+
+        let active_inds = PagedBitset::read_binary(r)?;
+
+        let synth_len = read_usize_checked(r)?;
+        let mut synth_by_ind: FxMap<u32, SmallVec<[ConceptName; 8]>> =
+            FxMap::with_capacity_and_hasher(synth_len.min(65_536), Default::default());
+        for _ in 0..synth_len {
+            let ind_raw = read_u32_le(r)?;
+            let cs: SmallVec<[ConceptName; 8]> = read_u32_vec_le(r)?
+                .into_iter()
+                .map(ConceptName::from_raw)
+                .collect();
+            synth_by_ind.insert(ind_raw, cs);
+        }
+
+        let live_len = read_usize_checked(r)?;
+        Ok(Self {
+            explicit_bits,
+            explicit_overflow,
+            explicit_unique_len,
+            concept_to_slot,
+            slot_to_concept,
+            by_concept,
+            by_ind,
+            active_inds,
+            synth_by_ind,
+            live_len,
+        })
+    }
+}
+
+impl CsrIndex {
+    fn write_binary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        match &self.offsets {
+            CsrOffsets::Empty => {
+                w.write_all(&[0u8])?;
+            }
+            CsrOffsets::Dense(off) => {
+                w.write_all(&[1u8])?;
+                write_u32_slice_le(w, off)?;
+            }
+            CsrOffsets::Sparse { keys, offsets } => {
+                w.write_all(&[2u8])?;
+                write_u32_slice_le(w, keys)?;
+                write_u32_slice_le(w, offsets)?;
+            }
+        }
+        write_u32_slice_le(w, &self.values)
+    }
+
+    fn read_binary(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let tag = read_u8(r)?;
+        let offsets = match tag {
+            0 => CsrOffsets::Empty,
+            1 => CsrOffsets::Dense(read_u32_vec_le(r)?),
+            2 => {
+                let keys = read_u32_vec_le(r)?;
+                let off = read_u32_vec_le(r)?;
+                if off.len() != keys.len() + 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "sparse CSR offsets length mismatch",
+                    ));
+                }
+                CsrOffsets::Sparse { keys, offsets: off }
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unknown CsrOffsets tag",
+                ));
+            }
+        };
+        let values = read_u32_vec_le(r)?;
+        let val_len = values.len() as u32;
+        match &offsets {
+            CsrOffsets::Empty => {
+                if !values.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "empty CSR has non-empty values",
+                    ));
+                }
+            }
+            CsrOffsets::Dense(off) => {
+                if off.is_empty() || off[0] != 0 || *off.last().unwrap() != val_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "dense CSR offset bounds mismatch",
+                    ));
+                }
+                if off.windows(2).any(|w| w[0] > w[1]) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "dense CSR offsets not monotonic",
+                    ));
+                }
+            }
+            CsrOffsets::Sparse { offsets: off, .. } => {
+                if off.is_empty() || off[0] != 0 || *off.last().unwrap() != val_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "sparse CSR offset bounds mismatch",
+                    ));
+                }
+                if off.windows(2).any(|w| w[0] > w[1]) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "sparse CSR offsets not monotonic",
+                    ));
+                }
+            }
+        }
+        Ok(Self { offsets, values })
+    }
+}
+
+fn write_delta_map(
+    map: &FxMap<u32, SmallVec<[u32; 4]>>,
+    w: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let mut keys: Vec<u32> = map.keys().copied().collect();
+    keys.sort_unstable();
+    write_u64_le(w, keys.len() as u64)?;
+    for k in keys {
+        write_u32_le(w, k)?;
+        write_u32_slice_le(w, &map[&k])?;
+    }
+    Ok(())
+}
+
+type DeltaOverlayPair = (
+    FxMap<u32, SmallVec<[u32; 4]>>,
+    FxMap<u32, SmallVec<[u32; 4]>>,
+    usize,
+);
+
+fn read_delta_map_with_inv(r: &mut impl std::io::Read) -> std::io::Result<DeltaOverlayPair> {
+    let n = read_usize_checked(r)?;
+    let mut fwd: FxMap<u32, SmallVec<[u32; 4]>> =
+        FxMap::with_capacity_and_hasher(n.min(65_536), Default::default());
+    let mut inv: FxMap<u32, SmallVec<[u32; 4]>> =
+        FxMap::with_capacity_and_hasher(n.min(65_536), Default::default());
+    let mut count = 0usize;
+    for _ in 0..n {
+        let a = read_u32_le(r)?;
+        let mut bs: SmallVec<[u32; 4]> = read_u32_vec_le(r)?.into_iter().collect();
+        bs.sort_unstable();
+        bs.dedup();
+        for &b in &bs {
+            sorted_smallvec_insert(inv.entry(b).or_default(), a);
+            count += 1;
+        }
+        if !bs.is_empty() {
+            fwd.insert(a, bs);
+        }
+    }
+    Ok((fwd, inv, count))
+}
+
+impl PerRoleStore {
+    fn write_binary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.pso.write_binary(w)?;
+        self.pos.write_binary(w)?;
+        write_u64_slice_le(w, &self.csr_explicit_bits)?;
+        w.write_all(&[u8::from(self.live_seeded)])?;
+        write_u64_le(w, self.live_edges as u64)?;
+
+        write_delta_map(&self.delta_fwd, w)?;
+        write_delta_map(&self.delta_removed_fwd, w)?;
+
+        let mut ovr: Vec<(u32, u32, usize)> = self
+            .explicit_overrides
+            .iter()
+            .map(|(&(a, b), &cnt)| (a, b, cnt))
+            .collect();
+        ovr.sort_unstable();
+        write_u64_le(w, ovr.len() as u64)?;
+        for (a, b, cnt) in ovr {
+            write_u32_le(w, a)?;
+            write_u32_le(w, b)?;
+            write_u64_le(w, cnt as u64)?;
+        }
+        write_u64_le(w, self.explicit_unique_count as u64)
+    }
+
+    fn read_binary(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let pso = CsrIndex::read_binary(r)?;
+        let pos = CsrIndex::read_binary(r)?;
+        if pso.len() != pos.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PerRoleStore PSO/POS edge count mismatch",
+            ));
+        }
+        let csr_explicit_bits = read_u64_vec_le(r)?;
+        if csr_explicit_bits.len() < pso.len().div_ceil(64) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "PerRoleStore csr_explicit_bits truncated",
+            ));
+        }
+        let live_seeded = match read_u8(r)? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid live_seeded bool",
+                ));
+            }
+        };
+        let live_edges = read_usize_checked(r)?;
+        let (delta_fwd, delta_inv, delta_added_count) = read_delta_map_with_inv(r)?;
+        let (delta_removed_fwd, delta_removed_inv, delta_removed_count) =
+            read_delta_map_with_inv(r)?;
+
+        let ovr_len = read_usize_checked(r)?;
+        let mut explicit_overrides: FxMap<(u32, u32), usize> =
+            FxMap::with_capacity_and_hasher(ovr_len.min(65_536), Default::default());
+        for _ in 0..ovr_len {
+            let a = read_u32_le(r)?;
+            let b = read_u32_le(r)?;
+            let cnt = read_usize_checked(r)?;
+            explicit_overrides.insert((a, b), cnt);
+        }
+        let explicit_unique_count = read_usize_checked(r)?;
+
+        Ok(Self {
+            pso,
+            pos,
+            csr_explicit_bits,
+            live_seeded,
+            live_edges,
+            delta_fwd,
+            delta_inv,
+            delta_removed_fwd,
+            delta_removed_inv,
+            delta_added_count,
+            delta_removed_count,
+            explicit_overrides,
+            explicit_unique_count,
+        })
+    }
+}
+
+impl CompactRoleStore {
+    pub(crate) fn write_binary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut role_keys: Vec<RoleName> = self.roles.keys().copied().collect();
+        role_keys.sort_unstable();
+        write_u64_le(w, role_keys.len() as u64)?;
+        for r in role_keys {
+            write_u32_le(w, r.as_u32())?;
+            self.roles[&r].write_binary(w)?;
+        }
+
+        let mut staging_keys: Vec<RoleName> = self.staging.keys().copied().collect();
+        staging_keys.sort_unstable();
+        write_u64_le(w, staging_keys.len() as u64)?;
+        for r in staging_keys {
+            write_u32_le(w, r.as_u32())?;
+            let edges = &self.staging[&r];
+            write_u64_le(w, edges.len() as u64)?;
+            for &(a, b) in edges {
+                write_u32_le(w, a)?;
+                write_u32_le(w, b)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_binary(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let roles_len = read_usize_checked(r)?;
+        let mut roles: FxMap<RoleName, PerRoleStore> =
+            FxMap::with_capacity_and_hasher(roles_len.min(65_536), Default::default());
+        for _ in 0..roles_len {
+            let role = RoleName::from_raw(read_u32_le(r)?);
+            let store = PerRoleStore::read_binary(r)?;
+            roles.insert(role, store);
+        }
+
+        let staging_len = read_usize_checked(r)?;
+        let mut staging: FxMap<RoleName, Vec<(u32, u32)>> =
+            FxMap::with_capacity_and_hasher(staging_len.min(65_536), Default::default());
+        for _ in 0..staging_len {
+            let role = RoleName::from_raw(read_u32_le(r)?);
+            let edge_len = read_usize_checked(r)?;
+            let mut edges = Vec::new();
+            edges.try_reserve_exact(edge_len).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "staging edge vec exceeds available memory",
+                )
+            })?;
+            for _ in 0..edge_len {
+                let a = read_u32_le(r)?;
+                let b = read_u32_le(r)?;
+                edges.push((a, b));
+            }
+            staging.insert(role, edges);
+        }
+
+        Ok(Self { roles, staging })
     }
 }
 

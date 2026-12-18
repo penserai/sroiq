@@ -706,7 +706,7 @@ fn axiom_mentions_classes(axiom: &Axiom, targets: &BTreeSet<ConceptName>) -> boo
 fn collect_nominal_has_value_families(
     source: &Ontology,
     concept: &Concept,
-    visiting: &mut BTreeSet<ConceptName>,
+    visited: &mut BTreeSet<ConceptName>,
     families: &mut BTreeSet<(RoleName, Vec<IndividualName>)>,
 ) {
     match concept {
@@ -714,14 +714,13 @@ fn collect_nominal_has_value_families(
             if let Concept::Nominal(individual) = filler.as_ref() {
                 families.insert((*role, vec![*individual]));
             }
-            collect_nominal_has_value_families(source, filler, visiting, families);
+            collect_nominal_has_value_families(source, filler, visited, families);
         }
         Concept::Named(class) => {
-            if visiting.insert(*class) {
-                if let Some(definition) = binary_named_definition(source, *class) {
-                    collect_nominal_has_value_families(source, definition, visiting, families);
-                }
-                visiting.remove(class);
+            if visited.insert(*class)
+                && let Some(definition) = binary_named_definition(source, *class)
+            {
+                collect_nominal_has_value_families(source, definition, visited, families);
             }
         }
         Concept::Not(inner)
@@ -729,7 +728,7 @@ fn collect_nominal_has_value_families(
         | Concept::Forall(_, inner)
         | Concept::AtLeast(_, _, inner)
         | Concept::AtMost(_, _, inner) => {
-            collect_nominal_has_value_families(source, inner, visiting, families);
+            collect_nominal_has_value_families(source, inner, visited, families);
         }
         Concept::And(children) | Concept::Or(children) => {
             if let Concept::Or(children) = concept {
@@ -757,7 +756,7 @@ fn collect_nominal_has_value_families(
                 }
             }
             for child in children {
-                collect_nominal_has_value_families(source, child, visiting, families);
+                collect_nominal_has_value_families(source, child, visited, families);
             }
         }
         Concept::Top

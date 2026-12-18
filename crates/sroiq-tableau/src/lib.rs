@@ -136,7 +136,7 @@ pub use reasoner::{
     disjunct_duplicate_stats, reset_compile_count, reset_disjunct_duplicate_stats,
 };
 pub use rl::{
-    RlDeltaOutcome, RlProgram, is_rl_delta_axiom, reset_rl_classify_count,
+    RlDeltaOutcome, RlProgram, SnapshotError, is_rl_delta_axiom, reset_rl_classify_count,
     reset_rl_fbf_delta_count, reset_rl_realize_count, rl_classify_count, rl_fbf_delta_count,
     rl_realize_count,
 };

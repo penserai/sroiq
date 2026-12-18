@@ -2438,6 +2438,77 @@ pub enum DefinitionPreparation {
 }
 
 impl CompiledOntology {
+    /// True when the compiled clause/definition/absorption set has no syntactic
+    /// disjunctive branching (`head.len() > 1`, `Definition::Or` with `>= 2`
+    /// disjuncts, non-zero `AtMost` / `DataAtMost`, or disjunctive absorbed
+    /// domain/range concepts).
+    ///
+    /// On syntactically Horn ontologies, deterministic hypertableau saturation
+    /// produces exact lower bounds and negation-inert classes in milliseconds
+    /// without invoking the finite-model SAT solver, eliminating the
+    /// non-monotonic latency spike below the finite-model individual cap.
+    #[must_use]
+    pub fn is_syntactically_horn(&self) -> bool {
+        fn concept_is_horn_positive(c: &Concept) -> bool {
+            match c {
+                Concept::Top
+                | Concept::Bottom
+                | Concept::Named(_)
+                | Concept::Nominal(_)
+                | Concept::HasSelf(_)
+                | Concept::DataHasValue(_, _) => true,
+                Concept::Not(inner) => matches!(
+                    inner.as_ref(),
+                    Concept::Top
+                        | Concept::Bottom
+                        | Concept::Named(_)
+                        | Concept::Nominal(_)
+                        | Concept::HasSelf(_)
+                ),
+                Concept::And(cs) => cs.iter().all(concept_is_horn_positive),
+                Concept::Or(cs) => cs.len() <= 1 && cs.iter().all(concept_is_horn_positive),
+                Concept::Exists(_, inner)
+                | Concept::Forall(_, inner)
+                | Concept::AtLeast(_, _, inner) => concept_is_horn_positive(inner),
+                Concept::AtMost(k, _, _) => *k == 0,
+                Concept::DataSomeValuesFrom(_, _)
+                | Concept::DataAllValuesFrom(_, _)
+                | Concept::DataMinCardinality(_, _, _) => true,
+                Concept::DataMaxCardinality(k, _, _) => *k == 0,
+            }
+        }
+
+        self.clausifier_state.normalization_error.is_none()
+            && self.absorbed.iter().all(|clause| clause.head.len() <= 1)
+            && self.definitions.values().all(|def| match def {
+                Definition::Or(cs) => cs.len() <= 1,
+                Definition::AtMost(k, _, _) | Definition::DataAtMost(k, _, _) => *k == 0,
+                _ => true,
+            })
+            && self
+                .atmost_by_role
+                .values()
+                .all(|entries| entries.iter().all(|&(_, k, _)| k == 0))
+            && self
+                .atmost_inv_by_role
+                .values()
+                .all(|entries| entries.iter().all(|&(_, k, _)| k == 0))
+            && self
+                .data_atmost_by_property
+                .values()
+                .all(|entries| entries.iter().all(|&(_, k, _)| k == 0))
+            && self
+                .absorption
+                .domain_of_role
+                .values()
+                .all(|cs| cs.iter().all(concept_is_horn_positive))
+            && self
+                .absorption
+                .range_of_role
+                .values()
+                .all(|cs| cs.iter().all(concept_is_horn_positive))
+    }
+
     /// True when the disjoint union of a model of `O` and a source-nominal-free
     /// model of `(T, R) ∪ {C(probe)}` is guaranteed to be a model of
     /// `O ∪ {C(probe)}`: requires no universal role coupling (`Role::Top`), no

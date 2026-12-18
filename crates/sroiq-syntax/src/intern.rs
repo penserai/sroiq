@@ -707,6 +707,416 @@ impl Interner {
     pub fn truncate_literals(&mut self, checkpoint: usize) {
         self.literals.truncate(checkpoint);
     }
+
+    /// Write all vocabulary tables (concepts, roles, contiguous individual
+    /// arena + pre-hashed named lookup table, anonymous individual registries,
+    /// data properties, and literals) in a deterministic, zero-`unsafe`
+    /// little-endian binary format suitable for fast snapshot persistence.
+    pub fn write_binary(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        write_symbol_interner(&self.concepts, w)?;
+        write_symbol_interner(&self.roles, w)?;
+        write_individual_arena(&self.individual_arena, w)?;
+
+        let mut anon_labels: Vec<(&str, u32)> = self
+            .anonymous_individuals_by_label
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_u32()))
+            .collect();
+        anon_labels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        write_u64_le(w, anon_labels.len() as u64)?;
+        for (label, id) in anon_labels {
+            write_str_bin(w, label)?;
+            write_u32_le(w, id)?;
+        }
+
+        let mut anon_ids: Vec<u32> = self
+            .anonymous_individuals
+            .iter()
+            .map(|id| id.as_u32())
+            .collect();
+        anon_ids.sort_unstable();
+        write_u32_slice_le(w, &anon_ids)?;
+        write_u64_le(w, self.next_anonymous_individual_label as u64)?;
+
+        write_u64_le(w, self.data_properties.len() as u64)?;
+        for id in 0..self.data_properties.len() {
+            let s = self
+                .data_properties
+                .resolve(id as u32)
+                .expect("dense data property id");
+            write_str_bin(w, s)?;
+        }
+
+        write_u64_le(w, self.literals.len() as u64)?;
+        for id in 0..self.literals.len() {
+            let lit = self
+                .literals
+                .resolve(id as u32)
+                .expect("dense literal id");
+            write_str_bin(w, &lit.lexical)?;
+            write_str_bin(w, lit.datatype.iri())?;
+            match &lit.lang {
+                Some(lang) => {
+                    w.write_all(&[1u8])?;
+                    write_str_bin(w, lang)?;
+                }
+                None => {
+                    w.write_all(&[0u8])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore an [`Interner`] previously written by [`Self::write_binary`].
+    ///
+    /// Restores the contiguous [`IndividualArena`] bytes, offsets, and
+    /// open-addressing bucket table directly in bulk without re-hashing or
+    /// per-IRI heap allocation, while validating UTF-8 boundaries, offset
+    /// monotonicity, and bucket bounds.
+    pub fn read_binary(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let concepts = read_symbol_interner(r)?;
+        let roles = read_symbol_interner(r)?;
+        let individual_arena = read_individual_arena(r)?;
+        let ind_count = individual_arena.len();
+
+        let anon_label_count = read_usize_checked(r)?;
+        let mut anonymous_individuals_by_label: FxMap<Arc<str>, IndividualName> =
+            FxMap::with_capacity_and_hasher(anon_label_count.min(65_536), Default::default());
+        for _ in 0..anon_label_count {
+            let label = read_string_bin(r)?;
+            let raw = read_u32_le(r)?;
+            if (raw as usize) >= ind_count {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "anonymous individual label id out of arena bounds",
+                ));
+            }
+            anonymous_individuals_by_label
+                .insert(Arc::from(label), IndividualName::from_raw(raw));
+        }
+
+        let anon_ids = read_u32_vec_le(r)?;
+        let mut anonymous_individuals: FxSet<IndividualName> =
+            FxSet::with_capacity_and_hasher(anon_ids.len(), Default::default());
+        for raw in anon_ids {
+            if (raw as usize) >= ind_count {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "anonymous individual id out of arena bounds",
+                ));
+            }
+            anonymous_individuals.insert(IndividualName::from_raw(raw));
+        }
+        let next_anonymous_individual_label = read_usize_checked(r)?;
+
+        let dp_count = read_usize_checked(r)?;
+        let mut data_properties = StringInterner::with_capacity(dp_count.min(65_536));
+        for _ in 0..dp_count {
+            let s = read_string_bin(r)?;
+            data_properties.intern_owned(s);
+        }
+
+        let lit_count = read_usize_checked(r)?;
+        let mut literals = LiteralInterner::new();
+        for _ in 0..lit_count {
+            let lexical = read_string_bin(r)?;
+            let dt_iri = read_string_bin(r)?;
+            let mut has_lang = [0u8; 1];
+            r.read_exact(&mut has_lang)?;
+            let lang = match has_lang[0] {
+                0 => None,
+                1 => Some(read_string_bin(r)?),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid literal language flag",
+                    ));
+                }
+            };
+            let datatype = crate::datatype::Datatype::from_iri(&dt_iri);
+            literals.intern(Literal {
+                lexical,
+                datatype,
+                lang,
+            });
+        }
+
+        Ok(Self {
+            concepts,
+            roles,
+            structural_concepts: FxMap::default(),
+            chain_auxiliaries: FxMap::default(),
+            individual_arena,
+            anonymous_individuals_by_label,
+            anonymous_individuals,
+            next_anonymous_individual_label,
+            data_properties,
+            literals,
+        })
+    }
+}
+
+const BIN_CHUNK_BYTES: usize = 64 * 1024;
+
+fn write_u32_le(w: &mut impl std::io::Write, v: u32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u64_le(w: &mut impl std::io::Write, v: u64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn read_u32_le(r: &mut impl std::io::Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le(r: &mut impl std::io::Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_usize_checked(r: &mut impl std::io::Read) -> std::io::Result<usize> {
+    let v = read_u64_le(r)?;
+    usize::try_from(v).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "binary length overflows usize",
+        )
+    })
+}
+
+fn write_str_bin(w: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
+    write_u64_le(w, s.len() as u64)?;
+    w.write_all(s.as_bytes())
+}
+
+fn read_string_bin(r: &mut impl std::io::Read) -> std::io::Result<String> {
+    let len = read_usize_checked(r)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "string length exceeds available memory",
+        )
+    })?;
+    buf.resize(len, 0);
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn write_u32_slice_le(w: &mut impl std::io::Write, slice: &[u32]) -> std::io::Result<()> {
+    write_u64_le(w, slice.len() as u64)?;
+    let mut buf = [0u8; BIN_CHUNK_BYTES];
+    let elems_per_chunk = BIN_CHUNK_BYTES / 4;
+    for chunk in slice.chunks(elems_per_chunk) {
+        for (i, &val) in chunk.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        w.write_all(&buf[..chunk.len() * 4])?;
+    }
+    Ok(())
+}
+
+fn read_u32_vec_le(r: &mut impl std::io::Read) -> std::io::Result<Vec<u32>> {
+    let len = read_usize_checked(r)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "u32 array length exceeds available memory",
+        )
+    })?;
+    let mut buf = [0u8; BIN_CHUNK_BYTES];
+    let elems_per_chunk = BIN_CHUNK_BYTES / 4;
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(elems_per_chunk);
+        let bytes = &mut buf[..take * 4];
+        r.read_exact(bytes)?;
+        for b in bytes.chunks_exact(4) {
+            out.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        }
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+fn write_u64_slice_le(w: &mut impl std::io::Write, slice: &[u64]) -> std::io::Result<()> {
+    write_u64_le(w, slice.len() as u64)?;
+    let mut buf = [0u8; BIN_CHUNK_BYTES];
+    let elems_per_chunk = BIN_CHUNK_BYTES / 8;
+    for chunk in slice.chunks(elems_per_chunk) {
+        for (i, &val) in chunk.iter().enumerate() {
+            buf[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        w.write_all(&buf[..chunk.len() * 8])?;
+    }
+    Ok(())
+}
+
+fn read_u64_vec_le(r: &mut impl std::io::Read) -> std::io::Result<Vec<u64>> {
+    let len = read_usize_checked(r)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "u64 array length exceeds available memory",
+        )
+    })?;
+    let mut buf = [0u8; BIN_CHUNK_BYTES];
+    let elems_per_chunk = BIN_CHUNK_BYTES / 8;
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(elems_per_chunk);
+        let bytes = &mut buf[..take * 8];
+        r.read_exact(bytes)?;
+        for b in bytes.chunks_exact(8) {
+            out.push(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]));
+        }
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+fn write_symbol_interner(sym: &SymbolInterner, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    write_u64_le(w, sym.labels.len() as u64)?;
+    for label in &sym.labels {
+        write_str_bin(w, label.as_ref())?;
+    }
+    let mut priv_ids: Vec<u32> = sym.private.iter().copied().collect();
+    priv_ids.sort_unstable();
+    write_u32_slice_le(w, &priv_ids)
+}
+
+fn read_symbol_interner(r: &mut impl std::io::Read) -> std::io::Result<SymbolInterner> {
+    let count = read_usize_checked(r)?;
+    let mut labels: Vec<Arc<str>> = Vec::new();
+    labels.try_reserve_exact(count).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "symbol interner length exceeds available memory",
+        )
+    })?;
+    for _ in 0..count {
+        labels.push(Arc::from(read_string_bin(r)?));
+    }
+    let priv_ids = read_u32_vec_le(r)?;
+    let mut private: FxSet<u32> =
+        FxSet::with_capacity_and_hasher(priv_ids.len(), Default::default());
+    for id in priv_ids {
+        if (id as usize) >= count {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "private symbol id out of bounds",
+            ));
+        }
+        private.insert(id);
+    }
+    let mut named: FxMap<Arc<str>, u32> =
+        FxMap::with_capacity_and_hasher(count.saturating_sub(private.len()), Default::default());
+    let mut private_labels: FxSet<Arc<str>> =
+        FxSet::with_capacity_and_hasher(private.len(), Default::default());
+    for (idx, label) in labels.iter().enumerate() {
+        let id = u32::try_from(idx).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "symbol id overflow")
+        })?;
+        if private.contains(&id) {
+            private_labels.insert(Arc::clone(label));
+        } else {
+            named.insert(Arc::clone(label), id);
+        }
+    }
+    Ok(SymbolInterner {
+        labels,
+        named,
+        private_labels,
+        private,
+    })
+}
+
+fn write_individual_arena(
+    arena: &IndividualArena,
+    w: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    write_u64_le(w, arena.bytes.len() as u64)?;
+    w.write_all(&arena.bytes)?;
+    write_u64_slice_le(w, &arena.offsets)?;
+    write_u32_slice_le(w, &arena.named_buckets)?;
+    write_u64_le(w, arena.named_len as u64)
+}
+
+fn read_individual_arena(r: &mut impl std::io::Read) -> std::io::Result<IndividualArena> {
+    let bytes_len = read_usize_checked(r)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(bytes_len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "individual arena bytes length exceeds available memory",
+        )
+    })?;
+    bytes.resize(bytes_len, 0);
+    r.read_exact(&mut bytes)?;
+    let full_str = std::str::from_utf8(&bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let offsets = read_u64_vec_le(r)?;
+    if offsets.is_empty() || offsets[0] != 0 || offsets[offsets.len() - 1] != bytes_len as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corrupt individual arena offsets header/trailer",
+        ));
+    }
+    let mut prev = 0u64;
+    for &off in &offsets {
+        if off < prev || (off as usize) > bytes_len || !full_str.is_char_boundary(off as usize) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-monotonic or non-UTF8-boundary individual arena offset",
+            ));
+        }
+        prev = off;
+    }
+
+    let count = offsets.len() - 1;
+    let named_buckets = read_u32_vec_le(r)?;
+    if !named_buckets.is_empty() && !named_buckets.len().is_power_of_two() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "individual arena named_buckets length must be a power of two",
+        ));
+    }
+    let mut observed_named = 0usize;
+    for &entry in &named_buckets {
+        if entry != IndividualArena::EMPTY {
+            if (entry as usize) >= count {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "individual arena bucket entry out of bounds",
+                ));
+            }
+            observed_named += 1;
+        }
+    }
+    let named_len = read_usize_checked(r)?;
+    if named_len != observed_named {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "individual arena named_len does not match populated buckets",
+        ));
+    }
+    Ok(IndividualArena {
+        bytes,
+        offsets,
+        named_buckets,
+        named_len,
+    })
 }
 
 #[cfg(test)]

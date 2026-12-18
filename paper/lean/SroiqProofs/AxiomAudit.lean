@@ -76,6 +76,14 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.diff_clash_count_pos_iff
 #print axioms SroiqProofs.hybrid_local_delta_coupling_exact
 
+-- Theorem 6: Incremental TBox/RBox Rule Deltas, CSR `owl:sameAs` & Hash `MINUS` Exactness,
+-- & Parallel Non-Deterministic Tableau Three-Valued Soundness
+#print axioms SroiqProofs.tbox_rule_add_incremental_exact
+#print axioms SroiqProofs.tbox_rule_retract_dred_exact
+#print axioms SroiqProofs.sparql_hash_minus_exact
+#print axioms SroiqProofs.csr_same_as_canonical_join_exact
+#print axioms SroiqProofs.parallel_branch_verdict_sound
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide` & constructive modus ponens!)
 #print axioms SroiqModel_b_not_sub_a.ax_0_holds
 #print axioms SroiqModel_b_not_sub_a.ax_1_holds

@@ -1,0 +1,21 @@
+pillar,workload,metric,run1_ms,run2_ms,run3_ms,median_ms,baseline_median_ms,median_speedup_x,notes
+4A,RL 100k-ind graph (cold build+saturate),cold_ms,17.59,14.72,16.79,16.79,16.79,1.00,100000 named individuals
+4A,RL 100k-ind TBox ADD (+5000 facts),delta_ms,0.532,0.311,0.415,0.415,16.79,40.46,Monotonic ΔR+ fast path
+4A,RL 100k-ind TBox DEL (-5000 facts),delta_ms,0.838,0.514,0.584,0.584,16.79,28.75,Rule-DRed over ΔR- + B/F-step
+4A,RL 100k-ind RBox ADD (+2000 edges),delta_ms,0.219,0.159,0.157,0.159,16.79,105.60,Incremental sub-property addition
+4B,5k-node Acyclic CSR BGP (2500 rows),query_ms,3.82,3.49,3.34,3.49,,,Zero-copy CSR WCOJ + sameAs expansion
+4B,5k-hop Bidirectional CSR path (p+),query_ms,0.93,0.62,0.70,0.70,,,Bound-bound bidirectional CSR BFS
+4B,5k x 1.25k Hash OPTIONAL + Hash MINUS,query_ms,6.13,7.11,4.97,6.13,,,3750 surviving rows; exact W3C §8.2
+4B,Correlated FILTER NOT EXISTS + CONSTRUCT,query_ms,1.82,2.01,1.16,1.82,,,1250 constructed triples
+4C,Hard Non-Horn SAT (1024 leaves seq),seq_ms,24.68,23.53,23.86,23.86,23.86,1.00,Single-threaded baseline
+4C,Hard Non-Horn SAT (1024 leaves par d=3),par_ms,21.64,12.75,11.96,12.75,23.86,1.87,21 splits across 3 portfolio attempts
+4C,Hard Non-Horn UNSAT (1024 leaves seq),seq_ms,38.67,25.71,23.37,25.71,25.71,1.00,Single-threaded baseline
+4C,Hard Non-Horn UNSAT (1024 leaves par d=3),par_ms,17.59,11.29,11.93,11.93,25.71,2.16,21 splits across 3 portfolio attempts
+4C,Hard Non-Horn SAT (2048 leaves seq),seq_ms,42.42,41.93,41.35,41.93,41.93,1.00,Single-threaded baseline
+4C,Hard Non-Horn SAT (2048 leaves par d=3),par_ms,20.95,19.29,20.99,20.95,41.93,2.00,21 splits across 3 portfolio attempts
+4C,Hard Non-Horn UNSAT (2048 leaves seq),seq_ms,42.31,42.53,43.89,42.53,42.53,1.00,Single-threaded baseline
+4C,Hard Non-Horn UNSAT (2048 leaves par d=3),par_ms,19.96,20.31,22.60,20.31,42.53,2.09,21 splits across 3 portfolio attempts
+4C,Hard Non-Horn SAT (4096 leaves seq),seq_ms,79.58,83.20,71.84,79.58,79.58,1.00,Single-threaded baseline
+4C,Hard Non-Horn SAT (4096 leaves par d=3),par_ms,40.47,40.67,31.94,40.47,79.58,1.97,21 splits; run 3 reached 2.25x
+4C,Hard Non-Horn UNSAT (4096 leaves seq),seq_ms,80.29,76.38,72.18,76.38,76.38,1.00,Single-threaded baseline
+4C,Hard Non-Horn UNSAT (4096 leaves par d=3),par_ms,43.22,34.77,32.05,34.77,76.38,2.20,21 splits; run 3 reached 2.25x

@@ -25,8 +25,9 @@ and raw empirical benchmark datasets accompanying:
 | `lean/SroiqProofs/FbfSoundness.lean` | **Theorem 3a, 3b & 3c**: Backward-pruned FBF/DRed exactness, `O(\|touched\|)` cancellation rollback atomicity, & `O(\|net_added\|)` incremental clash soundness |
 | `lean/SroiqProofs/WcojSoundness.lean` | **Theorem 4a & 4b**: `RoleQueryIndex` two-sided sandwich exactness & Leapfrog Triejoin sorted intersection / cyclic triangle exactness |
 | `lean/SroiqProofs/StratifiedDatalog.lean` | **Theorem 5a–5n**: Stratified Datalog uniqueness, `O(1)` unchanged-stratum skip, stratum-by-stratum FBF exactness, key-local SHACL maintenance, canonical `owl:sameAs` quotient soundness/completeness, redundant `owl:sameAs` retraction & component-local split FBF exactness, `O(1)` `DifferentIndividuals` clash conservation, & component-local hybrid $\bot$-locality delta coupling |
+| `lean/SroiqProofs/Track4Frontiers.lean` | **Theorem 6a–6e**: Monotonic TBox/RBox rule addition exactness, Rule-DRed TBox/RBox retraction & mixed delta exactness, always-exact W3C SPARQL 1.1 §8.2 Hash `MINUS`, CSR `owl:sameAs` canonical join & member expansion exactness, & parallel non-deterministic tableau three-valued verdict soundness |
 | `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates`, kernel-verified via `by decide` & constructive modus ponens |
-| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 59 exported theorems & certificates |
+| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 64 exported theorems & certificates |
 | `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
 | `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
 | `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
@@ -36,6 +37,7 @@ and raw empirical benchmark datasets accompanying:
 | `data/scale_stress_lubm.csv` | Linear $O(N)$ scaling & Leapfrog Triejoin WCOJ (`LUBM-1`–`LUBM-200`, up to 90,200 individuals / 282,232 axioms) |
 | `data/incremental_updates.csv` | Tier 1 (1k–100k clusters), Tier 2 (single-hub `LUBM-1`), and conservative fallback (`UOBM-DL-1`, `BioPharma`) |
 | `data/rl_fbf_hub_incremental.csv` | Tier 0 backward-pruned FBF/DRed on 100%-connected hub OWL 2 RL graphs (1k–100k ind) + Naive-DRed vs. FBF ablation |
+| `data/track4_frontiers.csv` | Track 4 3-trial median benchmarks: incremental RL TBox/RBox deltas (100k ind), CSR SPARQL/bidirectional paths/Hash OPTIONAL+MINUS/CONSTRUCT, & parallel non-Horn tableau search (1k–4k leaves) |
 | `SHA256SUMS.txt` | Cryptographic SHA-256 manifest of every proof file, dataset, and manuscript source |
 
 ## 1. Machine-Verify All Paper Proofs in Lean 4 (< 5 seconds)
@@ -54,7 +56,7 @@ cd paper/lean
 
 Expected final line:
 ```text
-==> PASS: 59 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 64 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
 ```
 
 ## 2. Verify Cryptographic Checksums
@@ -83,6 +85,9 @@ cargo +1.88 run --release -p sroiq-bench --bin bench_incremental_churn
 
 # Table 6: Reproducible Standard-Corpus Suite (LUBM-10/100/1000, LUBM-Q9 CSR WCOJ, UOBM-DL + 10k OBDA, Claros, Reactome + 2k SHACL)
 ../benchmarks/reproducible/run_suite.sh --lubm-1000
+
+# Table 7: Track 4 Core-Engine Frontiers (Incremental TBox/RBox Rule-DRed, CSR SPARQL Hash Joins & Bidirectional Paths, Parallel Tableau Search)
+cargo +1.88 run --release -p sroiq-bench --bin bench_track4_frontiers
 
 # Table 1: ORE 2015 6-Track panel (streamed from Zenodo DOI 10.5281/zenodo.18578)
 python3 corpus/scripts/ore2015/run_6track_panel.py --start 0 --limit 15 --timeout 20

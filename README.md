@@ -2,17 +2,17 @@
 
 **SROIQ**[^1] is a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
 
-**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 53 Lean 4 Proofs](./paper/README.md)** · **[Reproducible Corpus Suite](./benchmarks/reproducible/README.md)**
+**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 59 Lean 4 Proofs](./paper/README.md)** · **[Reproducible Corpus Suite](./benchmarks/reproducible/README.md)**
 
 ## Highlights
 
-- **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) + Automatic Hybrid Escalation**: Hybrid architecture combining Horn-$\mathcal{SHIF}$ consequence saturation, $\mathcal{EL}$/RL/QL fast paths, full hypertableau expansion with anywhere blocking and NI-rule, source-certified finite-model & population-cancellation refutation, and automatic $\bot$-locality RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation (`HybridReasoner`).
-- **Compact Columnar Storage & High-Scale Materialization**: Packed `u32` columnar/CSR storage (`8.36 B/fact`, `32.2 B/in` incl. contiguous UTF-8 IRI arena), zero-AST streaming RDF ingestion, deterministic parallel BSP Rayon saturation (`LUBM-1000`: 250M+ facts in `94.6 s` / `3.69 GiB` RSS), and canonical-representative `owl:sameAs` union-find.
-- **Unified Stratified Datalog, SWRL, Incremental SHACL Core & Parallel CSR WCOJ SPARQL 1.1**: Tarjan-SCC stratified Datalog/SWRL (`NOT`, grouped `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`, arithmetic/string/NFA-regex/temporal built-ins), W3C SHACL Core incremental validation (`11.25 µs` p50 diffs), and deterministic parallel zero-copy CSR Leapfrog Triejoin SPARQL 1.1 (`MINUS`, full property paths, subqueries, `GROUP BY`, byte-identical across `threads ∈ {1, 2, 4, 8}`).
+- **Full OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) + Component-Local Incremental Hybrid Escalation**: Hybrid architecture combining Horn-$\mathcal{SHIF}$ consequence saturation (with parallel canonical-representative Hasse reduction), $\mathcal{EL}$/RL/QL/Horn-realization fast paths (`LUBM-1` realize in `9.1 ms`), full hypertableau expansion with anywhere blocking and NI-rule, source-certified finite-model & population-cancellation refutation, and component-local incremental $\bot$-locality RL ↔ Full $\mathcal{SROIQ}(\mathcal{D})$ escalation (`HybridReasoner`, zero full session rebuilds on deltas).
+- **Compact Columnar Storage, Parallel Zero-Alloc RDF Ingestion & Binary Snapshots**: Packed `u32` columnar/CSR storage (`8.36 B/fact`, `32.2 B/in` incl. contiguous UTF-8 IRI arena), zero-allocation parallel chunked N-Triples/N-Quads ingestion (`stream_ntriples_abox_parallel` / `stream_nquads_abox_parallel`), deterministic parallel BSP Rayon saturation (`LUBM-1000`: 250M+ facts in `28.1 s` total / `3.74 GiB` RSS), canonical-representative `owl:sameAs` union-find with component-local splits and strict $O(1)$ `DifferentIndividuals` clash tracking, and streaming FNV-1a checksummed zero-`unsafe` binary snapshots (`SROIQRL1` / `SROIQDL1` / `SROIQHB1`).
+- **Unified Stratified Datalog, SWRL, Incremental SHACL Core & Parallel CSR WCOJ SPARQL 1.1**: Tarjan-SCC stratified Datalog/SWRL (`NOT`, grouped `COUNT`/`SUM`/`MIN`/`MAX`/`AVG`, arithmetic/string/NFA-regex/temporal built-ins), W3C SHACL Core incremental validation (`23.8 µs` p50 diffs on 2,000 nodes), and deterministic parallel zero-copy CSR Leapfrog Triejoin SPARQL 1.1 (`MINUS`, full property paths, subqueries, `GROUP BY`, `LUBM-Q9` in `129.6–166.8 µs`, byte-identical across `threads ∈ {1, 2, 4, 8}`).
 - **Byte-deterministic**: Insertion-ordered `FxMap` / `BTreeSet` containers throughout (`std::collections::HashMap` denied via Clippy), verified by a 100× byte-identical determinism harness.
-- **Three-tier incremental ABox reasoning**: Backward-pruned FBF/DRed for microsecond updates (`0.3–3.8 µs` p50) on dense and hub-centric OWL 2 RL graphs, paired with sub-millisecond disjoint-union connected-component isolation and intra-component directed influence-cone isolation for full OWL 2 DL.
+- **Three-tier incremental ABox reasoning**: Backward-pruned FBF/DRed for microsecond updates (`0.38–3.9 µs` p50) on dense and hub-centric OWL 2 RL graphs, paired with sub-0.4 ms disjoint-union connected-component isolation (`0.36 ms ADD / 0.35 ms DEL` at 100k individuals) and intra-component directed influence-cone isolation for full OWL 2 DL.
 - **Explainable & concurrent**: Proof DAG, minimal-justification extraction, locality-based $\bot$-modules, rayon-parallel classify/realize, cooperative cancellation, and `ReasonerSession` over `Arc<CompiledOntology>`.
-- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all **53** propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
+- **Machine-verified proofs**: Companion research paper and zero-`sorry`, zero-Mathlib **Lean 4 (`v4.36.0`)** formalization of all **59** propositions, theorems, and exported certificates in [`paper/`](./paper/README.md).
 
 ## Quick Start
 
@@ -60,7 +60,7 @@ The `sroiq-fuzz` crate lives outside the workspace in [`fuzz/`](./fuzz) for nigh
 The preprint manuscript, compiled PDF, raw empirical benchmark datasets, SHA-256 manifest, and Lean 4 formalization live in [`paper/`](./paper/README.md):
 
 ```bash
-# Machine-verify all 53 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
+# Machine-verify all 59 theorems & exported certificates in Lean 4 v4.36.0 (< 5s, zero Mathlib)
 cd paper/lean && ./verify.sh
 
 # Or inside the pinned Docker container

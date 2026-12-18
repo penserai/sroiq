@@ -1887,3 +1887,489 @@ fn parallel_bsp_equality_byte_identical_across_thread_counts_1_2_4_8() {
         );
     }
 }
+
+#[test]
+fn component_local_same_as_split_and_redundant_retraction_match_oracle_and_scale() {
+    // TBox with NO equality-generating rules so Fast Path C1 (redundant sameAs)
+    // and Fast Path C2 (component-local sameAs split & merged retraction) fire.
+    let mut base_tbox = Ontology::new();
+    let person = base_tbox.interner_mut().intern_concept("Person");
+    let manager = base_tbox.interner_mut().intern_concept("Manager");
+    let flagged = base_tbox.interner_mut().intern_concept("Flagged");
+    let certified = base_tbox.interner_mut().intern_concept("Certified");
+    let peer = base_tbox.interner_mut().intern_concept("Peer");
+    let reports_to = base_tbox.interner_mut().intern_role("reportsTo");
+    let manages = base_tbox.interner_mut().intern_role("manages");
+    let knows = base_tbox.interner_mut().intern_role("knows");
+
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::named(manager),
+        Concept::named(person),
+    ));
+    base_tbox.add_axiom(Axiom::ObjectPropertyDomain(
+        Role::Atomic(reports_to),
+        Concept::named(person),
+    ));
+    base_tbox.add_axiom(Axiom::ObjectPropertyRange(
+        Role::Atomic(reports_to),
+        Concept::named(manager),
+    ));
+    base_tbox.add_axiom(Axiom::InverseObjectProperties(
+        Role::Atomic(reports_to),
+        Role::Atomic(manages),
+    ));
+    base_tbox.add_axiom(Axiom::TransitiveObjectProperty(Role::Atomic(reports_to)));
+    base_tbox.add_axiom(Axiom::SymmetricObjectProperty(Role::Atomic(knows)));
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::named(manager),
+        Concept::forall(Role::Atomic(manages), Concept::named(flagged)),
+    ));
+    base_tbox.add_axiom(Axiom::SubClassOf(
+        Concept::exists(Role::Atomic(reports_to), Concept::named(certified)),
+        Concept::named(peer),
+    ));
+
+    // 1. Differential parity across 60 randomized steps of SameIndividual merges,
+    //    redundant retractions, component splits, and merged-node class/role deletions.
+    let mut ont = base_tbox.clone();
+    let inds: Vec<IndividualName> = (0..10)
+        .map(|i| ont.interner_mut().intern_individual(&format!("ind_{i}")))
+        .collect();
+    let classes = [person, manager, flagged, certified, peer];
+    let roles = [reports_to, manages, knows];
+    let mut live_abox: Vec<Axiom> = vec![
+        Axiom::ClassAssertion(Concept::named(certified), inds[0]),
+        Axiom::ObjectPropertyAssertion(Role::Atomic(reports_to), inds[2], inds[1]),
+        Axiom::SameIndividual(vec![inds[0], inds[1]]),
+        Axiom::SameIndividual(vec![inds[1], inds[3]]),
+        Axiom::SameIndividual(vec![inds[0], inds[3]]), // redundant triangle edge!
+    ];
+    for ax in &live_abox {
+        ont.add_axiom(ax.clone());
+    }
+    let mut prog = RlProgram::from_ontology(&ont).unwrap();
+    prog.saturate();
+
+    // Remove the redundant triangle edge first (Fast Path C1).
+    let redundant_edge = Axiom::SameIndividual(vec![inds[0], inds[3]]);
+    live_abox.retain(|a| a != &redundant_edge);
+    let out_c1 = prog.apply_delta(&[], &[redundant_edge]);
+    assert!(out_c1.net_added_class.is_empty());
+    assert!(out_c1.net_removed_class.is_empty());
+    assert!(out_c1.net_added_role.is_empty());
+    assert!(out_c1.net_removed_role.is_empty());
+    assert!(prog.are_same_individual(inds[0], inds[3]));
+
+    // Split {0, 1, 3} into {0} and {1, 3} by removing SameIndividual(0, 1) (Fast Path C2).
+    let split_edge = Axiom::SameIndividual(vec![inds[0], inds[1]]);
+    live_abox.retain(|a| a != &split_edge);
+    let prev_cls = prog.class_membership_btree();
+    let prev_role = prog.role_assertions_btree();
+    let out_c2 = prog.apply_delta(&[], &[split_edge]);
+    assert!(!prog.are_same_individual(inds[0], inds[1]));
+    assert!(prog.are_same_individual(inds[1], inds[3]));
+    // ind_2 no longer reportsTo a Certified individual after split!
+    assert!(!prog.has_class_membership(peer, inds[2]));
+
+    let mut fresh = RlProgram::from_ontology(&rebuild_from_multiset(&ont_with_inds(&base_tbox, &inds), &live_abox)).unwrap();
+    fresh.saturate();
+    assert_eq!(prog.class_membership_btree(), fresh.class_membership_btree());
+    assert_eq!(prog.role_assertions_btree(), fresh.role_assertions_btree());
+    assert_eq!(prog.is_inconsistent(), fresh.is_inconsistent());
+
+    // Verify exact net diff matches set difference between prev and fresh.
+    let new_cls = fresh.class_membership_btree();
+    let exp_rem_cls: BTreeSet<_> = prev_cls.difference(&new_cls).copied().collect();
+    let act_rem_cls: BTreeSet<_> = out_c2.net_removed_class.iter().copied().collect();
+    assert_eq!(act_rem_cls, exp_rem_cls);
+    let new_role = fresh.role_assertions_btree();
+    let exp_rem_role: BTreeSet<_> = prev_role
+        .iter()
+        .flat_map(|(&r, set)| {
+            let new_role_ref = &new_role;
+            set.iter()
+                .filter(move |p| !new_role_ref.get(&r).is_some_and(|s| s.contains(p)))
+                .map(move |&(a, b)| (r, a, b))
+        })
+        .collect();
+    let act_rem_role: BTreeSet<_> = out_c2.net_removed_role.iter().copied().collect();
+    assert_eq!(act_rem_role, exp_rem_role);
+
+    // Randomized 60-step parity loop exercising merges, splits, and mixed deletions.
+    let mut rng: u64 = 0x5A17_C0DE_BEEF_1234;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let tbox_with_inds = ont_with_inds(&base_tbox, &inds);
+    for step in 0..60usize {
+        let mut adds = Vec::new();
+        let mut removes = Vec::new();
+        let n_ops = (next_u64() % 3) as usize + 1;
+        for _ in 0..n_ops {
+            let pick = next_u64() % 10;
+            if pick < 4 && !live_abox.is_empty() {
+                let idx = (next_u64() as usize) % live_abox.len();
+                let ax = live_abox.swap_remove(idx);
+                removes.push(ax);
+            } else if pick < 6 {
+                let c = classes[(next_u64() as usize) % classes.len()];
+                let a = inds[(next_u64() as usize) % inds.len()];
+                let ax = Axiom::ClassAssertion(Concept::named(c), a);
+                live_abox.push(ax.clone());
+                adds.push(ax);
+            } else if pick < 8 {
+                let r = roles[(next_u64() as usize) % roles.len()];
+                let a = inds[(next_u64() as usize) % inds.len()];
+                let b = inds[(next_u64() as usize) % inds.len()];
+                let ax = Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b);
+                live_abox.push(ax.clone());
+                adds.push(ax);
+            } else {
+                let a = inds[(next_u64() as usize) % inds.len()];
+                let b = inds[(next_u64() as usize) % inds.len()];
+                if a != b {
+                    let ax = Axiom::SameIndividual(vec![a, b]);
+                    live_abox.push(ax.clone());
+                    adds.push(ax);
+                }
+            }
+        }
+        let before_cls = prog.class_membership_btree();
+        let before_role = prog.role_assertions_btree();
+        let outcome = prog.apply_delta(&adds, &removes);
+
+        let mut oracle =
+            RlProgram::from_ontology(&rebuild_from_multiset(&tbox_with_inds, &live_abox)).unwrap();
+        oracle.saturate();
+        let after_cls = oracle.class_membership_btree();
+        let after_role = oracle.role_assertions_btree();
+
+        assert_eq!(
+            prog.class_membership_btree(),
+            after_cls,
+            "step {step}: class mismatch after local sameAs split/delta"
+        );
+        assert_eq!(
+            prog.role_assertions_btree(),
+            after_role,
+            "step {step}: role mismatch after local sameAs split/delta"
+        );
+        assert_eq!(
+            prog.is_inconsistent(),
+            oracle.is_inconsistent(),
+            "step {step}: inconsistency mismatch"
+        );
+
+        let exp_add_cls: BTreeSet<_> = after_cls.difference(&before_cls).copied().collect();
+        let exp_rem_cls: BTreeSet<_> = before_cls.difference(&after_cls).copied().collect();
+        assert_eq!(
+            outcome.net_added_class.iter().copied().collect::<BTreeSet<_>>(),
+            exp_add_cls,
+            "step {step}: net_added_class mismatch"
+        );
+        assert_eq!(
+            outcome.net_removed_class.iter().copied().collect::<BTreeSet<_>>(),
+            exp_rem_cls,
+            "step {step}: net_removed_class mismatch"
+        );
+
+        let exp_add_role: BTreeSet<_> = after_role
+            .iter()
+            .flat_map(|(&r, s)| {
+                let before_ref = &before_role;
+                s.iter()
+                    .filter(move |p| !before_ref.get(&r).is_some_and(|b| b.contains(p)))
+                    .map(move |&(a, b)| (r, a, b))
+            })
+            .collect();
+        let exp_rem_role: BTreeSet<_> = before_role
+            .iter()
+            .flat_map(|(&r, s)| {
+                let after_ref = &after_role;
+                s.iter()
+                    .filter(move |p| !after_ref.get(&r).is_some_and(|a| a.contains(p)))
+                    .map(move |&(a, b)| (r, a, b))
+            })
+            .collect();
+        assert_eq!(
+            outcome.net_added_role.iter().copied().collect::<BTreeSet<_>>(),
+            exp_add_role,
+            "step {step}: net_added_role mismatch"
+        );
+        assert_eq!(
+            outcome.net_removed_role.iter().copied().collect::<BTreeSet<_>>(),
+            exp_rem_role,
+            "step {step}: net_removed_role mismatch"
+        );
+    }
+
+    // 2. Scale verification: local split on a 10,000-individual graph touches
+    //    only the local equivalence component, not O(N) unrelated individuals.
+    let mut big = base_tbox.clone();
+    let mut big_inds = Vec::with_capacity(10_000);
+    for i in 0..10_000usize {
+        let ind = big.interner_mut().intern_individual(&format!("big_{i}"));
+        big_inds.push(ind);
+        big.add_axiom(Axiom::ClassAssertion(Concept::named(person), ind));
+        if i > 0 && i % 5 == 0 {
+            big.add_axiom(Axiom::ObjectPropertyAssertion(
+                Role::Atomic(knows),
+                big_inds[i - 1],
+                ind,
+            ));
+        }
+    }
+    let same_pair = Axiom::SameIndividual(vec![big_inds[0], big_inds[1]]);
+    big.add_axiom(Axiom::ClassAssertion(Concept::named(certified), big_inds[0]));
+    big.add_axiom(same_pair.clone());
+    let mut big_prog = RlProgram::from_ontology(&big).unwrap();
+    big_prog.saturate();
+    assert!(big_prog.has_class_membership(certified, big_inds[1]));
+
+    let split_outcome = big_prog.apply_delta(&[], &[same_pair]);
+    assert!(!big_prog.has_class_membership(certified, big_inds[1]));
+    assert!(big_prog.has_class_membership(certified, big_inds[0]));
+    // Only the local cluster (~2 facts) was over-deleted, NOT 10,000 facts!
+    assert!(
+        split_outcome.overdeleted_class <= 16,
+        "expected component-local over-deletion, got {}",
+        split_outcome.overdeleted_class
+    );
+}
+
+fn ont_with_inds(base_tbox: &Ontology, inds: &[IndividualName]) -> Ontology {
+    let mut o = base_tbox.clone();
+    for (i, &ind) in inds.iter().enumerate() {
+        let got = o.interner_mut().intern_individual(&format!("ind_{i}"));
+        assert_eq!(got, ind);
+    }
+    o
+}
+
+#[test]
+fn binary_snapshot_roundtrip_post_reload_fbf_and_corruption_rejection() {
+    let mut ont = Ontology::new();
+    let person = ont.interner_mut().intern_concept("http://ex.org/Person");
+    let student = ont.interner_mut().intern_concept("http://ex.org/Student");
+    let grad = ont.interner_mut().intern_concept("http://ex.org/GradStudent");
+    let course = ont.interner_mut().intern_concept("http://ex.org/Course");
+    let active = ont.interner_mut().intern_concept("http://ex.org/Active");
+    let takes = ont.interner_mut().intern_role("http://ex.org/takes");
+    let enrolled = ont.interner_mut().intern_role("http://ex.org/enrolledIn");
+    let dp = ont.interner_mut().intern_data_property("http://ex.org/age");
+    let _ = ont.interner_mut().intern_literal(
+        sroiq_syntax::datatype::Literal::typed("42", sroiq_syntax::datatype::Datatype::Integer),
+    );
+    let _anon = ont.interner_mut().intern_anonymous_individual_with_label("b0");
+
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(grad),
+        Concept::named(student),
+    ));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::named(student),
+        Concept::named(person),
+    ));
+    ont.add_axiom(Axiom::SubObjectPropertyOf(
+        SubRoleExpression::Role(Role::Atomic(takes)),
+        Role::Atomic(enrolled),
+    ));
+    ont.add_axiom(Axiom::SubClassOf(
+        Concept::exists(Role::Atomic(enrolled), Concept::named(course)),
+        Concept::named(active),
+    ));
+
+    let alice = ont.interner_mut().intern_individual("http://ex.org/alice");
+    let alice_alias = ont
+        .interner_mut()
+        .intern_individual("http://ex.org/alice_alias");
+    let bob = ont.interner_mut().intern_individual("http://ex.org/bob");
+    let cs101 = ont.interner_mut().intern_individual("http://ex.org/cs101");
+
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(grad), alice));
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(course), cs101));
+    ont.add_axiom(Axiom::ObjectPropertyAssertion(
+        Role::Atomic(takes),
+        alice_alias,
+        cs101,
+    ));
+    ont.add_axiom(Axiom::SameIndividual(vec![alice, alice_alias]));
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(student), bob));
+
+    let mut prog = RlProgram::from_ontology(&ont).unwrap();
+    prog.saturate();
+    let orig_classes = prog.class_membership_btree();
+    let orig_roles = prog.role_assertions_btree();
+
+    // Serialize to memory twice -> must be byte-identical (deterministic snapshot!).
+    let mut bytes_a = Vec::new();
+    let mut bytes_b = Vec::new();
+    prog.save_snapshot(ont.interner(), &mut bytes_a).unwrap();
+    prog.save_snapshot(ont.interner(), &mut bytes_b).unwrap();
+    assert_eq!(bytes_a, bytes_b, "snapshot output must be byte-deterministic");
+
+    // Round-trip load and verify exact vocabulary, materialized facts, and equivalence classes.
+    let (mut restored, restored_interner) =
+        RlProgram::load_snapshot(&mut std::io::Cursor::new(&bytes_a)).unwrap();
+    assert_eq!(restored_interner.get_concept("http://ex.org/Active"), Some(active));
+    assert_eq!(restored_interner.get_role("http://ex.org/enrolledIn"), Some(enrolled));
+    assert_eq!(restored_interner.get_individual("http://ex.org/alice"), Some(alice));
+    assert_eq!(restored_interner.get_data_property("http://ex.org/age"), Some(dp));
+    assert_eq!(restored_interner.literal_count(), ont.interner().literal_count());
+    assert_eq!(restored.class_membership_btree(), orig_classes);
+    assert_eq!(restored.role_assertions_btree(), orig_roles);
+    assert!(restored.are_same_individual(alice, alice_alias));
+    assert!(restored.has_class_membership(active, alice));
+
+    // Verify post-reload FBF incremental updates (both local split AND normal ADD/DEL) work identically!
+    let split_ax = Axiom::SameIndividual(vec![alice, alice_alias]);
+    let add_bob = Axiom::ObjectPropertyAssertion(Role::Atomic(takes), bob, cs101);
+    let out_orig = prog.apply_delta(&[add_bob.clone()], &[split_ax.clone()]);
+    let out_restored = restored.apply_delta(&[add_bob], &[split_ax]);
+    assert_eq!(out_restored.net_added_class, out_orig.net_added_class);
+    assert_eq!(out_restored.net_removed_class, out_orig.net_removed_class);
+    assert_eq!(restored.class_membership_btree(), prog.class_membership_btree());
+    assert_eq!(restored.role_assertions_btree(), prog.role_assertions_btree());
+    assert!(restored.has_class_membership(active, bob));
+    assert!(!restored.has_class_membership(active, alice));
+
+    // Corruption rejection: bad magic, bad version, bit flip (checksum mismatch), and truncation.
+    let mut bad_magic = bytes_a.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(matches!(
+        RlProgram::load_snapshot(&mut std::io::Cursor::new(&bad_magic)),
+        Err(rl::SnapshotError::InvalidMagic)
+    ));
+
+    let mut bad_version = bytes_a.clone();
+    bad_version[8] = 99;
+    assert!(matches!(
+        RlProgram::load_snapshot(&mut std::io::Cursor::new(&bad_version)),
+        Err(rl::SnapshotError::UnsupportedVersion(99))
+    ));
+
+    let mut flipped = bytes_a.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x01;
+    assert!(
+        RlProgram::load_snapshot(&mut std::io::Cursor::new(&flipped)).is_err(),
+        "bit-flipped snapshot must be rejected"
+    );
+
+    let truncated = &bytes_a[..bytes_a.len() - 4];
+    assert!(
+        RlProgram::load_snapshot(&mut std::io::Cursor::new(truncated)).is_err(),
+        "truncated snapshot must be rejected"
+    );
+}
+
+#[test]
+fn horn_shif_parallel_hasse_classification_byte_identical_across_threads() {
+    let mut ont = Ontology::new();
+    let r = ont.interner_mut().intern_role("urn:shif:hasPart");
+    let f = ont.interner_mut().intern_role("urn:shif:primaryOf");
+    ont.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(f)));
+    ont.add_axiom(Axiom::SubObjectPropertyOf(
+        SubRoleExpression::Role(Role::Atomic(r)),
+        Role::Atomic(f),
+    ));
+
+    let n = 700usize;
+    let mut cs = Vec::with_capacity(n);
+    for i in 0..n {
+        cs.push(ont.interner_mut().intern_concept(&format!("urn:shif:C{i}")));
+    }
+    for i in 1..n {
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(cs[i]),
+            Concept::named(cs[i / 2]),
+        ));
+        if i % 10 == 0 {
+            // Equivalence class pair
+            ont.add_axiom(Axiom::SubClassOf(
+                Concept::named(cs[i - 1]),
+                Concept::named(cs[i]),
+            ));
+            ont.add_axiom(Axiom::SubClassOf(
+                Concept::named(cs[i]),
+                Concept::named(cs[i - 1]),
+            ));
+        }
+        if i % 7 == 0 && i + 1 < n {
+            ont.add_axiom(Axiom::SubClassOf(
+                Concept::named(cs[i]),
+                Concept::exists(Role::Atomic(r), Concept::named(cs[i - 1])),
+            ));
+            ont.add_axiom(Axiom::SubClassOf(
+                Concept::exists(Role::Atomic(f), Concept::named(cs[i / 2])),
+                Concept::named(cs[0]),
+            ));
+        }
+    }
+
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| sroiq_tableau::shif::classify(&ont).unwrap())
+    };
+    let baseline = run(1);
+    assert!(!baseline.direct_subsumptions.is_empty());
+    assert!(!baseline.equivalence_classes.is_empty());
+    for threads in [2, 4, 8] {
+        let got = run(threads);
+        assert_eq!(got.direct_subsumptions, baseline.direct_subsumptions);
+        assert_eq!(got.equivalence_classes, baseline.equivalence_classes);
+        assert_eq!(got.unsatisfiable, baseline.unsatisfiable);
+    }
+}
+
+#[test]
+fn horn_abox_realization_with_defined_classes_matches_sroiq_oracle() {
+    let mut ont = Ontology::new();
+    let dept = ont.interner_mut().intern_concept("urn:horn:Department");
+    let emp = ont.interner_mut().intern_concept("urn:horn:Employee");
+    let eng = ont.interner_mut().intern_concept("urn:horn:Engineer");
+    let contrib = ont.interner_mut().intern_concept("urn:horn:ActiveContributor");
+    let works_in = ont.interner_mut().intern_role("urn:horn:worksIn");
+    let reports_to = ont.interner_mut().intern_role("urn:horn:reportsTo");
+
+    ont.add_axiom(Axiom::SubClassOf(Concept::named(eng), Concept::named(emp)));
+    ont.add_axiom(Axiom::DisjointClasses(vec![
+        Concept::named(dept),
+        Concept::named(emp),
+    ]));
+    ont.add_axiom(Axiom::EquivalentClasses(vec![
+        Concept::named(contrib),
+        Concept::and([
+            Concept::named(eng),
+            Concept::exists(Role::Atomic(works_in), Concept::named(dept)),
+        ]),
+    ]));
+    ont.add_axiom(Axiom::SubObjectPropertyOf(
+        SubRoleExpression::Chain(vec![Role::Atomic(reports_to), Role::Atomic(works_in)]),
+        Role::Atomic(works_in),
+    ));
+
+    let org = ont.interner_mut().intern_individual("urn:horn:org0");
+    let mgr = ont.interner_mut().intern_individual("urn:horn:mgr0");
+    let e1 = ont.interner_mut().intern_individual("urn:horn:e1");
+    let e2 = ont.interner_mut().intern_individual("urn:horn:e2");
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(dept), org));
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(emp), mgr));
+    ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(works_in), mgr, org));
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(eng), e1));
+    ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(reports_to), e1, mgr));
+    ont.add_axiom(Axiom::ClassAssertion(Concept::named(eng), e2));
+
+    let session = ReasonerSession::from_ontology(ont.clone()).unwrap();
+    assert!(session.compiled().is_syntactically_horn());
+    let actual = session.realize().unwrap();
+    assert!(actual.assertions.contains(&(contrib, e1)));
+    assert!(!actual.assertions.contains(&(contrib, e2)));
+    assert_realization_matches_oracle("horn_defined_classes", &ont, &actual);
+}

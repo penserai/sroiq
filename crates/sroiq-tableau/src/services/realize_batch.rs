@@ -25,7 +25,9 @@ impl ReasonerSession {
         const MAX_TOTAL_ATTEMPTS: usize = 64;
 
         if unresolved.len() <= SMALL_BATCH_THRESHOLD
-            || (self.conditioned_models && self.finite_model_selected())
+            || (!self.compiled().is_syntactically_horn()
+                && self.conditioned_models
+                && self.finite_model_selected())
         {
             return self.batch_tableau_instance_denials(unresolved, token);
         }

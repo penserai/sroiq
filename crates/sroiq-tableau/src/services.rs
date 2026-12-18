@@ -5028,7 +5028,7 @@ impl ReasonerSession {
         // Checked implications are unconditional lower bounds. A validated
         // source model supplies the base consistency guard; model labels are
         // never substituted for proved memberships.
-        if self.cached_countermodel().is_some() {
+        if self.cached_countermodel().is_some() && !self.compiled().is_syntactically_horn() {
             if let Some(program) = self.checked_implication_program(token)? {
                 let mut labels: FxMap<IndividualName, BTreeSet<ConceptName>> = FxMap::default();
                 for (individual, class) in program.named_instances() {
@@ -7092,6 +7092,30 @@ impl ReasonerSession {
                     .is_named_individual(*individual)
             })
             .collect();
+        // When adaptive definition elimination removed public defined concepts
+        // (e.g. `Employee ≡ Person ⊓ ∃worksFor.Organization`), ABox realization
+        // would otherwise lose them from `lower_bound` and
+        // `exact_negation_inert_classes` and fall back to cloning and
+        // re-saturating the full ontology per `(individual, concept)` pair.
+        // Compiling an un-eliminated view once on syntactically Horn ABoxes
+        // keeps every defined concept in the single deterministic saturation.
+        if !individuals.is_empty()
+            && !self.compiled().definition_plan.is_empty()
+            && self.compiled().is_syntactically_horn()
+            && concepts
+                .iter()
+                .any(|&c| self.compiled().definition_plan.eliminates_concept(c))
+        {
+            if token.is_cancelled() {
+                return Err(ReasonerError::Cancelled);
+            }
+            let uneliminated = CompiledOntology::compile_with_definition_preparation(
+                (*self.compiled().source_ontology).clone(),
+                crate::reasoner::DefinitionPreparation::Original,
+            )?;
+            let view = self.fork_for_compiled(Arc::new(uneliminated));
+            return view.realize_inner(policy, token);
+        }
         let mentioned_individuals = source_mentioned_individuals(&self.compiled().source_ontology);
         let unmentioned_representative = individuals
             .iter()
@@ -7109,16 +7133,8 @@ impl ReasonerSession {
         let mut component_representatives: FxMap<IndividualName, IndividualName> = FxMap::default();
         let mut type_subjects = Vec::with_capacity(candidate_type_subjects.len());
         if self.compiled().source_ontology.len() <= MAX_COMPONENT_ORBIT_AXIOMS {
-            let mut components: FxMap<IndividualName, Option<PrivateEntityComponent>> =
-                FxMap::default();
-            for &individual in &candidate_type_subjects {
-                if mentioned_individuals.contains(&individual) {
-                    components.insert(
-                        individual,
-                        private_entity_component(&self.compiled().source_ontology, individual),
-                    );
-                }
-            }
+            let components =
+                private_entity_components_for_ontology(&self.compiled().source_ontology);
             let mut orbit_buckets: FxMap<(usize, usize), Vec<IndividualName>> = FxMap::default();
             for individual in candidate_type_subjects {
                 if !mentioned_individuals.contains(&individual) {
@@ -7185,11 +7201,16 @@ impl ReasonerSession {
         .transpose()?
         .map(Arc::new);
         let quotient_view = quotient_compiled.map(|compiled| self.fork_for_compiled(compiled));
+        let skip_sat_prewarm = self.compiled().is_syntactically_horn();
         let label_bounds = if let Some(view) = quotient_view.as_ref() {
-            view.warm_countermodel(token)?;
+            if !skip_sat_prewarm {
+                view.warm_countermodel(token)?;
+            }
             view.saturated_label_bounds_with_cancel(Some(token))?
         } else {
-            self.warm_countermodel(token)?;
+            if !skip_sat_prewarm {
+                self.warm_countermodel(token)?;
+            }
             self.saturated_label_bounds_with_cancel(Some(token))?
         };
         let Some(SaturatedLabelBounds {
@@ -7231,8 +7252,10 @@ impl ReasonerSession {
         // across thread counts.
         phase_started = std::time::Instant::now();
         let mut told = extract_told_for_classify(&self.compiled().source_ontology);
-        if let Some(program) = self.checked_implication_program(Some(token))? {
-            told.seed_subsumptions(program.named_pairs());
+        if !skip_sat_prewarm {
+            if let Some(program) = self.checked_implication_program(Some(token))? {
+                told.seed_subsumptions(program.named_pairs());
+            }
         }
         let mut probe_order: Vec<ConceptName> = concepts.clone();
         probe_order.sort_by_key(|c| {
@@ -7308,17 +7331,19 @@ impl ReasonerSession {
                     predecided.insert((individual, class), false);
                     continue;
                 }
-                if self
-                    .checked_instance(individual, class, Some(token))?
-                    .is_some()
+                if !skip_sat_prewarm
+                    && self
+                        .checked_instance(individual, class, Some(token))?
+                        .is_some()
                 {
                     predecided.insert((individual, class), true);
-                } else if self
-                    .checked_disjoint_instance_denial(individual, class, Some(token))?
-                    .is_some()
-                    || self
-                        .checked_symmetric_instance_denial(individual, class, Some(token))?
+                } else if !skip_sat_prewarm
+                    && (self
+                        .checked_disjoint_instance_denial(individual, class, Some(token))?
                         .is_some()
+                        || self
+                            .checked_symmetric_instance_denial(individual, class, Some(token))?
+                            .is_some())
                 {
                     predecided.insert((individual, class), false);
                 } else {
@@ -7334,7 +7359,7 @@ impl ReasonerSession {
 
         phase_started = std::time::Instant::now();
         let mut finite_batch_available = false;
-        if self.batched_countermodels {
+        if self.batched_countermodels && !skip_sat_prewarm {
             // Selection, all speculative solves and all source/query checking
             // share one bounded allowance. Every ordinary query still checks
             // its own witness; a failed conjunction proves nothing.
@@ -7400,7 +7425,11 @@ impl ReasonerSession {
                         if parallel {
                             PARALLEL_REALIZE_QUERIES_FIRED.fetch_add(1, Ordering::Relaxed);
                         }
-                        self.is_instance_of_with_cancel(ind, &Concept::named(c), token)?
+                        if skip_sat_prewarm {
+                            self.is_instance_of_named_fast_path(ind, c, Some(token))?
+                        } else {
+                            self.is_instance_of_with_cancel(ind, &Concept::named(c), token)?
+                        }
                     };
                     holds.insert(c, verdict);
                 }
@@ -7477,13 +7506,41 @@ impl ReasonerSession {
             .collect::<BTreeSet<ConceptName>>()
             .into_iter()
             .collect();
+        let k = interesting.len();
+        let shif_hierarchy = if k >= 2
+            && std::env::var("SROIQ_NO_SHIF").is_err()
+            && !crate::builtins::blocks_horn_shif(&self.compiled().source_ontology)
+        {
+            let source = &self.compiled().source_ontology;
+            let (in_frag, total) = crate::shif::shif_horn_fraction(source);
+            if total > 0 && in_frag == total && crate::shif::horn_completion_safe(source) {
+                if token.is_cancelled() {
+                    return Err(ReasonerError::Cancelled);
+                }
+                Some(
+                    crate::shif::classify_validated_with_cancel(source, Some(token))
+                        .map_err(|_| ReasonerError::Cancelled)?,
+                )
+            } else if total > 0
+                && in_frag == total
+                && std::env::var("SROIQ_NO_SHIF_COUPLE").is_err()
+            {
+                crate::shif::classify_coupled_validated_opt_with_cancel(source, Some(token))
+                    .map_err(|_| ReasonerError::Cancelled)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Parallel fold (same pattern as the classification matrix):
         // BTreeSet content is insertion-order-independent, so merging
         // per-worker sets preserves byte-identical output. Told
         // shortcuts skip the tableau for closure-known pairs.
-        let k = interesting.len();
         let sub_matrix: BTreeSet<(ConceptName, ConceptName)> =
-            if policy.worker_count() <= 1 || k < 2 {
+            if let Some(ref hierarchy) = shif_hierarchy {
+                sub_matrix_from_hierarchy(hierarchy, &interesting)
+            } else if policy.worker_count() <= 1 || k < 2 {
                 let _seq_cpu = admit_cpu_or_incomplete(&self.process_admission, Some(token))?;
                 let mut out = BTreeSet::new();
                 for &c in &interesting {
@@ -11143,10 +11200,164 @@ fn axiom_private_entities(axiom: &Axiom) -> (BTreeSet<IndividualName>, BTreeSet<
     (individuals.into_iter().collect(), properties)
 }
 
+/// Project a complete [`ClassHierarchy`] into the pairwise subsumption matrix
+/// restricted to `interesting` concepts (`c != d`).
+fn sub_matrix_from_hierarchy(
+    hierarchy: &ClassHierarchy,
+    interesting: &[ConceptName],
+) -> BTreeSet<(ConceptName, ConceptName)> {
+    let interesting_set: FxSet<ConceptName> = interesting.iter().copied().collect();
+    let mut adj: FxMap<ConceptName, Vec<ConceptName>> = FxMap::default();
+    for &(sub, sup) in &hierarchy.direct_subsumptions {
+        adj.entry(sub).or_default().push(sup);
+    }
+    for eq in &hierarchy.equivalence_classes {
+        for (i, &a) in eq.iter().enumerate() {
+            for (j, &b) in eq.iter().enumerate() {
+                if i != j {
+                    adj.entry(a).or_default().push(b);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut visited: FxSet<ConceptName> = FxSet::default();
+    let mut stack: Vec<ConceptName> = Vec::new();
+    for &c in interesting {
+        if hierarchy.unsatisfiable.contains(&c) {
+            for &d in interesting {
+                if d != c {
+                    out.insert((c, d));
+                }
+            }
+            continue;
+        }
+        visited.clear();
+        stack.clear();
+        visited.insert(c);
+        stack.push(c);
+        while let Some(cur) = stack.pop() {
+            if let Some(nexts) = adj.get(&cur) {
+                for &nxt in nexts {
+                    if visited.insert(nxt) {
+                        if interesting_set.contains(&nxt) {
+                            out.insert((c, nxt));
+                        }
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Connected components of source individuals and data properties computed in
+/// one linear `O(|axioms|)` pass rather than scanning all axioms per
+/// individual. Components exceeding [`MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT`]
+/// in either sort are recorded as `None` for every member individual.
+fn private_entity_components_for_ontology(
+    ontology: &Ontology,
+) -> FxMap<IndividualName, Option<PrivateEntityComponent>> {
+    if ontology.len() > MAX_COMPONENT_ORBIT_AXIOMS {
+        return FxMap::default();
+    }
+    let axioms = ontology.axioms_slice();
+    let entities: Vec<_> = axioms.iter().map(axiom_private_entities).collect();
+    let mut ind_to_axioms: FxMap<IndividualName, Vec<usize>> = FxMap::default();
+    let mut prop_to_axioms: FxMap<DataPropertyName, Vec<usize>> = FxMap::default();
+    for (idx, (inds, props)) in entities.iter().enumerate() {
+        for &ind in inds {
+            ind_to_axioms.entry(ind).or_default().push(idx);
+        }
+        for &prop in props {
+            prop_to_axioms.entry(prop).or_default().push(idx);
+        }
+    }
+
+    let mut result: FxMap<IndividualName, Option<PrivateEntityComponent>> = FxMap::default();
+    let mut visited_axiom = vec![false; axioms.len()];
+    let mut ind_queue = std::collections::VecDeque::new();
+    let mut prop_queue = std::collections::VecDeque::new();
+
+    for &anchor in ind_to_axioms.keys() {
+        if result.contains_key(&anchor) {
+            continue;
+        }
+        let mut comp_inds = BTreeSet::new();
+        let mut comp_props = BTreeSet::new();
+        comp_inds.insert(anchor);
+        ind_queue.push_back(anchor);
+
+        while !ind_queue.is_empty() || !prop_queue.is_empty() {
+            while let Some(ind) = ind_queue.pop_front() {
+                if let Some(ax_indices) = ind_to_axioms.get(&ind) {
+                    for &ax_idx in ax_indices {
+                        if visited_axiom[ax_idx] {
+                            continue;
+                        }
+                        visited_axiom[ax_idx] = true;
+                        let (inds, props) = &entities[ax_idx];
+                        for &other_ind in inds {
+                            if comp_inds.insert(other_ind) {
+                                ind_queue.push_back(other_ind);
+                            }
+                        }
+                        for &other_prop in props {
+                            if comp_props.insert(other_prop) {
+                                prop_queue.push_back(other_prop);
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(prop) = prop_queue.pop_front() {
+                if let Some(ax_indices) = prop_to_axioms.get(&prop) {
+                    for &ax_idx in ax_indices {
+                        if visited_axiom[ax_idx] {
+                            continue;
+                        }
+                        visited_axiom[ax_idx] = true;
+                        let (inds, props) = &entities[ax_idx];
+                        for &other_ind in inds {
+                            if comp_inds.insert(other_ind) {
+                                ind_queue.push_back(other_ind);
+                            }
+                        }
+                        for &other_prop in props {
+                            if comp_props.insert(other_prop) {
+                                prop_queue.push_back(other_prop);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let bounded = comp_inds.len() <= MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT
+            && comp_props.len() <= MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT;
+        if bounded {
+            let component = PrivateEntityComponent {
+                individuals: comp_inds.clone(),
+                data_properties: comp_props,
+            };
+            for ind in comp_inds {
+                result.insert(ind, Some(component.clone()));
+            }
+        } else {
+            for ind in comp_inds {
+                result.insert(ind, None);
+            }
+        }
+    }
+    result
+}
+
 /// Connected component of source individuals and data properties around an
 /// anchor. Classes, literals and object roles remain fixed global symbols.
 /// This is deliberately conservative: an object-role family that also needs
 /// renaming simply fails the final exact-source automorphism check.
+#[allow(dead_code)]
 fn private_entity_component(
     ontology: &Ontology,
     anchor: IndividualName,
@@ -11154,37 +11365,9 @@ fn private_entity_component(
     if ontology.len() > MAX_COMPONENT_ORBIT_AXIOMS {
         return None;
     }
-    let entities: Vec<_> = ontology
-        .axioms_slice()
-        .iter()
-        .map(axiom_private_entities)
-        .collect();
-    let mut component = PrivateEntityComponent {
-        individuals: BTreeSet::from([anchor]),
-        data_properties: BTreeSet::new(),
-    };
-    loop {
-        let mut changed = false;
-        for (individuals, properties) in &entities {
-            if individuals.is_disjoint(&component.individuals)
-                && properties.is_disjoint(&component.data_properties)
-            {
-                continue;
-            }
-            let before = component.individuals.len() + component.data_properties.len();
-            component.individuals.extend(individuals.iter().copied());
-            component.data_properties.extend(properties.iter().copied());
-            changed |= before < component.individuals.len() + component.data_properties.len();
-            if component.individuals.len() > MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT
-                || component.data_properties.len() > MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT
-            {
-                return None;
-            }
-        }
-        if !changed {
-            return Some(component);
-        }
-    }
+    private_entity_components_for_ontology(ontology)
+        .swap_remove(&anchor)
+        .flatten()
 }
 
 fn permutations<T: Copy>(mut values: Vec<T>) -> Vec<Vec<T>> {
@@ -11533,9 +11716,10 @@ fn private_component_orbit_quotient(
         return None;
     }
 
+    let component_map = private_entity_components_for_ontology(ontology);
     let mut components = Vec::<PrivateEntityComponent>::new();
     for individual in source_mentioned_individuals(ontology) {
-        let component = private_entity_component(ontology, individual)?;
+        let component = component_map.get(&individual).and_then(Option::as_ref)?.clone();
         if !components.contains(&component) {
             components.push(component);
         }

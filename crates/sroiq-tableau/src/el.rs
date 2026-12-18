@@ -55,6 +55,7 @@
 //! deterministic queue. Output is byte-identical across runs.
 
 use crate::services::{ClassHierarchy, Realization};
+use rayon::prelude::*;
 use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 use sroiq_syntax::{
@@ -2279,20 +2280,16 @@ impl ElClassifier {
             // axioms borrow `self.cr4_by_inner` while we read `self.r_inv`.
             if let Some(axioms) = self.cr4_by_inner.get(ai) {
                 for &(r, b) in axioms {
-                    let n_preds = self.r_inv.get(&(r, x)).map(FxSet::len).unwrap_or(0);
-                    for j in 0..n_preds {
-                        let x_prime = self
-                            .r_inv
-                            .get(&(r, x))
-                            .and_then(|s| s.get_index(j).copied())
-                            .expect("len pinned");
-                        if add_s_into(
-                            &mut self.s,
-                            self.maintain_s_inverse.then_some(&mut self.s_inverse),
-                            x_prime,
-                            b,
-                        ) {
-                            pending.push_back((x_prime, b));
+                    if let Some(preds) = self.r_inv.get(&(r, x)) {
+                        for &x_prime in preds {
+                            if add_s_into(
+                                &mut self.s,
+                                self.maintain_s_inverse.then_some(&mut self.s_inverse),
+                                x_prime,
+                                b,
+                            ) {
+                                pending.push_back((x_prime, b));
+                            }
                         }
                     }
                 }
@@ -2338,45 +2335,65 @@ impl ElClassifier {
             // is also an `a`; replay only CR4 consequences at each matching
             // source. This is the safe edge-local analogue of copying `S(x)`
             // onto the canonical target (which would invent global taxonomy).
-            let mut filler_groups: FxMap<(RoleName, ConceptName), FxSet<ConceptName>> =
-                FxMap::default();
-            if let Some(active) = self.active_forall_by_filler.get(xi) {
-                for &(role, source, target) in active {
-                    filler_groups
-                        .entry((role, target))
-                        .or_default()
-                        .insert(source);
+            let has_filler_active = self
+                .active_forall_by_filler
+                .get(xi)
+                .is_some_and(|s| !s.is_empty());
+            let has_conj_dep = self
+                .local_conjunction_dependents
+                .get(xi)
+                .is_some_and(|s| !s.is_empty());
+            if has_filler_active || has_conj_dep {
+                let mut filler_groups: FxMap<(RoleName, ConceptName), FxSet<ConceptName>> =
+                    FxMap::default();
+                if has_filler_active
+                    && let Some(active) = self.active_forall_by_filler.get(xi)
+                {
+                    for &(role, source, target) in active {
+                        filler_groups
+                            .entry((role, target))
+                            .or_default()
+                            .insert(source);
+                    }
                 }
-            }
-            // A cross-row conjunction can read a third canonical row that
-            // is neither an original filler nor the target. Its later growth
-            // must replay exactly the witnesses that used that consequence.
-            if let Some(active) = self.local_conjunction_dependents.get(xi) {
-                for &(role, source, target) in active {
-                    filler_groups
-                        .entry((role, target))
-                        .or_default()
-                        .insert(source);
+                // A cross-row conjunction can read a third canonical row that
+                // is neither an original filler nor the target. Its later growth
+                // must replay exactly the witnesses that used that consequence.
+                if has_conj_dep
+                    && let Some(active) = self.local_conjunction_dependents.get(xi)
+                {
+                    for &(role, source, target) in active {
+                        filler_groups
+                            .entry((role, target))
+                            .or_default()
+                            .insert(source);
+                    }
                 }
-            }
-            for ((role, target), sources) in filler_groups {
-                let sources: Vec<ConceptName> = sources.into_iter().collect();
-                self.replay_local_fillers(role, &sources, target, pending);
+                for ((role, target), sources) in filler_groups {
+                    let sources: Vec<ConceptName> = sources.into_iter().collect();
+                    self.replay_local_fillers(role, &sources, target, pending);
+                }
             }
 
             // Target-closure replay: a universal filler is conjoined with the
             // particular witness's own closed type. If that target row grows,
             // recompute only the universal joins whose edge ends here so new
             // cross-conjunction consequences and clashes are not missed.
-            let mut target_groups: FxMap<RoleName, FxSet<ConceptName>> = FxMap::default();
-            if let Some(active) = self.active_forall_by_target.get(xi) {
-                for &(role, source, _) in active {
-                    target_groups.entry(role).or_default().insert(source);
+            if self
+                .active_forall_by_target
+                .get(xi)
+                .is_some_and(|s| !s.is_empty())
+            {
+                let mut target_groups: FxMap<RoleName, FxSet<ConceptName>> = FxMap::default();
+                if let Some(active) = self.active_forall_by_target.get(xi) {
+                    for &(role, source, _) in active {
+                        target_groups.entry(role).or_default().insert(source);
+                    }
                 }
-            }
-            for (role, sources) in target_groups {
-                let sources: Vec<ConceptName> = sources.into_iter().collect();
-                self.replay_local_fillers(role, &sources, x, pending);
+                for (role, sources) in target_groups {
+                    let sources: Vec<ConceptName> = sources.into_iter().collect();
+                    self.replay_local_fillers(role, &sources, x, pending);
+                }
             }
             // SHIF functional-merge, S-growth trigger: `a` entered S(x),
             // where `x` is some node's functional successor. If `x ∈ R(f, X')`
@@ -2391,38 +2408,36 @@ impl ElClassifier {
             // Perf: the merge is a no-op unless `X'` has ≥2 f-successors (one
             // node merged with itself adds nothing the standard CR4 above
             // didn't already fire), so we guard on `|R(f, X')| ≥ 2` — true for
-            // a tiny minority of (node, functional-role) pairs. Allocations are
-            // avoided via index-by-position over the disjoint immutable fields
-            // (`cr4_by_inner`, `func_supers`, `r_inv`, `r`) while `add_s_into`
-            // mutates only `s`/`s_inverse`.
-            if self.cr4_funcrole.get(ai).copied().unwrap_or(false) {
-                let n_ax = self.cr4_by_inner.get(ai).map_or(0, Vec::len);
-                for ax_i in 0..n_ax {
-                    let (g, b) = self.cr4_by_inner[ai][ax_i];
-                    let n_fs = self.func_supers.get(&g).map_or(0, Vec::len);
-                    for fi in 0..n_fs {
-                        let f = self.func_supers.get(&g).map(|v| v[fi]).expect("len pinned");
-                        let n_preds = self.r_inv.get(&(f, x)).map_or(0, FxSet::len);
-                        for pj in 0..n_preds {
-                            let x_prime = self
-                                .r_inv
-                                .get(&(f, x))
-                                .and_then(|s| s.get_index(pj).copied())
-                                .expect("len pinned");
-                            // Merge only matters with ≥2 f-successors, and `X'`
-                            // must have a g-successor (= the merged node).
-                            let two_succ = self.r.get(&(f, x_prime)).map_or(0, FxSet::len) >= 2;
-                            let has_g = self.r.get(&(g, x_prime)).is_some_and(|s| !s.is_empty());
-                            if two_succ
-                                && has_g
-                                && add_s_into(
-                                    &mut self.s,
-                                    self.maintain_s_inverse.then_some(&mut self.s_inverse),
-                                    x_prime,
-                                    b,
-                                )
-                            {
-                                pending.push_back((x_prime, b));
+            // a tiny minority of (node, functional-role) pairs. Borrow
+            // `cr4_by_inner`, `func_supers`, `r_inv`, and `r` directly while
+            // `add_s_into` mutates only `s`/`s_inverse`, eliminating redundant
+            // per-predecessor hash lookups.
+            if self.cr4_funcrole.get(ai).copied().unwrap_or(false)
+                && let Some(axioms) = self.cr4_by_inner.get(ai)
+            {
+                for &(g, b) in axioms {
+                    if let Some(fs) = self.func_supers.get(&g) {
+                        for &f in fs {
+                            if let Some(preds) = self.r_inv.get(&(f, x)) {
+                                for &x_prime in preds {
+                                    // Merge only matters with ≥2 f-successors, and `X'`
+                                    // must have a g-successor (= the merged node).
+                                    let two_succ =
+                                        self.r.get(&(f, x_prime)).map_or(0, FxSet::len) >= 2;
+                                    let has_g =
+                                        self.r.get(&(g, x_prime)).is_some_and(|s| !s.is_empty());
+                                    if two_succ
+                                        && has_g
+                                        && add_s_into(
+                                            &mut self.s,
+                                            self.maintain_s_inverse.then_some(&mut self.s_inverse),
+                                            x_prime,
+                                            b,
+                                        )
+                                    {
+                                        pending.push_back((x_prime, b));
+                                    }
+                                }
                             }
                         }
                     }
@@ -5470,7 +5485,7 @@ fn is_public_slot(public: &[bool], concept: ConceptName) -> bool {
         .unwrap_or(false)
 }
 
-fn build_hierarchy_for_public_slots<R: SubsumerRow>(
+fn build_hierarchy_for_public_slots<R: SubsumerRow + Sync>(
     s: &[R],
     unsat: &FxSet<ConceptName>,
     public: &[bool],
@@ -5528,59 +5543,98 @@ fn build_hierarchy_for_public_slots<R: SubsumerRow>(
         }
     }
 
-    // Direct edges via local S-map walk. For each concept `c`,
-    // `d ∈ supers_of[c]` is a direct supertype iff no other
-    // `e ∈ supers_of[c]` has `d ∈ supers_of[e]`. Equivalent pairs
-    // are excluded (they're part of the same equivalence class and
-    // are not edges in the reduced lattice).
+    // Direct edges via canonical-representative Hasse reduction (parallelized
+    // with Rayon above 512 representatives). For each canonical representative
+    // `rep_sub`, pre-filter its public satisfiable strict super-representatives
+    // into a compact deduplicated list `candidates` so the local `|candidates|²`
+    // intermediate check performs zero per-iteration equivalence/publicity
+    // checks and never repeats identical work for equivalent classes.
     let mut representative: Vec<ConceptName> = (0..public.len())
         .map(|raw| ConceptName::from_raw(raw as u32))
         .collect();
+    let mut rep_members: FxMap<ConceptName, &[ConceptName]> = FxMap::default();
     for class in &equivalence_classes {
         let canonical = class[0];
+        rep_members.insert(canonical, class.as_slice());
         for &member in class {
             representative[member.as_u32() as usize] = canonical;
         }
     }
-    let equivalent = |a: ConceptName, b: ConceptName| -> bool {
-        representative[a.as_u32() as usize] == representative[b.as_u32() as usize]
-    };
-    let mut direct: BTreeSet<(ConceptName, ConceptName)> = BTreeSet::new();
-    for &sub in &satisfiable {
-        let Some(sub_sup) = s.get(sub.as_u32() as usize) else {
-            continue;
+    let mut is_unsat_slot = vec![false; public.len()];
+    for &u in &unsatisfiable {
+        if let Some(slot) = is_unsat_slot.get_mut(u.as_u32() as usize) {
+            *slot = true;
+        }
+    }
+    let rep_subs: Vec<ConceptName> = satisfiable
+        .iter()
+        .copied()
+        .filter(|&c| representative[c.as_u32() as usize] == c)
+        .collect();
+
+    let compute_direct_for_rep = |rep_sub: ConceptName| -> Vec<(ConceptName, ConceptName)> {
+        let Some(sub_sup) = s.get(rep_sub.as_u32() as usize) else {
+            return Vec::new();
         };
+        let mut candidates: Vec<ConceptName> = Vec::new();
         for sup in sub_sup.subsumers() {
-            if sup == sub
-                || !is_public_slot(public, sup)
-                || unsatisfiable.contains(&sup)
-                || equivalent(sub, sup)
-            {
+            let sup_raw = sup.as_u32() as usize;
+            if sup_raw >= public.len() || !public[sup_raw] || is_unsat_slot[sup_raw] {
                 continue;
             }
-            // Walk only `sub`'s own supersets — local cost
-            // `|S(sub)| · 1` per candidate edge.
+            let rep_sup = representative[sup_raw];
+            if rep_sup != rep_sub && rep_sup == sup {
+                candidates.push(rep_sup);
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let sub_members: &[ConceptName] = rep_members
+            .get(&rep_sub)
+            .copied()
+            .unwrap_or(std::slice::from_ref(&rep_sub));
+        let mut local_edges = Vec::new();
+        for (i, &rep_sup) in candidates.iter().enumerate() {
             let mut has_intermediate = false;
-            for e in sub_sup.subsumers() {
-                if !is_public_slot(public, e)
-                    || unsatisfiable.contains(&e)
-                    || equivalent(e, sub)
-                    || equivalent(e, sup)
-                {
+            for (j, &rep_e) in candidates.iter().enumerate() {
+                if i == j {
                     continue;
                 }
-                if s.get(e.as_u32() as usize)
-                    .is_some_and(|row| row.contains_subsumer(&sup))
+                if s.get(rep_e.as_u32() as usize)
+                    .is_some_and(|row| row.contains_subsumer(&rep_sup))
                 {
                     has_intermediate = true;
                     break;
                 }
             }
             if !has_intermediate {
-                direct.insert((sub, sup));
+                let sup_members: &[ConceptName] = rep_members
+                    .get(&rep_sup)
+                    .copied()
+                    .unwrap_or(std::slice::from_ref(&rep_sup));
+                for &m_sub in sub_members {
+                    for &m_sup in sup_members {
+                        local_edges.push((m_sub, m_sup));
+                    }
+                }
             }
         }
-    }
+        local_edges
+    };
+
+    const PAR_HASSE_THRESHOLD: usize = 512;
+    let direct: BTreeSet<(ConceptName, ConceptName)> = if rep_subs.len() >= PAR_HASSE_THRESHOLD {
+        rep_subs
+            .par_iter()
+            .flat_map_iter(|&rep_sub| compute_direct_for_rep(rep_sub))
+            .collect()
+    } else {
+        rep_subs
+            .iter()
+            .flat_map(|&rep_sub| compute_direct_for_rep(rep_sub))
+            .collect()
+    };
 
     ClassHierarchy {
         concepts: original_concepts,

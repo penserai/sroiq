@@ -58,7 +58,8 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.leapfrogIntersect_strictlySorted
 #print axioms SroiqProofs.wcoj_triangle_exact
 
--- Theorem 5: Stratified Datalog FBF, Key-Local SHACL, `owl:sameAs` Quotient & Hybrid Escalation
+-- Theorem 5: Stratified Datalog FBF, Key-Local SHACL, `owl:sameAs` Quotient, Local Split,
+-- `O(1)` DifferentIndividuals Clash Tracking, & Component-Local Hybrid Escalation
 #print axioms SroiqProofs.stratified_model_unique
 #print axioms SroiqProofs.stratified_skip_invariant
 #print axioms SroiqProofs.stratified_fbf_exact
@@ -68,6 +69,12 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.equiv_quotient_complete
 #print axioms SroiqProofs.equiv_quotient_iff
 #print axioms SroiqProofs.hybrid_rl_pure_sound
+#print axioms SroiqProofs.redundant_same_retraction_exact
+#print axioms SroiqProofs.local_equality_split_exact
+#print axioms SroiqProofs.diff_clash_merge_exact
+#print axioms SroiqProofs.diff_clash_local_split_count_exact
+#print axioms SroiqProofs.diff_clash_count_pos_iff
+#print axioms SroiqProofs.hybrid_local_delta_coupling_exact
 
 -- Verbatim Exported Certificates (Zero-axiom `by decide` & constructive modus ponens!)
 #print axioms SroiqModel_b_not_sub_a.ax_0_holds

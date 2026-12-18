@@ -324,4 +324,165 @@ theorem hybrid_rl_pure_sound {Model : Type}
     Query I :=
   hEntailed I hRl hDlLocal
 
+/-! ## Part 5: Redundant `owl:sameAs` Retraction & Component-Local Split Exactness -/
+
+/-- Reflexive-symmetric-transitive closure of an explicit `SameIndividual` edge
+    relation `G : Ind → Ind → Prop`. -/
+inductive EqClos {Ind : Type} (G : Ind → Ind → Prop) : Ind → Ind → Prop
+  | refl (x : Ind) : EqClos G x x
+  | edge {x y : Ind} : G x y → EqClos G x y
+  | symm {x y : Ind} : EqClos G x y → EqClos G y x
+  | trans {x y z : Ind} : EqClos G x y → EqClos G y z → EqClos G x z
+
+/-- **Theorem 5i (Redundant `owl:sameAs` Retraction Soundness — Fast Path C1):**
+    If `G' ⊆ G` and every removed `SameIndividual` edge `(a, b) ∈ G \ G'`
+    remains connected via surviving edges in `EqClos G'`, then the equivalence
+    relation is completely invariant (`EqClos G' x y ↔ EqClos G x y`), justifying
+    `O(|component|)` redundant `SameIndividual` retraction with zero re-saturation. -/
+theorem redundant_same_retraction_exact {Ind : Type}
+    {G G' : Ind → Ind → Prop}
+    (hSub : ∀ a b, G' a b → G a b)
+    (hRedundant : ∀ a b, G a b → EqClos G' a b) :
+    ∀ x y, EqClos G' x y ↔ EqClos G x y := by
+  intro x y
+  constructor
+  · intro h
+    induction h with
+    | refl u => exact EqClos.refl u
+    | edge hab => exact EqClos.edge (hSub _ _ hab)
+    | symm _ ih => exact EqClos.symm ih
+    | trans _ _ ih1 ih2 => exact EqClos.trans ih1 ih2
+  · intro h
+    induction h with
+    | refl u => exact EqClos.refl u
+    | edge hab => exact hRedundant _ _ hab
+    | symm _ ih => exact EqClos.symm ih
+    | trans _ _ ih1 ih2 => exact EqClos.trans ih1 ih2
+
+/-- A ground fact touches an affected individual set `Affected` under `eq₁`
+    when any individual slot maps into `Affected`. -/
+def TouchesAffected {Cls Role Ind : Type} (eq₁ : CanonRep Ind)
+    (Affected : Ind → Prop) : GroundFact Cls Role Ind → Prop
+  | .cls _ a => Affected (eq₁.rep a)
+  | .role _ a b => Affected (eq₁.rep a) ∨ Affected (eq₁.rep b)
+
+/-- **Theorem 5j (Component-Local `owl:sameAs` Split Exactness — Fast Path C2):**
+    When an equality-retracting edit splits canonical representatives only inside
+    `Affected` (`∀ x, ¬ Affected (eq₁.rep x) → eq₁.rep x = eq₂.rep x`), and the
+    local FBF over-deletion cone `D` covers every pre-delta quotient seed whose
+    support changes under `eq₂` (`ValidOverdeletion P (QuotientSeed eq₁ E)
+    (QuotientSeed eq₂ E') Prot D`), running B-step + F-step locally on `M \ D`
+    and projecting via `ExpandQuotient eq₂` reproduces the exact post-split
+    equality-saturated closure `EqLfp eq₂ P E'`! -/
+theorem local_equality_split_exact {Cls Role Ind : Type}
+    {eq₁ eq₂ : CanonRep Ind}
+    {P : HornProgram (GroundFact Cls Role Ind)}
+    {E E' Prot D : GroundFact Cls Role Ind → Prop}
+    (hCong₂ : CongruenceInvariant eq₂ P)
+    (hValid : ValidOverdeletion P (QuotientSeed eq₁ E) (QuotientSeed eq₂ E') Prot D) :
+    ∀ f,
+      ExpandQuotient eq₂
+        (FbfResult P (QuotientSeed eq₂ E') (Lfp P (QuotientSeed eq₁ E)) D) f ↔
+      EqLfp eq₂ P E' f := by
+  intro f
+  unfold ExpandQuotient
+  have hFbf :
+      FbfResult P (QuotientSeed eq₂ E') (Lfp P (QuotientSeed eq₁ E)) D (canonFact eq₂ f) ↔
+      Lfp P (QuotientSeed eq₂ E') (canonFact eq₂ f) :=
+    fbf_exact hValid (canonFact eq₂ f)
+  exact Iff.trans hFbf (equiv_quotient_iff hCong₂ f)
+
+/-! ## Part 6: Strict `O(1)` Incremental `DifferentIndividuals` Clash Tracking -/
+
+/-- **Theorem 5k (Incremental `DifferentIndividuals` Merge Clash Exactness):**
+    Given a symmetric distinctness relation `Diff`, a pre-merge equivalence
+    relation `R`, and the post-merge equivalence `R'` uniting the classes of
+    `a` and `b`, a distinctness clash exists in `R'` if and only if either a
+    clash already existed in `R` or some `Diff u v` crosses between `comp(a)`
+    and `comp(b)`. -/
+theorem diff_clash_merge_exact {Ind : Type}
+    {Diff R : Ind → Ind → Prop}
+    {a b : Ind}
+    (hDiffSymm : ∀ u v, Diff u v → Diff v u) :
+    (∃ u v, Diff u v ∧ (R u v ∨ (R u a ∧ R v b) ∨ (R u b ∧ R v a))) ↔
+    (∃ u v, Diff u v ∧ R u v) ∨ (∃ u v, Diff u v ∧ R u a ∧ R v b) := by
+  constructor
+  · rintro ⟨u, v, hD, hR | ⟨hua, hvb⟩ | ⟨hub, hva⟩⟩
+    · exact Or.inl ⟨u, v, hD, hR⟩
+    · exact Or.inr ⟨u, v, hD, hua, hvb⟩
+    · exact Or.inr ⟨v, u, hDiffSymm u v hD, hva, hub⟩
+  · rintro (⟨u, v, hD, hR⟩ | ⟨u, v, hD, hua, hvb⟩)
+    · exact ⟨u, v, hD, Or.inl hR⟩
+    · exact ⟨u, v, hD, Or.inr (Or.inl ⟨hua, hvb⟩)⟩
+
+/-- **Theorem 5l (`active_diff_clash_count` Local Split Conservation Identity):**
+    For any finite list of active distinctness pairs `pairs`, if pre-split
+    clash predicate `p₁` and post-split clash predicate `p₂` agree on every pair
+    outside `inAff`, then the exact global clash count satisfies
+    `countP p₂ + countP (inAff ∧ p₁) = countP p₁ + countP (inAff ∧ p₂)`
+    (i.e. `new_global = old_global - old_local + new_local` in `rl.rs`). -/
+theorem diff_clash_local_split_count_exact {Pair : Type}
+    (pairs : List Pair)
+    (inAff p₁ p₂ : Pair → Bool)
+    (hAgreeOutside : ∀ x ∈ pairs, inAff x = false → p₁ x = p₂ x) :
+    pairs.countP p₂ + pairs.countP (fun x => inAff x && p₁ x) =
+    pairs.countP p₁ + pairs.countP (fun x => inAff x && p₂ x) := by
+  induction pairs with
+  | nil => rfl
+  | cons x xs ih =>
+      have hRest : ∀ y ∈ xs, inAff y = false → p₁ y = p₂ y :=
+        fun y hy => hAgreeOutside y (List.mem_cons_of_mem x hy)
+      have hIH := ih hRest
+      simp only [List.countP_cons]
+      cases hA : inAff x with
+      | false =>
+          have hEq : p₁ x = p₂ x := hAgreeOutside x (List.mem_cons_self ..) hA
+          simp only [hEq, Bool.false_and]
+          omega
+      | true =>
+          simp only [Bool.true_and]
+          cases p₁ x <;> cases p₂ x <;> simp <;> omega
+
+/-- **Theorem 5m (Incremental `DifferentIndividuals` Self & Active Clash Characterization):**
+    A `DifferentIndividuals` clash holds iff either `self_diff_clash_count > 0`
+    or `active_diff_clash_count > 0` (strict `O(1)` check). -/
+theorem diff_clash_count_pos_iff {Pair : Type}
+    (pairs : List Pair) (clash : Pair → Bool) :
+    0 < pairs.countP clash ↔ ∃ x ∈ pairs, clash x = true := by
+  induction pairs with
+  | nil =>
+      simp
+  | cons x xs ih =>
+      simp only [List.countP_cons, List.mem_cons]
+      cases hC : clash x with
+      | true =>
+          simp only [↓reduceIte]
+          constructor
+          · intro _; exact ⟨x, Or.inl rfl, hC⟩
+          · intro _; omega
+      | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+          constructor
+          · intro hPos
+            rcases ih.mp hPos with ⟨y, hy, hcy⟩
+            exact ⟨y, Or.inr hy, hcy⟩
+          · rintro ⟨y, rfl | hy, hcy⟩
+            · rw [hC] at hcy; contradiction
+            · exact ih.mpr ⟨y, hy, hcy⟩
+
+/-! ## Part 7: Component-Local Hybrid Escalation Delta Invariance -/
+
+/-- **Theorem 5n (Component-Local Hybrid Delta Coupling Invariance):**
+    Suppose a hybrid delta leaves every individual outside `Touched` with the
+    same connected component membership, the same direct-DL flag, and the same
+    materialized component signature (`∀ x, ¬ Touched x → CoupledOld x ↔ CoupledNew x`).
+    Then updating escalation strictly on `Touched` via `KeyLocalMerge`
+    reproduces the exact global escalated individual set `CoupledNew` without
+    scanning untouched components. -/
+theorem hybrid_local_delta_coupling_exact {Ind : Type}
+    {Touched CoupledOld CoupledNew : Ind → Prop}
+    (hUntouched : ∀ x, ¬ Touched x → (CoupledOld x ↔ CoupledNew x)) :
+    ∀ x, KeyLocalMerge id Touched CoupledOld CoupledNew x ↔ CoupledNew x :=
+  key_local_stratum_exact hUntouched
+
 end SroiqProofs

@@ -21,6 +21,7 @@ use crate::automata::{Nfa, StateId, Symbol};
 use crate::equivalence::EquivalenceTable;
 use sroiq_syntax::{Axiom, AxiomId, FxMap, FxSet, Role, SubRoleExpression};
 use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 /// Deterministic finite automaton over the [`Role`] alphabet.
 ///
@@ -133,9 +134,16 @@ impl Dfa {
 
 /// Per-role determinised automata. Lookup canonicalises via the matching
 /// [`EquivalenceTable`] before consulting the role's DFA.
+///
+/// Supports both eager (trivial-RBox fast path) and lock-free demand-driven
+/// (`OnceLock`) Brzozowski determinisation so ontologies that never query most
+/// role DFAs (e.g., Horn-$\mathcal{SHIF}$, EL, RL, QL, or large RBoxes with
+/// few universal restrictions) pay zero upfront determinisation cost while
+/// preserving byte-identical DFAs on every accessed role.
 #[derive(Default, Debug, Clone)]
 pub struct RoleDfas {
-    dfas: FxMap<Role, Dfa>,
+    slots: FxMap<Role, Arc<OnceLock<Dfa>>>,
+    automata: Option<Arc<RoleAutomata>>,
 }
 
 impl RoleDfas {
@@ -143,41 +151,44 @@ impl RoleDfas {
         Self::default()
     }
 
-    /// Determinise every role NFA into its minimal DFA.
+    /// Build a lock-free demand-driven [`RoleDfas`] backed by `automata`.
     ///
-    /// The per-role Brzozowski determinisations are independent (each reads the
-    /// shared NFA from its own endpoints), so they run in parallel — this is the
-    /// dominant cost in `compile` on role-heavy ontologies (GALEN: 4.4s
-    /// sequential over 799 roles, the whole compile). Determinism is preserved:
-    /// the DFAs are computed in parallel but inserted in the SAME order as the
-    /// sequential loop (the `endpoints` iteration order), so the resulting
-    /// `IndexMap` is byte-identical.
+    /// Pre-registers every canonical role endpoint in deterministic insertion
+    /// order (`O(|roles|)`), deferring per-role Brzozowski determinisation
+    /// until [`Self::for_role`] first requests that role.
+    #[must_use]
+    pub fn build_lazy(automata: Arc<RoleAutomata>) -> Self {
+        let mut slots: FxMap<Role, Arc<OnceLock<Dfa>>> =
+            FxMap::with_capacity_and_hasher(automata.endpoints.len(), Default::default());
+        for &role in automata.endpoints.keys() {
+            slots.insert(role, Arc::new(OnceLock::new()));
+        }
+        Self {
+            slots,
+            automata: Some(automata),
+        }
+    }
+
+    /// Determinise every role NFA into its minimal DFA eagerly in parallel.
     pub fn build(automata: &RoleAutomata) -> Self {
         use rayon::prelude::*;
-        // Freeze the endpoint order (matches the old sequential loop), then
-        // determinise in parallel preserving that order (indexed par_iter).
         let endpoints: Vec<(Role, (StateId, StateId))> =
             automata.endpoints.iter().map(|(&r, &e)| (r, e)).collect();
-        let built: Vec<(Role, Dfa)> = endpoints
+        let built: Vec<(Role, Arc<OnceLock<Dfa>>)> = endpoints
             .par_iter()
             .map(|&(role, (start, accept))| {
-                // Each role's automaton is a disjoint region of the shared
-                // pool (per-role unfolding — see `automata.rs` module docs),
-                // so determinising from its endpoints is sound: no other
-                // role's loops or chains are ε-reachable. EXTRACT the
-                // reachable region into a compact NFA first — `brzozowski`'s
-                // reversal allocates and walks the WHOLE pool, and with
-                // per-role regions the pool is the SUM of all roles'
-                // automata, making naive per-role determinisation
-                // O(roles × pool) (GALEN: 21 s of compile, vs ~1 s with the
-                // extraction).
                 let (region, r_start, r_accept) =
                     extract_reachable_region(&automata.nfa, start, accept);
-                (role, brzozowski(&region, r_start, r_accept))
+                let cell = OnceLock::new();
+                let _ = cell.set(brzozowski(&region, r_start, r_accept));
+                (role, Arc::new(cell))
             })
             .collect();
-        let dfas: FxMap<Role, Dfa> = built.into_iter().collect();
-        Self { dfas }
+        let slots: FxMap<Role, Arc<OnceLock<Dfa>>> = built.into_iter().collect();
+        Self {
+            slots,
+            automata: None,
+        }
     }
 
     /// Trivial-RBox fast path. Skips the per-role Brzozowski
@@ -239,7 +250,8 @@ impl RoleDfas {
         // each sub-role Y, emit a DFA transition `q0 --Y--> q1`. Two
         // states per role; this is the minimal DFA over the chain
         // language `{[Y] : Y ⊑* X}`.
-        let mut dfas: FxMap<Role, Dfa> = FxMap::default();
+        let mut slots: FxMap<Role, Arc<OnceLock<Dfa>>> =
+            FxMap::with_capacity_and_hasher(nodes.len(), Default::default());
         for &x in &nodes {
             // Reflexive-transitive subs of x via reverse BFS over the
             // sub_to_super graph: y is a sub of x iff there's a path
@@ -262,14 +274,33 @@ impl RoleDfas {
             for sub in subs_sorted {
                 dfa.set_transition(q0, sub, q1);
             }
-            dfas.insert(x, dfa);
+            let cell = OnceLock::new();
+            let _ = cell.set(dfa);
+            slots.insert(x, Arc::new(cell));
         }
 
-        Self { dfas }
+        Self {
+            slots,
+            automata: None,
+        }
     }
 
     pub fn for_role(&self, role: Role, eq: &EquivalenceTable) -> Option<&Dfa> {
-        self.dfas.get(&eq.representative(role))
+        let rep = eq.representative(role);
+        let slot = self.slots.get(&rep)?;
+        Some(slot.get_or_init(|| {
+            let automata = self
+                .automata
+                .as_ref()
+                .expect("lazy RoleDfas slot initialized without RoleAutomata");
+            let &(start, accept) = automata
+                .endpoints
+                .get(&rep)
+                .expect("registered role missing NFA endpoints");
+            let (region, r_start, r_accept) =
+                extract_reachable_region(&automata.nfa, start, accept);
+            brzozowski(&region, r_start, r_accept)
+        }))
     }
 
     /// Forward-simulate the DFA for `role` on `chain`. Returns `false` for
@@ -283,11 +314,11 @@ impl RoleDfas {
     }
 
     pub fn len(&self) -> usize {
-        self.dfas.len()
+        self.slots.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.dfas.is_empty()
+        self.slots.is_empty()
     }
 }
 
@@ -757,8 +788,9 @@ mod tests {
         let c2 = compile_rbox(&build()).unwrap();
         // Same role count and same per-role state count.
         assert_eq!(c1.dfas.len(), c2.dfas.len());
-        for (role, dfa1) in &c1.dfas.dfas {
-            let dfa2 = &c2.dfas.dfas[role];
+        for &role in c1.dfas.slots.keys() {
+            let dfa1 = c1.dfas.for_role(role, &c1.equivalence).unwrap();
+            let dfa2 = c2.dfas.for_role(role, &c2.equivalence).unwrap();
             assert_eq!(
                 dfa1.state_count(),
                 dfa2.state_count(),
@@ -932,8 +964,9 @@ mod tests {
         let c1 = compile_rbox(&build()).unwrap();
         let c2 = compile_rbox(&build()).unwrap();
         assert_eq!(c1.dfas.len(), c2.dfas.len());
-        for (role, d1) in &c1.dfas.dfas {
-            let d2 = &c2.dfas.dfas[role];
+        for &role in c1.dfas.slots.keys() {
+            let d1 = c1.dfas.for_role(role, &c1.equivalence).unwrap();
+            let d2 = c2.dfas.for_role(role, &c2.equivalence).unwrap();
             assert_eq!(d1.state_count(), d2.state_count());
             assert_eq!(d1.transitions(), d2.transitions());
         }

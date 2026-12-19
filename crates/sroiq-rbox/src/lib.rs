@@ -165,7 +165,7 @@ pub fn compile_rbox(ontology: &Ontology) -> Result<CompiledRBox, RegularityError
         let automata = RoleAutomata::from_role_axioms(&role_axioms, &equivalence);
         let closure = SuperRoleClosure::from_role_axioms(&role_axioms, &equivalence);
         let simple_roles = SimpleRoles::from_role_axioms(&role_axioms, &equivalence, &graph);
-        let dfas = RoleDfas::build(&automata);
+        let dfas = RoleDfas::build_lazy(std::sync::Arc::new(automata.clone()));
         (graph, automata, closure, simple_roles, dfas)
     } else {
         let phases = std::env::var("SROIQ_RBOX_PHASES").is_ok();
@@ -202,7 +202,10 @@ pub fn compile_rbox(ontology: &Ontology) -> Result<CompiledRBox, RegularityError
             },
             || {
                 let t = std::time::Instant::now();
-                (RoleDfas::build(&automata), t.elapsed())
+                (
+                    RoleDfas::build_lazy(std::sync::Arc::new(automata.clone())),
+                    t.elapsed(),
+                )
             },
         );
         if phases {

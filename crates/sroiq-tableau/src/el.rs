@@ -1179,6 +1179,20 @@ struct ElClassifier {
     /// every active witness while keeping memory bounded by the concept range.
     local_type_marks: Vec<u32>,
     local_type_generation: u32,
+    /// Reusable dense membership marks for witness-local functional target
+    /// unions inside [`Self::local_filler_closure_many`]. Replaces per-edge
+    /// heap-allocated `FxSet`/`BTreeSet` scratch buffers on dense SHIF schemas.
+    merged_type_marks: Vec<u32>,
+    merged_type_generation: u32,
+    /// When `true` (active only inside [`Self::drain_pending_with_cancel`]),
+    /// edge-local filler activations and row-growth replay triggers coalesce
+    /// into deterministic dirty sets drained once the inner `pending` stack
+    /// empties, preserving the exact monotone least fixpoint while sharing
+    /// `local_filler_closure_many` across batched `(role, target)` sources.
+    defer_local_replays: bool,
+    pending_local_replays: FxSet<(RoleName, ConceptName, ConceptName)>,
+    dirty_filler_replays: FxSet<ConceptName>,
+    dirty_target_replays: FxSet<ConceptName>,
     /// Canonical rows read only after a witness-local conjunction. These are
     /// replay dependencies, not new constraints on a canonical target class.
     local_conjunction_dependents: Vec<FxSet<(RoleName, ConceptName, ConceptName)>>,
@@ -1857,6 +1871,12 @@ impl ElClassifier {
             contextual_origin_seen_types: FxMap::default(),
             local_type_marks: vec![0; n_concepts],
             local_type_generation: 0,
+            merged_type_marks: vec![0; n_concepts],
+            merged_type_generation: 0,
+            defer_local_replays: false,
+            pending_local_replays: FxSet::default(),
+            dirty_filler_replays: FxSet::default(),
+            dirty_target_replays: FxSet::default(),
             local_conjunction_dependents: vec![FxSet::default(); n_concepts],
             sub_role,
             role_super_closure,
@@ -2186,6 +2206,9 @@ impl ElClassifier {
         const CANCEL_CHECK_MASK: u32 = CANCEL_CHECK_INTERVAL - 1;
         let mut cancel_counter: u32 = 0;
         let mut max_pending_len = pending.len();
+        let prev_defer = self.defer_local_replays;
+        self.defer_local_replays = true;
+        let result = (|| -> Result<(), crate::cancel::Cancelled> {
         // Depth-first worklist order is semantically equivalent for this
         // monotone completion, but it consumes freshly derived consequences
         // immediately. FIFO can retain nearly the entire transitive closure
@@ -2199,6 +2222,50 @@ impl ElClassifier {
             }
             cancel_counter = cancel_counter.wrapping_add(1);
             let Some((x, a)) = pending.pop_back() else {
+                if !self.pending_local_replays.is_empty()
+                    || !self.dirty_filler_replays.is_empty()
+                    || !self.dirty_target_replays.is_empty()
+                {
+                    let mut groups: FxMap<(RoleName, ConceptName), FxSet<ConceptName>> =
+                        FxMap::default();
+                    let pending_edges = std::mem::take(&mut self.pending_local_replays);
+                    for (role, source, target) in pending_edges {
+                        groups.entry((role, target)).or_default().insert(source);
+                    }
+                    let dirty_fillers = std::mem::take(&mut self.dirty_filler_replays);
+                    for fx in dirty_fillers {
+                        let fxi = fx.as_u32() as usize;
+                        if let Some(active) = self.active_forall_by_filler.get(fxi) {
+                            for &(role, source, target) in active {
+                                groups.entry((role, target)).or_default().insert(source);
+                            }
+                        }
+                        if let Some(active) = self.local_conjunction_dependents.get(fxi) {
+                            for &(role, source, target) in active {
+                                groups.entry((role, target)).or_default().insert(source);
+                            }
+                        }
+                    }
+                    let dirty_targets = std::mem::take(&mut self.dirty_target_replays);
+                    for tx in dirty_targets {
+                        let txi = tx.as_u32() as usize;
+                        if let Some(active) = self.active_forall_by_target.get(txi) {
+                            for &(role, source, _) in active {
+                                groups.entry((role, tx)).or_default().insert(source);
+                            }
+                        }
+                    }
+                    for ((role, target), sources) in groups {
+                        if let Some(token) = cancel
+                            && token.is_cancelled()
+                        {
+                            return Err(crate::cancel::Cancelled);
+                        }
+                        let sources: Vec<ConceptName> = sources.into_iter().collect();
+                        self.replay_local_fillers(role, &sources, target, pending);
+                    }
+                    continue;
+                }
                 let Some((role, source)) = self.functional_pending.pop() else {
                     break;
                 };
@@ -2344,56 +2411,19 @@ impl ElClassifier {
                 .get(xi)
                 .is_some_and(|s| !s.is_empty());
             if has_filler_active || has_conj_dep {
-                let mut filler_groups: FxMap<(RoleName, ConceptName), FxSet<ConceptName>> =
-                    FxMap::default();
-                if has_filler_active
-                    && let Some(active) = self.active_forall_by_filler.get(xi)
-                {
-                    for &(role, source, target) in active {
-                        filler_groups
-                            .entry((role, target))
-                            .or_default()
-                            .insert(source);
-                    }
-                }
-                // A cross-row conjunction can read a third canonical row that
-                // is neither an original filler nor the target. Its later growth
-                // must replay exactly the witnesses that used that consequence.
-                if has_conj_dep
-                    && let Some(active) = self.local_conjunction_dependents.get(xi)
-                {
-                    for &(role, source, target) in active {
-                        filler_groups
-                            .entry((role, target))
-                            .or_default()
-                            .insert(source);
-                    }
-                }
-                for ((role, target), sources) in filler_groups {
-                    let sources: Vec<ConceptName> = sources.into_iter().collect();
-                    self.replay_local_fillers(role, &sources, target, pending);
-                }
+                self.dirty_filler_replays.insert(x);
             }
 
             // Target-closure replay: a universal filler is conjoined with the
             // particular witness's own closed type. If that target row grows,
-            // recompute only the universal joins whose edge ends here so new
-            // cross-conjunction consequences and clashes are not missed.
+            // coalesce replay into the deterministic dirty set so burst growth
+            // of `S(x)` computes the witness closure once.
             if self
                 .active_forall_by_target
                 .get(xi)
                 .is_some_and(|s| !s.is_empty())
             {
-                let mut target_groups: FxMap<RoleName, FxSet<ConceptName>> = FxMap::default();
-                if let Some(active) = self.active_forall_by_target.get(xi) {
-                    for &(role, source, _) in active {
-                        target_groups.entry(role).or_default().insert(source);
-                    }
-                }
-                for (role, sources) in target_groups {
-                    let sources: Vec<ConceptName> = sources.into_iter().collect();
-                    self.replay_local_fillers(role, &sources, x, pending);
-                }
+                self.dirty_target_replays.insert(x);
             }
             // SHIF functional-merge, S-growth trigger: `a` entered S(x),
             // where `x` is some node's functional successor. If `x ∈ R(f, X')`
@@ -2475,8 +2505,11 @@ impl ElClassifier {
             }
             max_pending_len = max_pending_len.max(pending.len());
         }
-        tracing::debug!(target: "sroiq::el", max_pending_len, "drained EL/SHIF saturation queue");
         Ok(())
+        })();
+        self.defer_local_replays = prev_defer;
+        tracing::debug!(target: "sroiq::el", max_pending_len, "drained EL/SHIF saturation queue");
+        result
     }
 
     fn add_s(&mut self, x: ConceptName, c: ConceptName) -> bool {
@@ -2897,6 +2930,18 @@ impl ElClassifier {
         local_type: ConceptName,
         pending: &mut VecDeque<(ConceptName, ConceptName)>,
     ) {
+        self.activate_local_filler_impl(role, source, target, local_type, None, pending);
+    }
+
+    fn activate_local_filler_impl(
+        &mut self,
+        role: RoleName,
+        source: ConceptName,
+        target: ConceptName,
+        local_type: ConceptName,
+        skip_functional: Option<RoleName>,
+        pending: &mut VecDeque<(ConceptName, ConceptName)>,
+    ) {
         let fi = local_type.as_u32() as usize;
         if self.active_forall_by_filler.len() <= fi {
             self.active_forall_by_filler
@@ -2916,10 +2961,17 @@ impl ElClassifier {
             .or_default()
             .push(local_type);
         if let Some(supers) = self.func_supers.get(&role) {
-            self.functional_pending
-                .extend(supers.iter().map(|&f| (f, source)));
+            for &f in supers {
+                if Some(f) != skip_functional {
+                    self.functional_pending.insert((f, source));
+                }
+            }
         }
-        self.replay_local_fillers(role, &[source], target, pending);
+        if self.defer_local_replays {
+            self.pending_local_replays.insert((role, source, target));
+        } else {
+            self.replay_local_fillers(role, &[source], target, pending);
+        }
         if self.contextual_enabled_for(source) && self.contextual_target_roles.contains(&role) {
             self.register_contextual_local_filler(role, source, target, local_type, pending);
         }
@@ -2948,9 +3000,44 @@ impl ElClassifier {
             fillers.dedup();
             groups.entry(fillers).or_default().push(source);
         }
+        let super_roles: SmallVec<[RoleName; 8]> = self
+            .role_super_closure
+            .get(&role)
+            .into_iter()
+            .flat_map(|roles| roles.iter().copied().skip(1))
+            .filter(|sr| self.cr4_by_role.contains_key(sr))
+            .collect();
         for (fillers, sources) in groups {
             let (local_types, generation, dependencies) =
                 self.local_filler_closure_many(target, &fillers);
+            // Compute super-role CR4 consequences ONCE for this shared closure
+            // while `self.local_type_marks` still carries `generation` (before
+            // `apply_cr4_local_filler_batch` can recursively compute nested closures).
+            let mut super_consequences: Vec<ConceptName> = Vec::new();
+            for &super_role in &super_roles {
+                if let Some(rules) = self.cr4_by_role.get(&super_role) {
+                    if rules.len() <= local_types.len() {
+                        for &(filler, head) in rules {
+                            if self
+                                .local_type_marks
+                                .get(filler.as_u32() as usize)
+                                .copied()
+                                == Some(generation)
+                            {
+                                super_consequences.push(head);
+                            }
+                        }
+                    } else {
+                        for &local_type in &local_types {
+                            if let Some(heads) =
+                                self.cr4_by_role_filler.get(&(super_role, local_type))
+                            {
+                                super_consequences.extend(heads.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
             for dependency in dependencies {
                 let di = dependency.as_u32() as usize;
                 if self.local_conjunction_dependents.len() <= di {
@@ -2968,27 +3055,32 @@ impl ElClassifier {
                 generation,
                 pending,
             );
-            let super_roles: Vec<_> = self
-                .role_super_closure
-                .get(&role)
-                .into_iter()
-                .flat_map(|roles| roles.iter().copied().skip(1))
-                .collect();
-            for source in sources {
-                for &super_role in &super_roles {
-                    for &local_type in &local_types {
-                        self.fire_cr4_exact_local_filler(super_role, source, local_type, pending);
+            if !super_consequences.is_empty() {
+                for &source in &sources {
+                    for &consequence in &super_consequences {
+                        if add_s_into(
+                            &mut self.s,
+                            self.maintain_s_inverse.then_some(&mut self.s_inverse),
+                            source,
+                            consequence,
+                        ) {
+                            pending.push_back((source, consequence));
+                        }
                     }
                 }
-                if !self.contextual_probe_only && self.contextual_enabled_for(source) {
-                    let origins: Vec<_> = self
-                        .contextual_edge_origins
-                        .get(&(role, source, target))
-                        .into_iter()
-                        .flat_map(|origins| origins.iter().copied())
-                        .collect();
-                    for origin in origins {
-                        self.apply_contextual_edge_closure(origin, &local_types, pending);
+            }
+            if !self.contextual_probe_only && self.contextual_inverse_enabled {
+                for source in sources {
+                    if self.contextual_enabled_for(source) {
+                        let origins: Vec<_> = self
+                            .contextual_edge_origins
+                            .get(&(role, source, target))
+                            .into_iter()
+                            .flat_map(|origins| origins.iter().copied())
+                            .collect();
+                        for origin in origins {
+                            self.apply_contextual_edge_closure(origin, &local_types, pending);
+                        }
                     }
                 }
             }
@@ -3013,159 +3105,109 @@ impl ElClassifier {
         target: ConceptName,
         local_fillers: &[ConceptName],
     ) -> (Vec<ConceptName>, u32, Vec<ConceptName>) {
-        let target_types: Vec<ConceptName> = self
-            .s
-            .get(target.as_u32() as usize)
-            .map(|row| row.iter().collect())
-            .unwrap_or_else(|| vec![target]);
-        let mut filler_types: Vec<ConceptName> = Vec::new();
-        for &local_filler in local_fillers {
-            if let Some(row) = self.s.get(local_filler.as_u32() as usize) {
-                filler_types.extend(row.iter());
-            } else {
-                filler_types.push(local_filler);
-            }
-        }
         self.local_type_generation = self.local_type_generation.wrapping_add(1);
         if self.local_type_generation == 0 {
             self.local_type_marks.fill(0);
             self.local_type_generation = 1;
         }
         let generation = self.local_type_generation;
-        let initial_capacity = target_types.len() + filler_types.len();
+        let initial_capacity = self
+            .s
+            .get(target.as_u32() as usize)
+            .map_or(1, SubsumerSet::len)
+            + local_fillers.len() * 4;
         let mut local_types = Vec::with_capacity(initial_capacity);
         let mut local_pending = VecDeque::with_capacity(initial_capacity);
-        for local_type in target_types.into_iter().chain(filler_types) {
+        if let Some(row) = self.s.get(target.as_u32() as usize) {
+            for local_type in row.iter() {
+                add_local_type(
+                    &mut self.local_type_marks,
+                    generation,
+                    &mut local_types,
+                    &mut local_pending,
+                    local_type,
+                );
+            }
+        } else {
             add_local_type(
                 &mut self.local_type_marks,
                 generation,
                 &mut local_types,
                 &mut local_pending,
-                local_type,
+                target,
             );
         }
-
-        // Close conjunction rules on the witness-local union. Each component
-        // row is already transitively closed; only CR2 rules whose two sides
-        // came from different rows can add anything new. Process a local type
-        // once, in both conjunction positions, rather than repeatedly walking
-        // the whole growing set until a fixed point.
-        let mut consequences = Vec::new();
-        let mut dependencies = Vec::new();
-        let mut local_functional_edges: FxMap<RoleName, FxSet<(RoleName, ConceptName)>> =
-            FxMap::default();
-        while let Some(arrived) = local_pending.pop_front() {
-            consequences.clear();
-            if let Some(rules) = self.cr2_by_first.get(arrived.as_u32() as usize) {
-                consequences.extend(rules.iter().filter_map(|&(second, consequence)| {
-                    (self.local_type_marks.get(second.as_u32() as usize).copied()
-                        == Some(generation))
-                    .then_some(consequence)
-                }));
-            }
-            if let Some(rules) = self.cr2_by_second.get(arrived.as_u32() as usize) {
-                consequences.extend(rules.iter().filter_map(|&(first, consequence)| {
-                    (self.local_type_marks.get(first.as_u32() as usize).copied()
-                        == Some(generation))
-                    .then_some(consequence)
-                }));
-            }
-            for &consequence in &consequences {
-                if !add_local_type(
-                    &mut self.local_type_marks,
-                    generation,
-                    &mut local_types,
-                    &mut local_pending,
-                    consequence,
-                ) {
-                    continue;
-                }
-                dependencies.push(consequence);
-                let closed: Vec<ConceptName> = self
-                    .s
-                    .get(consequence.as_u32() as usize)
-                    .map(|row| row.iter().collect())
-                    .unwrap_or_default();
-                for closed_type in closed {
+        for &local_filler in local_fillers {
+            if let Some(row) = self.s.get(local_filler.as_u32() as usize) {
+                for local_type in row.iter() {
                     add_local_type(
                         &mut self.local_type_marks,
                         generation,
                         &mut local_types,
                         &mut local_pending,
-                        closed_type,
+                        local_type,
                     );
                 }
+            } else {
+                add_local_type(
+                    &mut self.local_type_marks,
+                    generation,
+                    &mut local_types,
+                    &mut local_pending,
+                    local_filler,
+                );
             }
+        }
 
-            // Witness-local functional merge. A local type can require an
-            // existential edge that must remain attached to this particular
-            // witness. When two such edges lie beneath the same functional
-            // super-role, their successor individuals are equal, so every
-            // edge can consume the union of the canonical target closures.
-            // Feed only resulting CR4 source types back into this local
-            // closure; neither nested edge nor merged target type is ever
-            // published into a canonical S/R row.
-            let local_existentials: Vec<_> = self
-                .cr3_by_lhs
-                .get(arrived.as_u32() as usize)
-                .into_iter()
-                .flat_map(|rules| rules.iter().copied())
-                .collect();
-            for (edge_role, edge_target) in local_existentials {
-                let functional_supers = self
-                    .func_supers
-                    .get(&edge_role)
-                    .cloned()
-                    .unwrap_or_default();
-                for functional in functional_supers {
-                    let group = local_functional_edges.entry(functional).or_default();
-                    if !group.insert((edge_role, edge_target)) || group.len() < 2 {
+        // Close conjunction rules on the witness-local union. Each component
+        // row is already transitively closed; only CR2 rules whose two sides
+        // came from different rows can add anything new. Process a local type
+        // once, in both conjunction positions, and defer witness-local
+        // functional-merge cross-products until `local_pending` settles so each
+        // functional group is unioned once per wave using dense generation marks.
+        let mut consequences = Vec::new();
+        let mut dependencies = Vec::new();
+        let has_functional = !self.func_supers.is_empty();
+        // Per functional super-role: `(edges, processed_edge_count)`.
+        let mut local_functional_edges: FxMap<RoleName, (Vec<(RoleName, ConceptName)>, usize)> =
+            FxMap::default();
+        let mut merged_types: Vec<ConceptName> = Vec::new();
+        let mut merge_consequences: Vec<ConceptName> = Vec::new();
+        loop {
+            while let Some(arrived) = local_pending.pop_front() {
+                consequences.clear();
+                let ai = arrived.as_u32() as usize;
+                if let Some(rules) = self.cr2_by_first.get(ai) {
+                    for &(second, consequence) in rules {
+                        if self.local_type_marks.get(second.as_u32() as usize).copied()
+                            == Some(generation)
+                        {
+                            consequences.push(consequence);
+                        }
+                    }
+                }
+                if let Some(rules) = self.cr2_by_second.get(ai) {
+                    for &(first, consequence) in rules {
+                        if self.local_type_marks.get(first.as_u32() as usize).copied()
+                            == Some(generation)
+                        {
+                            consequences.push(consequence);
+                        }
+                    }
+                }
+                for &consequence in &consequences {
+                    if !add_local_type(
+                        &mut self.local_type_marks,
+                        generation,
+                        &mut local_types,
+                        &mut local_pending,
+                        consequence,
+                    ) {
                         continue;
                     }
-                    let edges: Vec<_> = group.iter().copied().collect();
-                    let mut merged_target_types = FxSet::default();
-                    for &(_, group_target) in &edges {
-                        dependencies.push(group_target);
-                        if let Some(row) = self.s.get(group_target.as_u32() as usize) {
-                            merged_target_types.extend(row.iter());
-                        } else {
-                            merged_target_types.insert(group_target);
-                        }
-                    }
-                    let mut merge_consequences = BTreeSet::new();
-                    for &(group_role, _) in &edges {
-                        let role_views = self
-                            .role_super_closure
-                            .get(&group_role)
-                            .cloned()
-                            .unwrap_or_else(|| vec![group_role]);
-                        for role_view in role_views {
-                            for &merged_type in &merged_target_types {
-                                if let Some(rules) =
-                                    self.cr4_by_role_filler.get(&(role_view, merged_type))
-                                {
-                                    merge_consequences.extend(rules.iter().copied());
-                                }
-                            }
-                        }
-                    }
-                    for consequence in merge_consequences {
-                        if !add_local_type(
-                            &mut self.local_type_marks,
-                            generation,
-                            &mut local_types,
-                            &mut local_pending,
-                            consequence,
-                        ) {
-                            continue;
-                        }
-                        dependencies.push(consequence);
-                        let closed: Vec<_> = self
-                            .s
-                            .get(consequence.as_u32() as usize)
-                            .map(|row| row.iter().collect())
-                            .unwrap_or_default();
-                        for closed_type in closed {
+                    dependencies.push(consequence);
+                    if let Some(row) = self.s.get(consequence.as_u32() as usize) {
+                        for closed_type in row.iter() {
                             add_local_type(
                                 &mut self.local_type_marks,
                                 generation,
@@ -3176,6 +3218,144 @@ impl ElClassifier {
                         }
                     }
                 }
+
+                // Collect witness-local existential edges beneath functional
+                // super-roles without immediately recomputing quadratic
+                // cross-products on every single edge insertion.
+                if has_functional
+                    && let Some(existentials) = self.cr3_by_lhs.get(ai)
+                {
+                    for &(edge_role, edge_target) in existentials {
+                        if let Some(functional_supers) = self.func_supers.get(&edge_role) {
+                            for &functional in functional_supers {
+                                let (edges, _) =
+                                    local_functional_edges.entry(functional).or_default();
+                                let edge = (edge_role, edge_target);
+                                if !edges.contains(&edge) {
+                                    edges.push(edge);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !has_functional || local_functional_edges.is_empty() {
+                break;
+            }
+
+            // Flush every functional group that has >= 2 edges and gained new
+            // edges since the previous wave.
+            let mut added_any = false;
+            for (edges, processed_len) in local_functional_edges.values_mut() {
+                if edges.len() < 2 || edges.len() == *processed_len {
+                    continue;
+                }
+                *processed_len = edges.len();
+
+                self.merged_type_generation = self.merged_type_generation.wrapping_add(1);
+                if self.merged_type_generation == 0 {
+                    self.merged_type_marks.fill(0);
+                    self.merged_type_generation = 1;
+                }
+                let merged_gen = self.merged_type_generation;
+                merged_types.clear();
+
+                for &(_, group_target) in edges.iter() {
+                    dependencies.push(group_target);
+                    if let Some(row) = self.s.get(group_target.as_u32() as usize) {
+                        for t in row.iter() {
+                            let ti = t.as_u32() as usize;
+                            if self.merged_type_marks.len() <= ti {
+                                self.merged_type_marks.resize(ti + 1, 0);
+                            }
+                            if self.merged_type_marks[ti] != merged_gen {
+                                self.merged_type_marks[ti] = merged_gen;
+                                merged_types.push(t);
+                            }
+                        }
+                    } else {
+                        let ti = group_target.as_u32() as usize;
+                        if self.merged_type_marks.len() <= ti {
+                            self.merged_type_marks.resize(ti + 1, 0);
+                        }
+                        if self.merged_type_marks[ti] != merged_gen {
+                            self.merged_type_marks[ti] = merged_gen;
+                            merged_types.push(group_target);
+                        }
+                    }
+                }
+
+                // Collect unique role views across all merged edges that
+                // actually participate in at least one CR4 rule.
+                let mut role_views: SmallVec<[RoleName; 8]> = SmallVec::new();
+                for &(group_role, _) in edges.iter() {
+                    if let Some(supers) = self.role_super_closure.get(&group_role) {
+                        for &rv in supers {
+                            if self.cr4_by_role.contains_key(&rv) && !role_views.contains(&rv) {
+                                role_views.push(rv);
+                            }
+                        }
+                    } else if self.cr4_by_role.contains_key(&group_role)
+                        && !role_views.contains(&group_role)
+                    {
+                        role_views.push(group_role);
+                    }
+                }
+
+                merge_consequences.clear();
+                for &role_view in &role_views {
+                    if let Some(rules) = self.cr4_by_role.get(&role_view) {
+                        if rules.len() <= merged_types.len() {
+                            for &(filler, head) in rules {
+                                if self
+                                    .merged_type_marks
+                                    .get(filler.as_u32() as usize)
+                                    .copied()
+                                    == Some(merged_gen)
+                                {
+                                    merge_consequences.push(head);
+                                }
+                            }
+                        } else {
+                            for &merged_type in &merged_types {
+                                if let Some(heads) =
+                                    self.cr4_by_role_filler.get(&(role_view, merged_type))
+                                {
+                                    merge_consequences.extend(heads.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for &consequence in &merge_consequences {
+                    if !add_local_type(
+                        &mut self.local_type_marks,
+                        generation,
+                        &mut local_types,
+                        &mut local_pending,
+                        consequence,
+                    ) {
+                        continue;
+                    }
+                    added_any = true;
+                    dependencies.push(consequence);
+                    if let Some(row) = self.s.get(consequence.as_u32() as usize) {
+                        for closed_type in row.iter() {
+                            add_local_type(
+                                &mut self.local_type_marks,
+                                generation,
+                                &mut local_types,
+                                &mut local_pending,
+                                closed_type,
+                            );
+                        }
+                    }
+                }
+            }
+            if !added_any {
+                break;
             }
         }
 
@@ -3712,7 +3892,14 @@ impl ElClassifier {
         for (role, target) in edges {
             for &local_type in &types {
                 if local_type != target {
-                    self.activate_local_filler(role, source, target, local_type, pending);
+                    self.activate_local_filler_impl(
+                        role,
+                        source,
+                        target,
+                        local_type,
+                        Some(functional),
+                        pending,
+                    );
                 }
             }
         }
@@ -3803,7 +3990,12 @@ impl ElClassifier {
         // This includes canonical target types and every already-active local
         // constraint. Future row growth and local-filler activation replay the
         // same directional identity without inventing a reverse canonical edge.
-        self.replay_local_fillers(functional, &[middle], target, pending);
+        if self.defer_local_replays {
+            self.pending_local_replays
+                .insert((functional, middle, target));
+        } else {
+            self.replay_local_fillers(functional, &[middle], target, pending);
+        }
     }
 
     /// Publish only the named target closure of an identity proved through a

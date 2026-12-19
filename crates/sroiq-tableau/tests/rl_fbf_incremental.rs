@@ -3196,3 +3196,246 @@ fn hybrid_and_stratified_incremental_tbox_and_rule_delta_parity() {
     assert!(!sess.is_instance_of(s1, &Concept::named(device)).unwrap());
     assert!(!sess.is_instance_of(s1, &Concept::named(asset)).unwrap());
 }
+
+/// Pillar 5C-1: 150-step randomized stateful differential parity + 10k-node
+/// locality test for equality-rule-aware component-local `owl:sameAs` splits
+/// with ALL four equality-generating rule families simultaneously active:
+/// `FunctionalObjectProperty`, `InverseFunctionalObjectProperty`,
+/// `ObjectMaxCardinality(1, r, C)`, and `HasKey`.
+#[test]
+fn rule_aware_local_equality_split_150_step_differential_and_scale() {
+    let mut base = Ontology::new();
+    let c_ent = base.interner_mut().intern_concept("urn:t5eq:Entity");
+    let c_keyed = base.interner_mut().intern_concept("urn:t5eq:Keyed");
+    let c_max_subj = base.interner_mut().intern_concept("urn:t5eq:UniqueOwner");
+    let c_filler = base.interner_mut().intern_concept("urn:t5eq:Badge");
+    let c_vip = base.interner_mut().intern_concept("urn:t5eq:Vip");
+    let c_cert = base.interner_mut().intern_concept("urn:t5eq:Certified");
+
+    let r_func = base.interner_mut().intern_role("urn:t5eq:hasManager");
+    let r_ifp = base.interner_mut().intern_role("urn:t5eq:ownsPassport");
+    let r_max = base.interner_mut().intern_role("urn:t5eq:holdsBadge");
+    let r_key = base.interner_mut().intern_role("urn:t5eq:hasKeyObj");
+    let r_sub = base.interner_mut().intern_role("urn:t5eq:directManager");
+
+    base.extend_axioms([
+        Axiom::FunctionalObjectProperty(Role::Atomic(r_func)),
+        Axiom::InverseFunctionalObjectProperty(Role::Atomic(r_ifp)),
+        Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(r_sub)),
+            Role::Atomic(r_func),
+        ),
+        Axiom::SubClassOf(
+            Concept::named(c_max_subj),
+            Concept::at_most(1, Role::Atomic(r_max), Concept::named(c_filler)),
+        ),
+        Axiom::HasKey(
+            Concept::named(c_keyed),
+            vec![Role::Atomic(r_key)],
+            vec![],
+        ),
+        Axiom::SubClassOf(Concept::named(c_vip), Concept::named(c_ent)),
+        Axiom::SubClassOf(
+            Concept::exists(Role::Atomic(r_func), Concept::named(c_vip)),
+            Concept::named(c_cert),
+        ),
+        Axiom::ObjectPropertyDomain(Role::Atomic(r_ifp), Concept::named(c_ent)),
+    ]);
+
+    let n_inds = 14usize;
+    let mut inds = Vec::with_capacity(n_inds);
+    for i in 0..n_inds {
+        inds.push(
+            base.interner_mut()
+                .intern_individual(&format!("urn:t5eq:i{i}")),
+        );
+    }
+
+    let concepts = [c_ent, c_keyed, c_max_subj, c_filler, c_vip, c_cert];
+    let roles = [r_func, r_ifp, r_max, r_key, r_sub];
+
+    let mut prog = RlProgram::from_ontology(&base).unwrap();
+    prog.saturate();
+    let mut live_axioms: Vec<Axiom> = Vec::new();
+
+    // Deterministic xorshift64 PRNG
+    let mut rng: u64 = 0x5EED_5C01_CAFE_BABEu64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    for step in 0..150 {
+        let mut adds = Vec::new();
+        let mut removes = Vec::new();
+        let n_add = (next_u64() % 3) as usize;
+        let n_rem = if live_axioms.is_empty() {
+            0
+        } else {
+            (next_u64() % 3) as usize
+        };
+
+        for _ in 0..n_add {
+            let kind = next_u64() % 5;
+            let ax = match kind {
+                0 => {
+                    let c = concepts[(next_u64() as usize) % concepts.len()];
+                    let a = inds[(next_u64() as usize) % n_inds];
+                    Axiom::ClassAssertion(Concept::named(c), a)
+                }
+                1 | 2 => {
+                    let r = roles[(next_u64() as usize) % roles.len()];
+                    let a = inds[(next_u64() as usize) % n_inds];
+                    let b = inds[(next_u64() as usize) % n_inds];
+                    Axiom::ObjectPropertyAssertion(Role::Atomic(r), a, b)
+                }
+                3 => {
+                    let a = inds[(next_u64() as usize) % n_inds];
+                    let b = inds[(next_u64() as usize) % n_inds];
+                    if a != b {
+                        Axiom::SameIndividual(vec![a, b])
+                    } else {
+                        Axiom::ClassAssertion(Concept::named(c_keyed), a)
+                    }
+                }
+                _ => {
+                    let a = inds[(next_u64() as usize) % n_inds];
+                    let b = inds[(next_u64() as usize) % n_inds];
+                    if a != b {
+                        Axiom::DifferentIndividuals(vec![a, b])
+                    } else {
+                        Axiom::ClassAssertion(Concept::named(c_max_subj), a)
+                    }
+                }
+            };
+            adds.push(ax);
+        }
+
+        for _ in 0..n_rem {
+            if !live_axioms.is_empty() {
+                let idx = (next_u64() as usize) % live_axioms.len();
+                removes.push(live_axioms.swap_remove(idx));
+            }
+        }
+        live_axioms.extend(adds.iter().cloned());
+
+        let pre_cls = prog.class_membership_btree();
+        let pre_roles = prog.role_assertions_btree();
+
+        // Test cancellation rollback atomicity every 25th step!
+        if step % 25 == 12 {
+            let cancel = sroiq_tableau::CancellationToken::new();
+            cancel.cancel();
+            let err = prog.apply_delta_with_cancel(&adds, &removes, Some(&cancel));
+            assert!(err.is_err(), "step {step}: pre-tripped token must cancel");
+            assert_eq!(prog.class_membership_btree(), pre_cls);
+            assert_eq!(prog.role_assertions_btree(), pre_roles);
+        }
+
+        let outcome = prog.apply_delta(&adds, &removes);
+
+        // Fresh cold oracle
+        let mut oracle_ont = base.clone();
+        oracle_ont.extend_axioms(live_axioms.iter().cloned());
+        let mut oracle = RlProgram::from_ontology(&oracle_ont).unwrap();
+        oracle.saturate();
+
+        let post_cls = prog.class_membership_btree();
+        let post_roles = prog.role_assertions_btree();
+        assert_eq!(
+            prog.is_inconsistent(),
+            oracle.is_inconsistent(),
+            "step {step}: inconsistency mismatch"
+        );
+        assert_eq!(
+            post_cls,
+            oracle.class_membership_btree(),
+            "step {step}: class closure mismatch"
+        );
+        assert_eq!(
+            post_roles,
+            oracle.role_assertions_btree(),
+            "step {step}: role closure mismatch"
+        );
+
+        // Verify exact public diff projection (`net_added_*` / `net_removed_*`)!
+        let expected_add_cls: BTreeSet<_> = post_cls.difference(&pre_cls).copied().collect();
+        let expected_rem_cls: BTreeSet<_> = pre_cls.difference(&post_cls).copied().collect();
+        let actual_add_cls: BTreeSet<_> = outcome.net_added_class.into_iter().collect();
+        let actual_rem_cls: BTreeSet<_> = outcome.net_removed_class.into_iter().collect();
+        assert_eq!(actual_add_cls, expected_add_cls, "step {step}: net_added_class mismatch");
+        assert_eq!(actual_rem_cls, expected_rem_cls, "step {step}: net_removed_class mismatch");
+
+        let mut expected_add_role = BTreeSet::new();
+        for (&r, pairs) in &post_roles {
+            let pre_p = pre_roles.get(&r);
+            for &(u, v) in pairs {
+                if !pre_p.is_some_and(|s| s.contains(&(u, v))) {
+                    expected_add_role.insert((r, u, v));
+                }
+            }
+        }
+        let mut expected_rem_role = BTreeSet::new();
+        for (&r, pairs) in &pre_roles {
+            let post_p = post_roles.get(&r);
+            for &(u, v) in pairs {
+                if !post_p.is_some_and(|s| s.contains(&(u, v))) {
+                    expected_rem_role.insert((r, u, v));
+                }
+            }
+        }
+        let actual_add_role: BTreeSet<_> = outcome.net_added_role.into_iter().collect();
+        let actual_rem_role: BTreeSet<_> = outcome.net_removed_role.into_iter().collect();
+        assert_eq!(actual_add_role, expected_add_role, "step {step}: net_added_role mismatch");
+        assert_eq!(actual_rem_role, expected_rem_role, "step {step}: net_removed_role mismatch");
+    }
+
+    // Large-graph locality proof: 10,000 individuals with active Functional + HasKey
+    // rules; retracting ONE functional edge splits ONLY the 3-node cluster, NOT 10,000 nodes!
+    let mut big = Ontology::new();
+    let b_keyed = big.interner_mut().intern_concept("urn:big:Keyed");
+    let b_vip = big.interner_mut().intern_concept("urn:big:Vip");
+    let b_func = big.interner_mut().intern_role("urn:big:hasOwner");
+    let b_key = big.interner_mut().intern_role("urn:big:keyId");
+    big.extend_axioms([
+        Axiom::FunctionalObjectProperty(Role::Atomic(b_func)),
+        Axiom::HasKey(Concept::named(b_keyed), vec![Role::Atomic(b_key)], vec![]),
+    ]);
+    let mut big_inds = Vec::with_capacity(10_000);
+    for i in 0..10_000 {
+        let ind = big.interner_mut().intern_individual(&format!("urn:big:n{i}"));
+        big_inds.push(ind);
+        big.add_axiom(Axiom::ClassAssertion(Concept::named(b_keyed), ind));
+    }
+    // Create one 3-node functional merge cluster `{n1, n2, n3}` under `n0`:
+    // `hasOwner(n0, n1)`, `hasOwner(n0, n2)`, `hasOwner(n0, n3)` + `Vip(n1)`.
+    let e01 = Axiom::ObjectPropertyAssertion(Role::Atomic(b_func), big_inds[0], big_inds[1]);
+    let e02 = Axiom::ObjectPropertyAssertion(Role::Atomic(b_func), big_inds[0], big_inds[2]);
+    let e03 = Axiom::ObjectPropertyAssertion(Role::Atomic(b_func), big_inds[0], big_inds[3]);
+    big.extend_axioms([
+        e01,
+        e02,
+        e03.clone(),
+        Axiom::ClassAssertion(Concept::named(b_vip), big_inds[1]),
+    ]);
+    let mut big_prog = RlProgram::from_ontology(&big).unwrap();
+    big_prog.saturate();
+    assert!(big_prog.are_same_individual(big_inds[1], big_inds[2]));
+    assert!(big_prog.are_same_individual(big_inds[1], big_inds[3]));
+    assert!(big_prog.has_class_membership(b_vip, big_inds[3]));
+
+    // Retract `hasOwner(n0, n3)`: `n1` and `n2` MUST remain functionally merged
+    // while `n3` splits cleanly — touching only O(1) facts on a 10,000-node graph!
+    let split_out = big_prog.apply_delta(&[], &[e03]);
+    assert!(big_prog.are_same_individual(big_inds[1], big_inds[2]));
+    assert!(!big_prog.are_same_individual(big_inds[1], big_inds[3]));
+    assert!(big_prog.has_class_membership(b_vip, big_inds[2]));
+    assert!(!big_prog.has_class_membership(b_vip, big_inds[3]));
+    assert!(
+        split_out.overdeleted_class <= 16,
+        "expected O(1) rule-aware local split on 10k-node graph, overdeleted {} classes",
+        split_out.overdeleted_class
+    );
+}

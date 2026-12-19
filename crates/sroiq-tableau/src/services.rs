@@ -484,7 +484,7 @@ pub(crate) mod nonempty;
 pub mod cq;
 pub use cq::{
     ConjunctiveQuery, ConstructObject, ConstructTerm, ConstructTriple, ConstructTripleTemplate,
-    DataTerm, FilterExpr, GraphPattern, IndividualTerm, OrderBy, QueryAtom, QueryFilter,
+    DataTerm, FilterExpr, GraphPattern, GraphTerm, IndividualTerm, OrderBy, QueryAtom, QueryFilter,
     QueryValue, QueryVar, SparqlPropertyPath, SparqlQuery, SparqlQueryKind, SparqlResult,
 };
 pub mod incremental;
@@ -493,7 +493,9 @@ pub use incremental::{OntologyDelta, OntologyDeltaReport};
 pub mod sparql;
 mod wcoj;
 pub use sparql::{
-    parse_sparql_construct, parse_sparql_owl, parse_sparql_syntax, parse_sparql_syntax_with_base,
+    DatasetSparqlResult, NamedGraphDataset, SparqlUpdateOutcome, parse_sparql_construct,
+    parse_sparql_describe, parse_sparql_owl, parse_sparql_syntax, parse_sparql_syntax_with_base,
+    parse_sparql_update, parse_sparql_update_with_base,
 };
 mod queries;
 
@@ -1029,6 +1031,22 @@ impl ClassifyAlgo {
 /// let _sat = session.is_satisfiable(&Concept::named(a)).unwrap();
 /// let _sub = session.is_named_subsumed_by(a, b).unwrap();
 /// ```
+/// Session-scoped cached classification template for nominal-sensitive
+/// ontologies. Prevents every Rayon worker thread across `SAT_TEMPLATE`,
+/// `ET_COMPLETION`, and `SEEDED_TEMPLATE` from independently saturating the
+/// full base ABox when classification starts, while carrying the branch-free
+/// deterministic pre-disjunction seed snapshot for fast probe cloning.
+#[derive(Debug)]
+struct SharedClassifyTemplate {
+    compiled_addr: usize,
+    forall_mode: ForallMode,
+    population_reasoning: bool,
+    reasoning_limits: ReasoningLimits,
+    admission_id: u64,
+    template: Arc<AlchReasoner>,
+    base_verdict: Consistency,
+}
+
 #[derive(Clone, Debug)]
 pub struct ReasonerSession {
     /// Stored compile: the current ontology on the SROIQ path, or the
@@ -1181,6 +1199,10 @@ pub struct ReasonerSession {
     /// non-entailment filter + per-(subject, role) result cache). Replaced on
     /// every mutation via [`Self::invalidate_query_caches`] or `intern_*`.
     cached_role_index: Arc<std::sync::OnceLock<Arc<role_queries::RoleQueryIndex>>>,
+    /// Session-scoped cached classification template for nominal-sensitive
+    /// ontologies (prevents redundant per-worker full-ABox saturations and
+    /// shares the branch-free deterministic pre-disjunction seed snapshot).
+    shared_classify_template: Arc<std::sync::Mutex<Option<SharedClassifyTemplate>>>,
     finite_models: bool,
     countermodel_reuse: bool,
     countermodel_edit_proposals: bool,
@@ -1614,6 +1636,7 @@ impl ReasonerSession {
             cached_hierarchy: Arc::new(std::sync::OnceLock::new()),
             cached_realization: Arc::new(std::sync::OnceLock::new()),
             cached_role_index: Arc::new(std::sync::OnceLock::new()),
+            shared_classify_template: Arc::new(std::sync::Mutex::new(None)),
             finite_models: policy.finite_models,
             countermodel_reuse: policy.countermodel_reuse,
             countermodel_edit_proposals: policy.countermodel_edit_proposals,
@@ -1867,6 +1890,7 @@ impl ReasonerSession {
         self.cached_hierarchy = Arc::new(std::sync::OnceLock::new());
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
+        self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.exact_contextual_row_attempts = Arc::new(AtomicU64::new(0));
         let sat_cache = Arc::new(SatCache::default());
         let sat_cache_control = Arc::new(SatCacheControl::default());
@@ -3705,6 +3729,28 @@ impl ReasonerSession {
     ) -> Result<(AlchReasoner, Consistency), ReasonerError> {
         let compiled = self.compiled();
         if compiled.blocking_backflow.has_nominal_sensitivity() {
+            if token.is_some_and(CancellationToken::is_cancelled) {
+                return Err(ReasonerError::Cancelled);
+            }
+            let compiled_addr = Arc::as_ptr(compiled) as usize;
+            let admission_id = self.process_admission.id();
+            let mut cache = self
+                .shared_classify_template
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if token.is_some_and(CancellationToken::is_cancelled) {
+                return Err(ReasonerError::Cancelled);
+            }
+            if let Some(entry) = cache.as_ref()
+                && entry.compiled_addr == compiled_addr
+                && entry.forall_mode == self.forall_mode
+                && entry.population_reasoning == self.population_reasoning
+                && entry.reasoning_limits == self.reasoning_limits
+                && entry.admission_id == admission_id
+                && entry.base_verdict != Consistency::Unknown
+            {
+                return Ok(((*entry.template).clone(), entry.base_verdict));
+            }
             let (reasoner, verdict) = AlchReasoner::seeded_to_saturation_configured(
                 Arc::clone(compiled),
                 self.forall_mode,
@@ -3714,19 +3760,33 @@ impl ReasonerSession {
                 token,
             )
             .map_err(|_| ReasonerError::Cancelled)?;
-            if verdict == Consistency::Consistent
+            let template = if verdict == Consistency::Consistent
                 && !reasoner.is_abox_saturated_branch_free()
                 && compiled.disjoint_union_nominal_safe()
             {
-                let empty = AlchReasoner::empty_seeded(Arc::clone(compiled))
+                AlchReasoner::empty_seeded(Arc::clone(compiled))
                     .with_forall_mode(self.forall_mode)
                     .with_population_reasoning(self.population_reasoning)
                     .with_reasoning_limits(self.reasoning_limits)
                     .with_process_admission(Arc::clone(&self.process_admission))
-                    .with_base_abox_known_consistent(true);
-                return Ok((empty, Consistency::Consistent));
+                    .with_base_abox_known_consistent(true)
+                    .with_det_seed_prefix(reasoner.det_seed_prefix_clone())
+            } else {
+                reasoner
+            };
+            if verdict != Consistency::Unknown {
+                let cached_template = Arc::new(template.clone());
+                *cache = Some(SharedClassifyTemplate {
+                    compiled_addr,
+                    forall_mode: self.forall_mode,
+                    population_reasoning: self.population_reasoning,
+                    reasoning_limits: self.reasoning_limits,
+                    admission_id,
+                    template: cached_template,
+                    base_verdict: verdict,
+                });
             }
-            return Ok((reasoner, verdict));
+            return Ok((template, verdict));
         }
         // Empty-seeded probes omit ABox assertions (sound by disjoint-union
         // isolation ONLY when the full ontology including its ABox is
@@ -5503,6 +5563,7 @@ impl ReasonerSession {
         self.cached_hierarchy = Arc::new(std::sync::OnceLock::new());
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
+        self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.countermodels = Arc::new(self.countermodels.fresh());
         self.implications = Arc::new(implications::ImplicationStore::default());
         self.extensions = Arc::new(extensions::ExtensionStore::default());
@@ -5609,6 +5670,7 @@ impl ReasonerSession {
         self.cached_hierarchy = Arc::new(std::sync::OnceLock::new());
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
+        self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         // Normalization may grow either compiled concept pool independently.
         // Reserve the longer pool in both snapshots before assigning user IDs.
         let live_interner = &self.compiled.clausifier_state.interner;
@@ -5674,6 +5736,7 @@ impl ReasonerSession {
         self.cached_hierarchy = Arc::new(std::sync::OnceLock::new());
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
+        self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.countermodels = Arc::new(self.countermodels.fresh());
         self.implications = Arc::new(implications::ImplicationStore::default());
         self.extensions = Arc::new(extensions::ExtensionStore::default());
@@ -5716,6 +5779,7 @@ impl ReasonerSession {
         self.cached_hierarchy = Arc::new(std::sync::OnceLock::new());
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
+        self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         let (extended, names) = self.compiled.with_extended_data_properties(iris);
         let extended = Arc::new(extended);
         let base = if Arc::ptr_eq(&self.compiled, &self.base_compiled) {

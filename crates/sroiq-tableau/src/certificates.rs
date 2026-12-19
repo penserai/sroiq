@@ -34,6 +34,10 @@ use sroiq_syntax::{
 
 use crate::explanation::Proof;
 use crate::finite_model::Interpretation;
+pub use crate::kernel_cert::{
+    export_verified_class_assertion_lean4, export_verified_inconsistency_lean4,
+    export_verified_proof_lean4, export_verified_subsumption_lean4,
+};
 use crate::proof::{Justification, ProofConclusion};
 
 /// Sanitize an IRI or fragment into a deterministic Lean 4 / LFSC identifier.
@@ -430,15 +434,108 @@ pub fn export_proof_lean4(proof: &Proof, theorem_name: &str) -> String {
     out
 }
 
-/// Export a positive entailment / refutation [`Proof`] as an **LFSC** (`.plf`)
-/// proof certificate script.
+fn render_conclusion_lfsc(interner: &Interner, conclusion: &ProofConclusion) -> String {
+    match conclusion {
+        ProofConclusion::Concept { n, c, polarity } => {
+            let atom = format!("({} {})", concept_ident(interner, *c), node_ident(*n));
+            match polarity {
+                Polarity::Pos => atom,
+                Polarity::Neg => format!("(not {atom})"),
+            }
+        }
+        ProofConclusion::Edge { from, to, role } => match role {
+            Role::Atomic(r) => format!(
+                "({} {} {})",
+                role_ident(interner, *r),
+                node_ident(*from),
+                node_ident(*to)
+            ),
+            Role::Inverse(r) => format!(
+                "({} {} {})",
+                role_ident(interner, *r),
+                node_ident(*to),
+                node_ident(*from)
+            ),
+            Role::Top => "top".to_owned(),
+        },
+        ProofConclusion::SelfRole { n, r, polarity } => {
+            let nid = node_ident(*n);
+            let atom = match r {
+                Role::Atomic(rn) | Role::Inverse(rn) => {
+                    format!("({} {nid} {nid})", role_ident(interner, *rn))
+                }
+                Role::Top => "top".to_owned(),
+            };
+            match polarity {
+                Polarity::Pos => atom,
+                Polarity::Neg => format!("(not {atom})"),
+            }
+        }
+        ProofConclusion::Nominal { n, o, polarity } => {
+            let atom = format!("(eq {} {})", node_ident(*n), ind_ident(interner, *o));
+            match polarity {
+                Polarity::Pos => atom,
+                Polarity::Neg => format!("(not {atom})"),
+            }
+        }
+        ProofConclusion::Equality { a, b } => {
+            format!("(eq {} {})", node_ident(*a), node_ident(*b))
+        }
+        ProofConclusion::Clash { .. } => "bot".to_owned(),
+        _ => "top".to_owned(),
+    }
+}
+
+fn lfsc_rule_symbol(j: &Justification) -> &'static str {
+    match j {
+        Justification::Asserted { .. } => "rule_asserted",
+        Justification::HyperResolution { .. } => "rule_hyper_res",
+        Justification::PropertyInclusion { .. } => "rule_prop_incl",
+        Justification::RoleChain { .. } => "rule_role_chain",
+        Justification::FunctionalEquality { .. } => "rule_func_eq",
+        Justification::ExistentialIntro { .. } => "rule_exists_intro",
+        Justification::BranchExhaustion { .. } => "rule_branch_exhaust",
+        Justification::RoleAbsorption { .. } => "rule_role_absorb",
+        Justification::NominalAbsorption { .. } => "rule_nominal_absorb",
+        Justification::NominalEquality { .. } => "rule_nominal_eq",
+        Justification::InverseRoleExpansion { .. } => "rule_inv_role",
+        Justification::AtMostMerge { .. } => "rule_at_most_merge",
+        Justification::IdentityMerge { .. } => "rule_id_merge",
+        Justification::KeyEquality { .. } => "rule_key_eq",
+        Justification::JointDataConstraints { .. } => "rule_data_constraints",
+        _ => "rule_tableau",
+    }
+}
+
+/// Export a positive entailment / refutation [`Proof`] as a typed **LFSC**
+/// (`.plf`) proof certificate script carrying concrete formulas, rule tags,
+/// and linked premise dependencies.
 #[must_use]
 pub fn export_proof_lfsc(proof: &Proof, theorem_name: &str) -> String {
     let interner = proof.ontology.interner();
     let order = collect_postorder(proof);
     let mut step_index: BTreeMap<ProofNodeId, usize> = BTreeMap::new();
+    let mut nodes_used: BTreeSet<NodeId> = BTreeSet::new();
     for (idx, &pid) in order.iter().enumerate() {
         step_index.insert(pid, idx);
+        if let Some(node) = proof.graph.get(pid) {
+            match &node.conclusion {
+                ProofConclusion::Concept { n, .. }
+                | ProofConclusion::SelfRole { n, .. }
+                | ProofConclusion::Nominal { n, .. } => {
+                    nodes_used.insert(*n);
+                }
+                ProofConclusion::Edge { from, to, .. } => {
+                    nodes_used.insert(*from);
+                    nodes_used.insert(*to);
+                }
+                ProofConclusion::Equality { a, b } => {
+                    nodes_used.insert(*a);
+                    nodes_used.insert(*b);
+                }
+                _ => {}
+            }
+        }
     }
 
     let mut out = String::with_capacity(4096);
@@ -446,11 +543,43 @@ pub fn export_proof_lfsc(proof: &Proof, theorem_name: &str) -> String {
     let _ = writeln!(out, "; Theorem: {theorem_name} | Steps: {}", order.len());
     let _ = writeln!(out, "(declare Dom sort)");
     let _ = writeln!(out, "(declare Formula sort)");
+    let _ = writeln!(out, "(declare Rule sort)");
     let _ = writeln!(out, "(declare holds (! f Formula type))");
+    let _ = writeln!(out, "(declare top Formula)");
     let _ = writeln!(out, "(declare bot Formula)");
+    let _ = writeln!(out, "(declare not (! f Formula Formula))");
+    let _ = writeln!(out, "(declare eq (! a Dom (! b Dom Formula)))");
+    for rule_sym in [
+        "rule_asserted",
+        "rule_hyper_res",
+        "rule_prop_incl",
+        "rule_role_chain",
+        "rule_func_eq",
+        "rule_exists_intro",
+        "rule_branch_exhaust",
+        "rule_role_absorb",
+        "rule_nominal_absorb",
+        "rule_nominal_eq",
+        "rule_inv_role",
+        "rule_at_most_merge",
+        "rule_id_merge",
+        "rule_key_eq",
+        "rule_data_constraints",
+        "rule_tableau",
+    ] {
+        let _ = writeln!(out, "(declare {rule_sym} Rule)");
+    }
     let _ = writeln!(
         out,
-        "(declare sroiq_step (! rule Formula (! f Formula (holds f))))"
+        "(declare sroiq_step (! r Rule (! f Formula (holds f))))"
+    );
+    let _ = writeln!(
+        out,
+        "(declare sroiq_mp1 (! r Rule (! p1 Formula (! f Formula (! h1 (holds p1) (holds f))))))"
+    );
+    let _ = writeln!(
+        out,
+        "(declare sroiq_mp2 (! r Rule (! p1 Formula (! p2 Formula (! f Formula (! h1 (holds p1) (! h2 (holds p2) (holds f))))))))"
     );
     for c_raw in 0..interner.concept_count() {
         let c = ConceptName::from_raw(c_raw as u32);
@@ -472,35 +601,62 @@ pub fn export_proof_lfsc(proof: &Proof, theorem_name: &str) -> String {
             );
         }
     }
+    for i_raw in 0..interner.individual_count() {
+        let i = IndividualName::from_raw(i_raw as u32);
+        if interner.is_named_individual(i) {
+            let _ = writeln!(out, "(declare {} Dom)", ind_ident(interner, i));
+        }
+    }
+    for &n in &nodes_used {
+        let _ = writeln!(out, "(declare {} Dom)", node_ident(n));
+    }
     let _ = writeln!(out, "(check");
     let used = proof.used_axioms();
     for ax_id in &used {
-        let _ = writeln!(out, "  (% src_ax_{} (holds bot)", ax_id.as_u32());
+        let _ = writeln!(out, "  (% src_ax_{} (holds top)", ax_id.as_u32());
     }
+    let mut step_formulas: Vec<String> = Vec::with_capacity(order.len());
     for (idx, &pid) in order.iter().enumerate() {
         if let Some(node) = proof.graph.get(pid) {
-            let mut deps: Vec<String> = justification_premises(&node.justification)
+            let concl = render_conclusion_lfsc(interner, &node.conclusion);
+            let rule_sym = lfsc_rule_symbol(&node.justification);
+            let mut dep_indices: Vec<usize> = justification_premises(&node.justification)
                 .into_iter()
-                .filter_map(|p| step_index.get(&p).map(|k| format!("step_{k}")))
+                .filter_map(|p| step_index.get(&p).copied())
                 .collect();
             if let ProofConclusion::Clash { witnesses, .. } = &node.conclusion {
                 for w in witnesses {
-                    if let Some(k) = step_index.get(w) {
-                        deps.push(format!("step_{k}"));
+                    if let Some(&k) = step_index.get(w) {
+                        dep_indices.push(k);
                     }
                 }
             }
+            let term = match dep_indices.as_slice() {
+                [k1] if *k1 < step_formulas.len() => format!(
+                    "(sroiq_mp1 {rule_sym} {} {concl} step_{k1})",
+                    step_formulas[*k1]
+                ),
+                [k1, k2] if *k1 < step_formulas.len() && *k2 < step_formulas.len() => format!(
+                    "(sroiq_mp2 {rule_sym} {} {} {concl} step_{k1} step_{k2})",
+                    step_formulas[*k1], step_formulas[*k2]
+                ),
+                _ => format!("(sroiq_step {rule_sym} {concl})"),
+            };
+            let dep_comment: Vec<String> = dep_indices.iter().map(|k| format!("step_{k}")).collect();
             let _ = writeln!(
                 out,
-                "  (@ step_{idx} (sroiq_step bot bot) ; premises: [{}]",
-                deps.join(" ")
+                "  (@ step_{idx} {term} ; premises: [{}]",
+                dep_comment.join(" ")
             );
+            step_formulas.push(concl);
+        } else {
+            step_formulas.push("top".to_owned());
         }
     }
     if let Some(&root_idx) = step_index.get(&proof.root) {
         let _ = writeln!(out, "  step_{root_idx}");
     } else {
-        let _ = writeln!(out, "  (sroiq_step bot bot)");
+        let _ = writeln!(out, "  (sroiq_step rule_tableau bot)");
     }
     for _ in 0..(order.len() + used.len()) {
         out.push(')');
@@ -1144,5 +1300,114 @@ mod tests {
         assert!(lean.contains("have h2 := (ax_1 x).mp h1"));
         assert!(lean.contains("exact h2"));
         assert!(!lean.contains("sorry"));
+    }
+
+    #[test]
+    fn exports_zero_axiom_kernel_replayed_hypertableau_and_datatype_proofs() {
+        use sroiq_syntax::datatype::{DataRange, Datatype, Facet, Literal};
+
+        // 1. Disjunctive + existential + universal + functional + role-chain subsumption!
+        //    A ⊑ (∃r.B) ∨ (∃s.C), r ⊑ t, s ⊑ t, ∀t.D, B ⊑ E, C ⊑ E
+        //    => A ⊑ ∃t.(D ∧ E)
+        let mut ont = Ontology::new();
+        let a = ont.interner_mut().intern_concept("http://ex.org/A");
+        let b = ont.interner_mut().intern_concept("http://ex.org/B");
+        let c = ont.interner_mut().intern_concept("http://ex.org/C");
+        let d = ont.interner_mut().intern_concept("http://ex.org/D");
+        let e = ont.interner_mut().intern_concept("http://ex.org/E");
+        let r = ont.interner_mut().intern_role("http://ex.org/r");
+        let s = ont.interner_mut().intern_role("http://ex.org/s");
+        let t = ont.interner_mut().intern_role("http://ex.org/t");
+
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(a),
+            Concept::or([
+                Concept::exists(Role::Atomic(r), Concept::named(b)),
+                Concept::exists(Role::Atomic(s), Concept::named(c)),
+            ]),
+        ));
+        ont.add_axiom(Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(r)),
+            Role::Atomic(t),
+        ));
+        ont.add_axiom(Axiom::SubObjectPropertyOf(
+            SubRoleExpression::Role(Role::Atomic(s)),
+            Role::Atomic(t),
+        ));
+        ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(a),
+            Concept::forall(Role::Atomic(t), Concept::named(d)),
+        ));
+        ont.add_axiom(Axiom::SubClassOf(Concept::named(b), Concept::named(e)));
+        ont.add_axiom(Axiom::SubClassOf(Concept::named(c), Concept::named(e)));
+
+        let goal_sup = Concept::exists(
+            Role::Atomic(t),
+            Concept::and([Concept::named(d), Concept::named(e)]),
+        );
+        let lean_modal = export_verified_subsumption_lean4(
+            &ont,
+            &Concept::named(a),
+            &goal_sup,
+            None,
+            "modal_disj_sub",
+        )
+        .expect("disjunctive modal subsumption must replay in kernel Lean 4");
+        assert!(!lean_modal.contains("sorry"), "must contain zero sorry");
+        assert!(!lean_modal.contains("axiom "), "must contain zero custom axioms");
+        assert!(lean_modal.contains("rcases"), "must replay disjunctive/existential split");
+
+        // 2. Functional equality + DifferentIndividuals inconsistency via `export_verified_proof_lean4`.
+        let mut eq_ont = Ontology::new();
+        let f = eq_ont.interner_mut().intern_role("http://ex.org/hasMother");
+        let alice = eq_ont.interner_mut().intern_individual("http://ex.org/alice");
+        let m1 = eq_ont.interner_mut().intern_individual("http://ex.org/m1");
+        let m2 = eq_ont.interner_mut().intern_individual("http://ex.org/m2");
+        eq_ont.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(f)));
+        eq_ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(f), alice, m1));
+        eq_ont.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(f), alice, m2));
+        eq_ont.add_axiom(Axiom::DifferentIndividuals(vec![m1, m2]));
+
+        let sess = ReasonerSession::from_ontology(eq_ont).unwrap();
+        let proof = sess
+            .explain_inconsistency()
+            .unwrap()
+            .expect("functional clash must produce Proof");
+        let lean_eq = export_verified_proof_lean4(&proof, "func_diff_clash")
+            .expect("functional clash must upgrade to zero-axiom kernel proof");
+        assert!(!lean_eq.contains("sorry"));
+        assert!(!lean_eq.contains("axiom "));
+
+        // 3. Concrete `xsd:integer` datatype facet + `FunctionalDataProperty` refutation (`omega`)!
+        let mut dt_ont = Ontology::new();
+        let adult = dt_ont.interner_mut().intern_concept("http://ex.org/Adult");
+        let minor = dt_ont.interner_mut().intern_concept("http://ex.org/Minor");
+        let age = dt_ont.interner_mut().intern_data_property("http://ex.org/age");
+        let bob = dt_ont.interner_mut().intern_individual("http://ex.org/bob");
+
+        let ge18 = DataRange::Restriction {
+            base: Datatype::Integer,
+            facets: vec![(Facet::MinInclusive, Literal::int_literal("18"))],
+        };
+        let lt18 = DataRange::Restriction {
+            base: Datatype::Integer,
+            facets: vec![(Facet::MaxExclusive, Literal::int_literal("18"))],
+        };
+        dt_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(adult),
+            Concept::DataSomeValuesFrom(age, ge18),
+        ));
+        dt_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(minor),
+            Concept::DataAllValuesFrom(age, lt18),
+        ));
+        dt_ont.add_axiom(Axiom::ClassAssertion(Concept::named(adult), bob));
+        dt_ont.add_axiom(Axiom::ClassAssertion(Concept::named(minor), bob));
+
+        let lean_dt = export_verified_inconsistency_lean4(&dt_ont, None, "adult_minor_int_clash")
+            .expect("integer facet contradiction must export kernel Lean 4 proof");
+        assert!(!lean_dt.contains("sorry"));
+        assert!(!lean_dt.contains("axiom "));
+        assert!(lean_dt.contains("omega"));
     }
 }

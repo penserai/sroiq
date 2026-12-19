@@ -852,6 +852,9 @@ impl ReasonerSession {
         if a == b {
             return Ok(true);
         }
+        if let Some(rl) = self.rl_program_if_exact(None)? {
+            return Ok(rl.is_inconsistent() || rl.are_same_individual(a, b));
+        }
         self.is_instance_of(a, &Concept::nominal(b))
     }
 
@@ -863,6 +866,19 @@ impl ReasonerSession {
     ) -> Result<BTreeSet<IndividualName>, ReasonerError> {
         let interner = self.compiled().source_ontology.interner();
         validate_query_individual(interner, individual, "same_individuals individual")?;
+        if let Some(rl) = self.rl_program_if_exact(None)? {
+            if rl.is_inconsistent() {
+                return Ok(self.public_named_individuals().into_iter().collect());
+            }
+            let rep = rl.canonical_individual(individual);
+            let mut out: BTreeSet<IndividualName> = rl
+                .equiv_named_members(rep)
+                .into_iter()
+                .filter(|&m| interner.is_named_individual(m))
+                .collect();
+            out.insert(individual);
+            return Ok(out);
+        }
         match self.check_consistency() {
             Consistency::Inconsistent => {
                 return Ok(self.public_named_individuals().into_iter().collect());

@@ -3771,15 +3771,16 @@ impl RlProgram {
         //    mutated and every removed `SameIndividual` axiom remains connected
         //    via surviving explicit `SameIndividual` axioms, `self.equiv` and
         //    all materialized facts are unchanged — return in `O(|component|)`.
-        // C2 (Component-local `owl:sameAs` split / merged deletion): when no
-        //    equality-generating TBox rules exist (`!has_equality_generating_rules`),
-        //    over-delete only facts anchored on affected equivalence classes
-        //    plus their forward D-step cone, split `self.equiv` locally in
-        //    `O(|affected_members|)`, re-seed explicit facts of affected
-        //    members under their new reps, and run B-step + F-step locally.
-        // Fallback: full atomic candidate re-saturation when equality-generating
-        // TBox rules (Functional, InverseFunctional, ≤1 R.C, HasKey) could
-        // re-merge split individuals.
+        // C2 (Equality-rule-aware component-local `owl:sameAs` split / merged
+        //    deletion): even when equality-generating TBox rules are active
+        //    (`Functional`, `InverseFunctional`, `≤1 R.C`, `HasKey`), run a
+        //    coupled local D-step + affected-rep fixpoint that expands ONLY the
+        //    reachable affected equivalence components, splits `self.equiv`
+        //    locally in `O(|affected_members|)`, re-seeds explicit facts of
+        //    affected members under their post-delta reps, and runs local
+        //    B-step + F-step with equality-generating rules enabled (falling
+        //    back to full candidate re-saturation only if >50% of individuals
+        //    are affected or an `ObjectHasValue` nominal is touched).
         if removed_effective_same {
             if class_old_new.is_empty()
                 && role_old_new.is_empty()
@@ -3811,26 +3812,15 @@ impl RlProgram {
                     ..RlDeltaOutcome::default()
                 });
             }
-            if !self.has_equality_generating_rules() {
-                return self.apply_delta_local_equality_split(
-                    &class_old_new,
-                    &role_old_new,
-                    &same_old_new,
-                    &diff_old_new,
-                    &seed_del_class,
-                    &seed_del_role,
-                    &seed_add_class,
-                    &seed_add_role,
-                    prev_inconsistent,
-                    cancel,
-                    count_metric,
-                );
-            }
-            return self.apply_delta_via_equality_resat(
+            return self.apply_delta_local_equality_split(
                 &class_old_new,
                 &role_old_new,
                 &same_old_new,
                 &diff_old_new,
+                &seed_del_class,
+                &seed_del_role,
+                &seed_add_class,
+                &seed_add_role,
                 prev_inconsistent,
                 cancel,
                 count_metric,
@@ -3846,26 +3836,15 @@ impl RlProgram {
                     .iter()
                     .any(|&(_, a, b)| self.equiv.is_merged(a) || self.equiv.is_merged(b)))
         {
-            if !self.has_equality_generating_rules() {
-                return self.apply_delta_local_equality_split(
-                    &class_old_new,
-                    &role_old_new,
-                    &same_old_new,
-                    &diff_old_new,
-                    &seed_del_class,
-                    &seed_del_role,
-                    &seed_add_class,
-                    &seed_add_role,
-                    prev_inconsistent,
-                    cancel,
-                    count_metric,
-                );
-            }
-            return self.apply_delta_via_equality_resat(
+            return self.apply_delta_local_equality_split(
                 &class_old_new,
                 &role_old_new,
                 &same_old_new,
                 &diff_old_new,
+                &seed_del_class,
+                &seed_del_role,
+                &seed_add_class,
+                &seed_add_role,
                 prev_inconsistent,
                 cancel,
                 count_metric,
@@ -3932,7 +3911,8 @@ impl RlProgram {
 
         // If equivalence classes exist (or mixed additions introduce equality),
         // verify the D-step cone stayed completely disjoint from merged
-        // individuals and equality-rule premises; otherwise delegate atomically.
+        // individuals and equality-rule premises; otherwise delegate to the
+        // equality-rule-aware component-local split path.
         if equality_active
             && (!seed_add_same.is_empty()
                 || !self.equiv.is_empty()
@@ -3940,26 +3920,15 @@ impl RlProgram {
                 || (self.has_equality_generating_rules()
                     && (!seed_add_class.is_empty() || !seed_add_role.is_empty())))
         {
-            if !self.has_equality_generating_rules() && !self.equiv.is_empty() {
-                return self.apply_delta_local_equality_split(
-                    &class_old_new,
-                    &role_old_new,
-                    &same_old_new,
-                    &diff_old_new,
-                    &seed_del_class,
-                    &seed_del_role,
-                    &seed_add_class,
-                    &seed_add_role,
-                    prev_inconsistent,
-                    cancel,
-                    count_metric,
-                );
-            }
-            return self.apply_delta_via_equality_resat(
+            return self.apply_delta_local_equality_split(
                 &class_old_new,
                 &role_old_new,
                 &same_old_new,
                 &diff_old_new,
+                &seed_del_class,
+                &seed_del_role,
+                &seed_add_class,
+                &seed_add_role,
                 prev_inconsistent,
                 cancel,
                 count_metric,
@@ -4625,15 +4594,19 @@ impl RlProgram {
         true
     }
 
-    /// Component-local `owl:sameAs` split & merged-individual retraction path
-    /// (valid whenever `!self.has_equality_generating_rules()`).
+    /// Equality-rule-aware component-local `owl:sameAs` split & merged-individual
+    /// retraction path (valid BOTH with and without active equality-generating
+    /// rules: `Functional`, `InverseFunctional`, `≤1 R.C`, `HasKey`).
     ///
-    /// Over-deletes only facts anchored on affected equivalence classes plus
-    /// their forward D-step cone, locally replaces affected entries in
-    /// `self.equiv` in `O(|affected_members|)`, re-seeds explicit assertions of
-    /// affected members under their post-delta canonical reps, runs B-step +
-    /// F-step, and projects exact public diffs — avoiding full `O(N)` quotient
-    /// rebuilds on large graphs.
+    /// Runs a coupled read-only D-step + affected-rep fixpoint that expands ONLY
+    /// the equivalence classes reachable from deleted `SameIndividual` axioms,
+    /// merged-individual edits, or broken equality-rule premises, splits
+    /// `self.equiv` locally in `O(|affected_members|)`, re-seeds explicit facts
+    /// of affected members under their post-delta canonical reps, runs local
+    /// B-step + F-step with equality rules enabled (re-merging any still-supported
+    /// functional / inverse-functional / ≤1 / HasKey equalities while keeping
+    /// broken merges split), and projects exact public diffs in
+    /// `O(|affected_members| + |D| + |inserted|)`.
     #[allow(clippy::too_many_arguments)]
     fn apply_delta_local_equality_split(
         &mut self,
@@ -4650,72 +4623,237 @@ impl RlProgram {
         count_metric: bool,
     ) -> Result<RlDeltaOutcome, crate::cancel::Cancelled> {
         check_cancel(cancel)?;
+        let has_eq_rules = self.has_equality_generating_rules();
 
-        // 1. Identify all pre-delta equivalence classes touched by `SameIndividual`
-        //    changes or merged-individual class/role changes.
-        let mut affected_old_reps: FxSet<IndividualName> = FxSet::default();
+        // 1. Seed initial pre-delta equivalence classes touched by `SameIndividual`
+        //    changes, merged-individual edits, or deleted `maxc1` subject classes.
+        let mut initial_reps: Vec<IndividualName> = Vec::new();
         for (inds, _, _) in same_old_new {
             for &x in inds {
-                affected_old_reps.insert(self.rep(x));
+                initial_reps.push(self.rep(x));
             }
         }
         for &((_, a), _, _) in class_old_new {
             if self.equiv.is_merged(a) {
-                affected_old_reps.insert(self.rep(a));
+                initial_reps.push(self.rep(a));
             }
         }
         for &((_, a, b), _, _) in role_old_new {
             if self.equiv.is_merged(a) {
-                affected_old_reps.insert(self.rep(a));
+                initial_reps.push(self.rep(a));
             }
             if self.equiv.is_merged(b) {
-                affected_old_reps.insert(self.rep(b));
+                initial_reps.push(self.rep(b));
+            }
+        }
+        if has_eq_rules {
+            for &(c, a) in seed_del_class {
+                let ra = self.rep(a);
+                if let Some(rule_idxs) = self.maxc1_by_class.get(&c) {
+                    for &idx in rule_idxs {
+                        let r = self.maxc1_rules[idx].role;
+                        if let Some(store) = self.role_store.role(r) {
+                            store.for_each_target(ra.as_u32(), |y_raw| {
+                                let y = IndividualName::from_raw(y_raw);
+                                if self.equiv.is_merged(y) {
+                                    initial_reps.push(y);
+                                }
+                            });
+                        }
+                    }
+                }
             }
         }
 
-        // Collect all member individuals of affected old equivalence classes
-        // and map each affected member to its pre-delta representative.
+        let class_after: FxMap<(ConceptName, IndividualName), usize> = class_old_new
+            .iter()
+            .map(|&(k, _, new)| (k, new))
+            .collect();
+        let role_after: FxMap<(RoleName, IndividualName, IndividualName), usize> = role_old_new
+            .iter()
+            .map(|&(k, _, new)| (k, new))
+            .collect();
+
+        // 2. Coupled read-only D-step + affected-rep fixpoint.
+        //    Whenever over-deletion reaches a merged individual or an
+        //    equality-rule premise (`maxc1_by_class`), pull its equivalence
+        //    class into `affected_old_reps`, snapshot its pre-delta public
+        //    classes, and seed all of its live facts into the D-step queue.
+        let mut affected_old_reps: FxSet<IndividualName> = FxSet::default();
         let mut affected_members: FxSet<IndividualName> = FxSet::default();
         let mut old_rep_of_affected: FxMap<IndividualName, IndividualName> = FxMap::default();
         let mut old_members_by_old_rep: FxMap<IndividualName, Vec<IndividualName>> =
             FxMap::default();
-        for &old_rep in &affected_old_reps {
-            let members = self
-                .equiv
-                .members_slice(old_rep)
-                .map_or_else(|| vec![old_rep], <[IndividualName]>::to_vec);
-            for &m in &members {
-                affected_members.insert(m);
-                old_rep_of_affected.insert(m, old_rep);
+        let mut old_classes_by_old_rep: FxMap<IndividualName, Vec<ConceptName>> = FxMap::default();
+        let mut overdeleted_class: FxSet<(ConceptName, IndividualName)> = FxSet::default();
+        let mut overdeleted_role: FxSet<(RoleName, IndividualName, IndividualName)> =
+            FxSet::default();
+        let mut del_class_q: VecDeque<(ConceptName, IndividualName)> = VecDeque::new();
+        let mut del_role_q: VecDeque<(RoleName, IndividualName, IndividualName)> = VecDeque::new();
+
+        let fallback_member_limit = (self.named_individual_slots.len() / 2).max(64);
+        let mut newly_added_reps = initial_reps;
+        newly_added_reps.sort_unstable();
+        newly_added_reps.dedup();
+        let mut seeded_unmerged_deletions = false;
+        let mut scanned_class_idx = 0usize;
+        let mut scanned_role_idx = 0usize;
+
+        loop {
+            for old_rep in newly_added_reps.drain(..) {
+                if !affected_old_reps.insert(old_rep) {
+                    continue;
+                }
+                let members = self
+                    .equiv
+                    .members_slice(old_rep)
+                    .map_or_else(|| vec![old_rep], <[IndividualName]>::to_vec);
+                for &m in &members {
+                    affected_members.insert(m);
+                    old_rep_of_affected.insert(m, old_rep);
+                }
+                old_members_by_old_rep.insert(old_rep, members);
+
+                // If more than half of a large graph is pulled into the local
+                // split (or an `ObjectHasValue` nominal is touched), delegate
+                // cleanly to the full candidate re-saturation before mutating `self`.
+                if (has_eq_rules
+                    && self.named_individual_slots.len() > 256
+                    && affected_members.len() > fallback_member_limit)
+                    || self
+                        .has_value_rhs
+                        .iter()
+                        .any(|&(_, _, val)| affected_members.contains(&val))
+                    || self
+                        .has_value_lhs
+                        .iter()
+                        .any(|&(_, _, val)| affected_members.contains(&val))
+                {
+                    return self.apply_delta_via_equality_resat(
+                        class_old_new,
+                        role_old_new,
+                        same_old_new,
+                        diff_old_new,
+                        prev_inconsistent,
+                        cancel,
+                        count_metric,
+                    );
+                }
+
+                let mut pub_classes = Vec::new();
+                self.class_store.for_each_class_of(old_rep, |c| {
+                    if !is_synth_concept(c) {
+                        pub_classes.push(c);
+                    }
+                    if overdeleted_class.insert((c, old_rep)) {
+                        del_class_q.push_back((c, old_rep));
+                    }
+                });
+                pub_classes.sort_unstable();
+                old_classes_by_old_rep.insert(old_rep, pub_classes);
+                self.role_store.for_each_live_incident_to(old_rep, |r, a, b| {
+                    if overdeleted_role.insert((r, a, b)) {
+                        del_role_q.push_back((r, a, b));
+                    }
+                });
             }
-            old_members_by_old_rep.insert(old_rep, members);
-        }
 
-        // Guard: if any affected individual is a nominal value in an active
-        // `ObjectHasValue` rule (`cls-hv1`/`cls-hv2`), delegate to full resat
-        // so all nominal-anchored edges rewrite cleanly.
-        if self
-            .has_value_rhs
-            .iter()
-            .any(|&(_, _, val)| affected_members.contains(&val))
-            || self
-                .has_value_lhs
-                .iter()
-                .any(|&(_, _, val)| affected_members.contains(&val))
-        {
-            return self.apply_delta_via_equality_resat(
-                class_old_new,
-                role_old_new,
-                same_old_new,
-                diff_old_new,
-                prev_inconsistent,
-                cancel,
-                count_metric,
-            );
-        }
+            if !seeded_unmerged_deletions {
+                seeded_unmerged_deletions = true;
+                for &key in seed_del_class {
+                    let r = self.rep(key.1);
+                    if !affected_old_reps.contains(&r)
+                        && !self.is_class_protected_in_post_explicit(
+                            key.0,
+                            r,
+                            &class_after,
+                            &role_after,
+                        )
+                        && overdeleted_class.insert((key.0, r))
+                    {
+                        del_class_q.push_back((key.0, r));
+                    }
+                }
+                for &key in seed_del_role {
+                    let ra = self.rep(key.1);
+                    let rb = self.rep(key.2);
+                    if !affected_old_reps.contains(&ra)
+                        && !affected_old_reps.contains(&rb)
+                        && !self.is_role_protected_in_post_explicit(
+                            key.0,
+                            ra,
+                            rb,
+                            &class_after,
+                            &role_after,
+                        )
+                        && overdeleted_role.insert((key.0, ra, rb))
+                    {
+                        del_role_q.push_back((key.0, ra, rb));
+                    }
+                }
+            }
 
-        // 2. Partition `affected_members` into exact post-delta equivalence
-        //    components using surviving `explicit_same_by_ind` + added `same_old_new`.
+            if !del_class_q.is_empty() || !del_role_q.is_empty() {
+                self.compute_overdeletion_cone(
+                    &mut del_class_q,
+                    &mut del_role_q,
+                    &mut overdeleted_class,
+                    &mut overdeleted_role,
+                    &class_after,
+                    &role_after,
+                    Some(&affected_old_reps),
+                    cancel,
+                )?;
+            }
+
+            // Coupled expansion: pull in any merged individual (or `maxc1`
+            // merged target) touched by newly over-deleted facts.
+            while scanned_class_idx < overdeleted_class.len() {
+                let &(c, a) = overdeleted_class
+                    .get_index(scanned_class_idx)
+                    .expect("in bounds");
+                scanned_class_idx += 1;
+                if self.equiv.is_merged(a) && !affected_old_reps.contains(&a) {
+                    newly_added_reps.push(a);
+                }
+                if has_eq_rules && let Some(rule_idxs) = self.maxc1_by_class.get(&c) {
+                    for &idx in rule_idxs {
+                        let r = self.maxc1_rules[idx].role;
+                        if let Some(store) = self.role_store.role(r) {
+                            store.for_each_target(a.as_u32(), |y_raw| {
+                                let y = IndividualName::from_raw(y_raw);
+                                if self.equiv.is_merged(y) && !affected_old_reps.contains(&y) {
+                                    newly_added_reps.push(y);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            while scanned_role_idx < overdeleted_role.len() {
+                let &(_, a, b) = overdeleted_role
+                    .get_index(scanned_role_idx)
+                    .expect("in bounds");
+                scanned_role_idx += 1;
+                if self.equiv.is_merged(a) && !affected_old_reps.contains(&a) {
+                    newly_added_reps.push(a);
+                }
+                if self.equiv.is_merged(b) && !affected_old_reps.contains(&b) {
+                    newly_added_reps.push(b);
+                }
+            }
+
+            if newly_added_reps.is_empty() {
+                break;
+            }
+            newly_added_reps.sort_unstable();
+            newly_added_reps.dedup();
+        }
+        check_cancel(cancel)?;
+
+        // 3. Partition `affected_members` into exact explicit post-delta
+        //    equivalence components (equality-generating rules will re-merge
+        //    any still-entailed pairs during Step 6 F-step).
         let removed_same_keys: FxSet<&[IndividualName]> = same_old_new
             .iter()
             .filter(|&(inds, old, new)| *old > 0 && *new == 0 && inds.len() >= 2)
@@ -4770,89 +4908,17 @@ impl RlProgram {
             new_groups.push(group);
         }
 
-        // 3. Snapshot pre-delta public classes for `affected_old_reps` and run
-        //    read-only D-step over-deletion seeded from ALL live facts anchored
-        //    on `affected_old_reps` plus any unmerged seed deletions.
-        let mut old_classes_by_old_rep: FxMap<IndividualName, Vec<ConceptName>> = FxMap::default();
-        let mut overdeleted_class: FxSet<(ConceptName, IndividualName)> = FxSet::default();
-        let mut overdeleted_role: FxSet<(RoleName, IndividualName, IndividualName)> =
-            FxSet::default();
-        let mut del_class_q: VecDeque<(ConceptName, IndividualName)> = VecDeque::new();
-        let mut del_role_q: VecDeque<(RoleName, IndividualName, IndividualName)> = VecDeque::new();
-
-        for &old_rep in &affected_old_reps {
-            let mut pub_classes = Vec::new();
-            self.class_store.for_each_class_of(old_rep, |c| {
-                if !is_synth_concept(c) {
-                    pub_classes.push(c);
-                }
-                if overdeleted_class.insert((c, old_rep)) {
-                    del_class_q.push_back((c, old_rep));
-                }
-            });
-            pub_classes.sort_unstable();
-            old_classes_by_old_rep.insert(old_rep, pub_classes);
-            self.role_store.for_each_live_incident_to(old_rep, |r, a, b| {
-                if overdeleted_role.insert((r, a, b)) {
-                    del_role_q.push_back((r, a, b));
-                }
-            });
-        }
-
-        let class_after: FxMap<(ConceptName, IndividualName), usize> = class_old_new
-            .iter()
-            .map(|&(k, _, new)| (k, new))
-            .collect();
-        let role_after: FxMap<(RoleName, IndividualName, IndividualName), usize> = role_old_new
-            .iter()
-            .map(|&(k, _, new)| (k, new))
-            .collect();
-
-        for &key in seed_del_class {
-            let r = self.rep(key.1);
-            if !affected_old_reps.contains(&r)
-                && !self.is_class_protected_in_post_explicit(key.0, r, &class_after, &role_after)
-                && overdeleted_class.insert((key.0, r))
-            {
-                del_class_q.push_back((key.0, r));
-            }
-        }
-        for &key in seed_del_role {
-            let ra = self.rep(key.1);
-            let rb = self.rep(key.2);
-            if !affected_old_reps.contains(&ra)
-                && !affected_old_reps.contains(&rb)
-                && !self.is_role_protected_in_post_explicit(
-                    key.0,
-                    ra,
-                    rb,
-                    &class_after,
-                    &role_after,
-                )
-                && overdeleted_role.insert((key.0, ra, rb))
-            {
-                del_role_q.push_back((key.0, ra, rb));
-            }
-        }
-
-        self.compute_overdeletion_cone(
-            &mut del_class_q,
-            &mut del_role_q,
-            &mut overdeleted_class,
-            &mut overdeleted_role,
-            &class_after,
-            &role_after,
-            Some(&affected_old_reps),
-            cancel,
-        )?;
-        check_cancel(cancel)?;
-
         let overdeleted_class_count = overdeleted_class.len();
         let overdeleted_role_count = overdeleted_role.len();
 
         // 4. Commit explicit counts, strip `D` from live stores, and locally
-        //    update `self.equiv` (saving O(|affected|) rollback snapshot).
-        let equiv_snap = self.equiv.snapshot_components(&affected_old_reps);
+        //    update `self.equiv` (saving rollback snapshot for cancellation).
+        let equiv_full_snap = (has_eq_rules && cancel.is_some()).then(|| self.equiv.clone());
+        let equiv_local_snap = if equiv_full_snap.is_none() {
+            Some(self.equiv.snapshot_components(&affected_old_reps))
+        } else {
+            None
+        };
         for &(key, _, new) in class_old_new {
             self.class_store.set_explicit_count(key.0, key.1, new);
         }
@@ -4873,11 +4939,16 @@ impl RlProgram {
         for &(r, a, b) in &overdeleted_role {
             self.remove_role_live(r, a, b);
         }
-        self.equiv
-            .replace_components(&affected_old_reps, new_groups, &self.named_individual_slots);
-        let new_local_clashes = self.count_diff_clashes_within(&affected_members);
-        self.active_diff_clash_count =
-            self.active_diff_clash_count - old_local_clashes + new_local_clashes;
+        if !affected_old_reps.is_empty() {
+            self.equiv.replace_components(
+                &affected_old_reps,
+                new_groups,
+                &self.named_individual_slots,
+            );
+            let new_local_clashes = self.count_diff_clashes_within(&affected_members);
+            self.active_diff_clash_count =
+                self.active_diff_clash_count - old_local_clashes + new_local_clashes;
+        }
 
         // 5. B-step (1-step backward re-derivation on surviving `M \ D` for
         //    canonical post-delta reps) + local explicit re-seeding of
@@ -4912,7 +4983,12 @@ impl RlProgram {
             }
         }
         if bstep_cancelled {
-            self.equiv.restore_components(&affected_members, equiv_snap);
+            if let Some(full_snap) = equiv_full_snap {
+                self.equiv = full_snap;
+            } else if let Some(local_snap) = equiv_local_snap {
+                self.equiv
+                    .restore_components(&affected_members, local_snap);
+            }
             self.active_diff_clash_count = post_diff_clash_count;
             for (inds, old, _) in same_old_new {
                 self.set_explicit_same_count(inds, *old);
@@ -4938,21 +5014,30 @@ impl RlProgram {
             VecDeque::with_capacity(rederived_role + seed_add_role.len());
         let mut inserted_class: FxSet<(ConceptName, IndividualName)> = FxSet::default();
         let mut inserted_role: FxSet<(RoleName, IndividualName, IndividualName)> = FxSet::default();
+        let mut undo_log: Option<Vec<DeltaUndoOp>> =
+            (has_eq_rules && cancel.is_some()).then(Vec::new);
+        let mut pre_merge = PreMergeSnapshot::default();
 
         for (c, a) in to_restore_class {
             if self.insert_class_live(c, a) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedClass(c, a));
+                }
                 pending_class.push_back((c, a));
                 inserted_class.insert((c, a));
             }
         }
         for (r, a, b) in to_restore_role {
             if self.insert_role_live(r, a, b) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedRole(r, a, b));
+                }
                 pending_role.push_back((r, a, b));
                 inserted_role.insert((r, a, b));
             }
         }
 
-        // Re-seed explicit assertions of affected members under their NEW reps!
+        // Re-seed explicit assertions of affected members under their NEW reps.
         let mut affected_class_seeds: Vec<(ConceptName, IndividualName)> = Vec::new();
         for &m in &sorted_affected {
             let rm = self.rep(m);
@@ -4962,21 +5047,30 @@ impl RlProgram {
         }
         for (c, rm) in affected_class_seeds {
             if self.insert_class_live(c, rm) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedClass(c, rm));
+                }
                 pending_class.push_back((c, rm));
                 inserted_class.insert((c, rm));
             }
         }
-        let affected_members_raw: FxSet<u32> =
-            affected_members.iter().map(|m| m.as_u32()).collect();
-        let mut affected_role_seeds: Vec<(RoleName, IndividualName, IndividualName)> = Vec::new();
-        self.role_store
-            .for_each_explicit_touching(&affected_members_raw, |r, a, b| {
-                affected_role_seeds.push((r, self.rep(a), self.rep(b)));
-            });
-        for (r, ra, rb) in affected_role_seeds {
-            if self.insert_role_live(r, ra, rb) {
-                pending_role.push_back((r, ra, rb));
-                inserted_role.insert((r, ra, rb));
+        if !affected_members.is_empty() {
+            let affected_members_raw: FxSet<u32> =
+                affected_members.iter().map(|m| m.as_u32()).collect();
+            let mut affected_role_seeds: Vec<(RoleName, IndividualName, IndividualName)> =
+                Vec::new();
+            self.role_store
+                .for_each_explicit_touching(&affected_members_raw, |r, a, b| {
+                    affected_role_seeds.push((r, self.rep(a), self.rep(b)));
+                });
+            for (r, ra, rb) in affected_role_seeds {
+                if self.insert_role_live(r, ra, rb) {
+                    if let Some(log) = undo_log.as_mut() {
+                        log.push(DeltaUndoOp::AddedRole(r, ra, rb));
+                    }
+                    pending_role.push_back((r, ra, rb));
+                    inserted_role.insert((r, ra, rb));
+                }
             }
         }
 
@@ -4984,6 +5078,9 @@ impl RlProgram {
         for &(c, a) in seed_add_class {
             let ra = self.rep(a);
             if self.insert_class_live(c, ra) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedClass(c, ra));
+                }
                 pending_class.push_back((c, ra));
                 inserted_class.insert((c, ra));
             }
@@ -4992,29 +5089,57 @@ impl RlProgram {
             let ra = self.rep(a);
             let rb = self.rep(b);
             if self.insert_role_live(r, ra, rb) {
+                if let Some(log) = undo_log.as_mut() {
+                    log.push(DeltaUndoOp::AddedRole(r, ra, rb));
+                }
                 pending_role.push_back((r, ra, rb));
                 inserted_role.insert((r, ra, rb));
             }
         }
 
-        // 6. F-step: semi-naive forward re-saturation (guaranteed equality-free
-        //    because `!self.has_equality_generating_rules()`).
+        // 6. F-step: semi-naive forward re-saturation with equality-generating
+        //    rules enabled (re-derives any still-supported Functional /
+        //    InverseFunctional / ≤1 / HasKey merges locally).
         if let Err(cancelled) = self.saturate_queues(
             &mut pending_class,
             &mut pending_role,
             Some(&mut inserted_class),
             Some(&mut inserted_role),
-            None,
-            None,
+            undo_log.as_mut(),
+            has_eq_rules.then_some(&mut pre_merge),
             cancel,
         ) {
-            for &(c, a) in &inserted_class {
-                self.remove_class_live(c, a);
+            if let Some(log) = undo_log {
+                for op in log.into_iter().rev() {
+                    match op {
+                        DeltaUndoOp::AddedClass(c, a) => {
+                            self.remove_class_live(c, a);
+                        }
+                        DeltaUndoOp::RemovedClass(c, a) => {
+                            self.insert_class_live(c, a);
+                        }
+                        DeltaUndoOp::AddedRole(r, a, b) => {
+                            self.remove_role_live(r, a, b);
+                        }
+                        DeltaUndoOp::RemovedRole(r, a, b) => {
+                            self.insert_role_live(r, a, b);
+                        }
+                    }
+                }
+            } else {
+                for &(c, a) in &inserted_class {
+                    self.remove_class_live(c, a);
+                }
+                for &(r, a, b) in &inserted_role {
+                    self.remove_role_live(r, a, b);
+                }
             }
-            for &(r, a, b) in &inserted_role {
-                self.remove_role_live(r, a, b);
+            if let Some(full_snap) = equiv_full_snap {
+                self.equiv = full_snap;
+            } else if let Some(local_snap) = equiv_local_snap {
+                self.equiv
+                    .restore_components(&affected_members, local_snap);
             }
-            self.equiv.restore_components(&affected_members, equiv_snap);
             self.active_diff_clash_count = post_diff_clash_count;
             for (inds, old, _) in same_old_new {
                 self.set_explicit_same_count(inds, *old);
@@ -5041,17 +5166,43 @@ impl RlProgram {
                 self.inconsistent = true;
             }
             if !self.inconsistent {
-                let added_cls_vec: Vec<(ConceptName, IndividualName)> =
-                    inserted_class.iter().copied().collect();
-                let added_role_vec: Vec<(RoleName, IndividualName, IndividualName)> =
-                    inserted_role.iter().copied().collect();
+                let added_cls_vec: Vec<(ConceptName, IndividualName)> = inserted_class
+                    .iter()
+                    .map(|&(c, a)| (c, self.rep(a)))
+                    .filter(|&(c, a)| self.class_store.contains_live(c, a))
+                    .collect();
+                let added_role_vec: Vec<(RoleName, IndividualName, IndividualName)> = inserted_role
+                    .iter()
+                    .map(|&(r, a, b)| (r, self.rep(a), self.rep(b)))
+                    .filter(|&(r, a, b)| self.role_store.contains_live(r, a, b))
+                    .collect();
                 if self.detect_clash_for_added(&added_cls_vec, &added_role_vec) {
                     self.inconsistent = true;
                 }
             }
         }
 
-        // 8. Project exact public class diffs in O(|affected_members| + |D| + |inserted|).
+        // Map any unaffected individuals that were merged during F-step back
+        // to their pre-merge representative (which equals their pre-delta rep
+        // since they were not in `affected_members`).
+        let mut pre_merge_old_rep_of: FxMap<IndividualName, IndividualName> = FxMap::default();
+        let mut newly_merged_unaffected: FxSet<IndividualName> = FxSet::default();
+        if !pre_merge.classes.is_empty() {
+            for (&old_rep, members) in &pre_merge.old_members_by_rep {
+                for &m in members {
+                    if !affected_members.contains(&m) {
+                        pre_merge_old_rep_of.insert(m, old_rep);
+                    }
+                }
+            }
+            for &m in pre_merge.classes.keys() {
+                if !affected_members.contains(&m) {
+                    newly_merged_unaffected.insert(m);
+                }
+            }
+        }
+
+        // 8. Project exact public class diffs in O(|affected_members| + |pre_merge| + |D| + |inserted|).
         let mut net_added_class: Vec<(ConceptName, IndividualName)> = Vec::new();
         let mut net_removed_class: Vec<(ConceptName, IndividualName)> = Vec::new();
         for &m in &sorted_affected {
@@ -5069,39 +5220,90 @@ impl RlProgram {
                 }
             });
         }
+        if !newly_merged_unaffected.is_empty() {
+            let mut overdel_by_rep: FxMap<IndividualName, Vec<ConceptName>> = FxMap::default();
+            for &(c, rep) in &overdeleted_class {
+                if !is_synth_concept(c) && !affected_old_reps.contains(&rep) {
+                    overdel_by_rep.entry(rep).or_default().push(c);
+                }
+            }
+            let mut sorted_unaffected: Vec<IndividualName> =
+                newly_merged_unaffected.iter().copied().collect();
+            sorted_unaffected.sort_unstable();
+            for m in sorted_unaffected {
+                let old_rep = pre_merge_old_rep_of.get(&m).copied().unwrap_or(m);
+                let mut old_pub: Vec<ConceptName> = pre_merge.classes[&m]
+                    .iter()
+                    .copied()
+                    .filter(|&c| !is_synth_concept(c))
+                    .collect();
+                if let Some(removed_on_rep) = overdel_by_rep.get(&old_rep) {
+                    old_pub.extend(removed_on_rep.iter().copied());
+                }
+                old_pub.sort_unstable();
+                old_pub.dedup();
+                let new_rep = self.rep(m);
+                for &c in &old_pub {
+                    if !self.class_store.contains_live(c, new_rep) {
+                        net_removed_class.push((c, m));
+                    }
+                }
+                self.class_store.for_each_class_of(new_rep, |c| {
+                    if !is_synth_concept(c) && old_pub.binary_search(&c).is_err() {
+                        net_added_class.push((c, m));
+                    }
+                });
+            }
+        }
+        let mut net_removed_class_seen: FxSet<(ConceptName, IndividualName)> = FxSet::default();
         for &(c, rep) in &overdeleted_class {
             if is_synth_concept(c) || affected_old_reps.contains(&rep) {
                 continue;
             }
-            if !self.class_store.contains_live(c, rep) {
-                if let Some(members) = self.equiv.members_slice(rep) {
-                    for &m in members {
-                        net_removed_class.push((c, m));
-                    }
-                } else {
-                    net_removed_class.push((c, rep));
+            let old_members: &[IndividualName] = pre_merge
+                .old_members_by_rep
+                .get(&rep)
+                .map(Vec::as_slice)
+                .or_else(|| self.equiv.members_slice(rep))
+                .unwrap_or(std::slice::from_ref(&rep));
+            for &m in old_members {
+                if affected_members.contains(&m) || newly_merged_unaffected.contains(&m) {
+                    continue;
+                }
+                let cur_rep = self.rep(m);
+                if !self.class_store.contains_live(c, cur_rep)
+                    && net_removed_class_seen.insert((c, m))
+                {
+                    net_removed_class.push((c, m));
                 }
             }
         }
+        let mut net_added_class_seen: FxSet<(ConceptName, IndividualName)> = FxSet::default();
         for &(c, rep) in &inserted_class {
-            if is_synth_concept(c)
-                || affected_old_reps.contains(&rep)
-                || affected_members.contains(&rep)
-            {
+            if is_synth_concept(c) {
                 continue;
             }
-            if !overdeleted_class.contains(&(c, rep)) {
-                if let Some(members) = self.equiv.members_slice(rep) {
-                    for &m in members {
-                        net_added_class.push((c, m));
-                    }
-                } else {
-                    net_added_class.push((c, rep));
+            let cur_rep = self.rep(rep);
+            if !self.class_store.contains_live(c, cur_rep) {
+                continue;
+            }
+            let members: &[IndividualName] = self
+                .equiv
+                .members_slice(cur_rep)
+                .unwrap_or(std::slice::from_ref(&cur_rep));
+            for &m in members {
+                if affected_members.contains(&m) || newly_merged_unaffected.contains(&m) {
+                    continue;
+                }
+                if !overdeleted_class.contains(&(c, cur_rep))
+                    && net_added_class_seen.insert((c, m))
+                {
+                    net_added_class.push((c, m));
                 }
             }
         }
 
-        // 9. Project exact public role diffs in O(|D| + |inserted|).
+        // 9. Project exact public role diffs in O(|D| + |inserted| + |pre_merge|).
         let mut net_removed_role_set: FxSet<(RoleName, IndividualName, IndividualName)> =
             FxSet::default();
         for &(r, old_ra, old_rb) in &overdeleted_role {
@@ -5111,11 +5313,13 @@ impl RlProgram {
             let members_a: &[IndividualName] = old_members_by_old_rep
                 .get(&old_ra)
                 .map(Vec::as_slice)
+                .or_else(|| pre_merge.old_members_by_rep.get(&old_ra).map(Vec::as_slice))
                 .or_else(|| self.equiv.members_slice(old_ra))
                 .unwrap_or(std::slice::from_ref(&old_ra));
             let members_b: &[IndividualName] = old_members_by_old_rep
                 .get(&old_rb)
                 .map(Vec::as_slice)
+                .or_else(|| pre_merge.old_members_by_rep.get(&old_rb).map(Vec::as_slice))
                 .or_else(|| self.equiv.members_slice(old_rb))
                 .unwrap_or(std::slice::from_ref(&old_rb));
             for &u in members_a {
@@ -5129,27 +5333,92 @@ impl RlProgram {
             }
         }
 
+        let was_live_pre_delta = |r: RoleName, u: IndividualName, v: IndividualName| -> bool {
+            let old_u = old_rep_of_affected
+                .get(&u)
+                .copied()
+                .or_else(|| pre_merge_old_rep_of.get(&u).copied())
+                .unwrap_or_else(|| self.rep(u));
+            let old_v = old_rep_of_affected
+                .get(&v)
+                .copied()
+                .or_else(|| pre_merge_old_rep_of.get(&v).copied())
+                .unwrap_or_else(|| self.rep(v));
+            overdeleted_role.contains(&(r, old_u, old_v))
+                || pre_merge.pre_roles.contains(&(r, u, v))
+        };
+
         let mut net_added_role_set: FxSet<(RoleName, IndividualName, IndividualName)> =
             FxSet::default();
         for &(r, new_ra, new_rb) in &inserted_role {
             if is_synth_role(r) {
                 continue;
             }
+            let cur_ra = self.rep(new_ra);
+            let cur_rb = self.rep(new_rb);
+            if !self.role_store.contains_live(r, cur_ra, cur_rb) {
+                continue;
+            }
             let members_a: &[IndividualName] = self
                 .equiv
-                .members_slice(new_ra)
-                .unwrap_or(std::slice::from_ref(&new_ra));
+                .members_slice(cur_ra)
+                .unwrap_or(std::slice::from_ref(&cur_ra));
             let members_b: &[IndividualName] = self
                 .equiv
-                .members_slice(new_rb)
-                .unwrap_or(std::slice::from_ref(&new_rb));
+                .members_slice(cur_rb)
+                .unwrap_or(std::slice::from_ref(&cur_rb));
             for &u in members_a {
-                let old_ra = old_rep_of_affected.get(&u).copied().unwrap_or(new_ra);
                 for &v in members_b {
-                    let old_rb = old_rep_of_affected.get(&v).copied().unwrap_or(new_rb);
-                    if !overdeleted_role.contains(&(r, old_ra, old_rb)) {
+                    if !was_live_pre_delta(r, u, v) {
                         net_added_role_set.insert((r, u, v));
                     }
+                }
+            }
+        }
+        if !pre_merge.classes.is_empty() {
+            // Also project surviving pre-existing live edges whose endpoints
+            // gained new equivalence-class members during F-step merges.
+            let mut merged_reps: FxSet<IndividualName> = FxSet::default();
+            for &m in pre_merge.classes.keys() {
+                merged_reps.insert(self.rep(m));
+            }
+            for (r, store) in self.role_store.iter_roles() {
+                if is_synth_role(r) || store.is_empty_live() {
+                    continue;
+                }
+                for &rep in &merged_reps {
+                    let members = self
+                        .equiv
+                        .members_slice(rep)
+                        .unwrap_or(std::slice::from_ref(&rep));
+                    store.for_each_target(rep.as_u32(), |b_raw| {
+                        let rb = IndividualName::from_raw(b_raw);
+                        let b_ms = self
+                            .equiv
+                            .members_slice(rb)
+                            .unwrap_or(std::slice::from_ref(&rb));
+                        for &u in members {
+                            for &v in b_ms {
+                                if !was_live_pre_delta(r, u, v) {
+                                    net_added_role_set.insert((r, u, v));
+                                }
+                            }
+                        }
+                    });
+                    store.for_each_source(rep.as_u32(), |a_raw| {
+                        let ra = IndividualName::from_raw(a_raw);
+                        let a_ms = self
+                            .equiv
+                            .members_slice(ra)
+                            .unwrap_or(std::slice::from_ref(&ra));
+                        for &v in members {
+                            for &u in a_ms {
+                                if !was_live_pre_delta(r, u, v) {
+                                    net_added_role_set.insert((r, u, v));
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }

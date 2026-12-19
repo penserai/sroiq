@@ -51,6 +51,7 @@ pub mod hybrid;
 pub mod implication;
 mod input_validation;
 pub mod justification;
+pub mod kernel_cert;
 pub mod locality;
 pub mod matcher;
 pub mod nogood;
@@ -154,15 +155,17 @@ pub use services::{
     PseudoModelCacheStats, QueryAtom, QueryFilter, QueryReport, QueryValue, QueryVar, Realization,
     RealizationDelta, RealizeCallCounts, ReasonerSession, ReasoningSummary,
     SatisfiabilityCacheStats, SatisfiabilityReport, SatisfiabilityResult, SparqlPropertyPath,
-    SparqlQuery, SparqlQueryKind, SparqlResult, SubsumptionCacheStats, SubsumptionReport,
-    SubsumptionResult,
+    DatasetSparqlResult, GraphTerm, NamedGraphDataset, SparqlQuery, SparqlQueryKind, SparqlResult,
+    SparqlUpdateOutcome, SubsumptionCacheStats, SubsumptionReport, SubsumptionResult,
     SymmetryQueryStats, TypeExtensionStats, classify, classify_with_algo,
     classify_with_algo_and_forall, classify_with_algo_and_threads, classify_with_algo_forall_merge,
     classify_with_cancel, classify_with_options, classify_with_profile_hint,
     compute_reasoning_summary, explain_inconsistency, explain_instance, explain_named_subsumption,
     explain_subsumption, explain_unsatisfiability, is_instance_of, is_named_subsumed_by,
     is_satisfiable, is_subsumed_by, parallel_realize_queries_fired, parallel_sat_queries_fired,
-    parse_sparql_owl, parse_sparql_syntax, parse_sparql_syntax_with_base, pseudo_merge_stats, realize, realize_call_counts, realize_with_cancel,
+    parse_sparql_construct, parse_sparql_describe, parse_sparql_owl, parse_sparql_syntax,
+    parse_sparql_syntax_with_base, parse_sparql_update, parse_sparql_update_with_base,
+    pseudo_merge_stats, realize, realize_call_counts, realize_with_cancel,
     reset_parallel_realize_queries_fired, reset_parallel_sat_queries_fired,
     reset_pseudo_merge_stats, reset_realize_call_counts,
 };

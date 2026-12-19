@@ -1515,11 +1515,26 @@ pub struct OrderBy {
     pub descending: bool,
 }
 
+/// Named graph selector in a SPARQL 1.1 `GRAPH <iri> { ... }` or
+/// `GRAPH ?g { ... }` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphTerm {
+    /// Fixed named graph IRI (`GRAPH <http://...> { ... }`).
+    Iri(String),
+    /// Named graph variable (`GRAPH ?g { ... }`).
+    Var(QueryVar),
+}
+
 /// Composable SPARQL-OWL graph pattern algebra.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphPattern {
     /// Basic Graph Pattern (conjunction of SROIQ query atoms).
     Bgp(Vec<QueryAtom>),
+    /// Named graph scoped pattern (`GRAPH <iri> { ... }` or `GRAPH ?g { ... }`).
+    Graph {
+        graph: GraphTerm,
+        pattern: Box<GraphPattern>,
+    },
     /// Inner join of two graph patterns.
     Join(Box<GraphPattern>, Box<GraphPattern>),
     /// Left-outer join (`OPTIONAL { right }`), with an optional filter
@@ -2183,6 +2198,10 @@ fn substitute_pattern(
             }
             Some(GraphPattern::Bgp(out))
         }
+        GraphPattern::Graph { graph, pattern } => Some(GraphPattern::Graph {
+            graph: graph.clone(),
+            pattern: Box::new(substitute_pattern(pattern, binding)?),
+        }),
         GraphPattern::Join(l, r) => Some(GraphPattern::Join(
             Box::new(substitute_pattern(l, binding)?),
             Box::new(substitute_pattern(r, binding)?),
@@ -2876,6 +2895,199 @@ impl ReasonerSession {
         Ok(triples)
     }
 
+    /// Parse and execute a SPARQL-OWL 2 DL `DESCRIBE` query string
+    /// (`DESCRIBE <iri>`, `DESCRIBE ?x WHERE { ... }`), returning the
+    /// deterministic deduplicated Concise Bounded Description (CBD) over live
+    /// SROIQ entailments (entailed `rdf:type`, outgoing & incoming object
+    /// properties, data properties, and distinct `owl:sameAs` peers).
+    pub fn query_sparql_describe(
+        &self,
+        sparql: &str,
+    ) -> Result<Vec<ConstructTriple>, ReasonerError> {
+        self.query_sparql_describe_with_cancel(sparql, &CancellationToken::new())
+    }
+
+    /// Cooperative-cancellation variant of [`ReasonerSession::query_sparql_describe`].
+    pub fn query_sparql_describe_with_cancel(
+        &self,
+        sparql: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<ConstructTriple>, ReasonerError> {
+        check_cancelled(token)?;
+        let interner = self.compiled().source_ontology.interner();
+        let (direct_iris, maybe_query) = super::sparql::parse_sparql_describe(sparql, interner)?;
+        let mut target_inds: BTreeSet<IndividualName> = BTreeSet::new();
+        for iri in direct_iris {
+            if let Some(ind) = interner.get_individual(&iri) {
+                target_inds.insert(ind);
+            }
+        }
+        if let Some(select_query) = maybe_query
+            && let SparqlResult::Solutions { vars, rows } =
+                self.execute_sparql_query_with_cancel(&select_query, token)?
+        {
+            for row in &rows {
+                for (var, _) in &vars {
+                    if let Some(QueryValue::Individual(ind)) = row.get(var) {
+                        target_inds.insert(*ind);
+                    }
+                }
+            }
+        }
+        if target_inds.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const RDF_TYPE_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        const OWL_SAME_AS_IRI: &str = "http://www.w3.org/2002/07/owl#sameAs";
+
+        // Compute entailed public types using realization + classification closure.
+        let realization = self.realize_inner(super::ThreadPolicy::Global, token)?;
+        let hierarchy = self.classify_inner(super::ThreadPolicy::Global, token)?;
+        // Build transitive superclass + equivalence closure per concept once.
+        let mut supers_map: FxMap<sroiq_syntax::ConceptName, Vec<sroiq_syntax::ConceptName>> =
+            FxMap::default();
+        for &(sub, sup) in &hierarchy.direct_subsumptions {
+            supers_map.entry(sub).or_default().push(sup);
+        }
+        for eq_class in &hierarchy.equivalence_classes {
+            for &a in eq_class {
+                for &b in eq_class {
+                    if a != b {
+                        supers_map.entry(a).or_default().push(b);
+                    }
+                }
+            }
+        }
+
+        let public_roles: Vec<(RoleName, String)> = (0..interner.role_count())
+            .filter_map(|raw| {
+                let rn = RoleName::from_raw(raw as u32);
+                if interner.is_public_role(rn) {
+                    interner.resolve_role(rn).map(|s| (rn, s.to_owned()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let data_props: Vec<(DataPropertyName, String)> = (0..interner.data_property_count())
+            .filter_map(|raw| {
+                let dp = DataPropertyName::from_raw(raw as u32);
+                interner
+                    .resolve_data_property(dp)
+                    .map(|s| (dp, s.to_owned()))
+            })
+            .collect();
+
+        let mut seen: FxSet<ConstructTriple> = FxSet::default();
+        let mut triples: Vec<ConstructTriple> = Vec::new();
+        let mut emit = |subject: String, predicate: String, object: ConstructObject| {
+            let triple = ConstructTriple {
+                subject,
+                predicate,
+                object,
+            };
+            if seen.insert(triple.clone()) {
+                triples.push(triple);
+            }
+        };
+
+        for ind in target_inds {
+            check_cancelled(token)?;
+            let Some(ind_iri) = interner.resolve_individual(ind).map(str::to_owned) else {
+                continue;
+            };
+
+            // 1. All entailed public `rdf:type` classes (direct types + superclasses).
+            let mut visited_cls: FxSet<sroiq_syntax::ConceptName> = FxSet::default();
+            let mut cls_q: VecDeque<sroiq_syntax::ConceptName> = VecDeque::new();
+            for &(c, i) in &realization.assertions {
+                if i == ind && visited_cls.insert(c) {
+                    cls_q.push_back(c);
+                }
+            }
+            while let Some(c) = cls_q.pop_front() {
+                if interner.is_public_concept(c)
+                    && let Some(c_iri) = interner.resolve_concept(c)
+                {
+                    emit(
+                        ind_iri.clone(),
+                        RDF_TYPE_IRI.to_owned(),
+                        ConstructObject::Iri(c_iri.to_owned()),
+                    );
+                }
+                if let Some(nexts) = supers_map.get(&c) {
+                    for &sup in nexts {
+                        if visited_cls.insert(sup) {
+                            cls_q.push_back(sup);
+                        }
+                    }
+                }
+            }
+
+            // 2. Entailed outgoing & incoming public object properties.
+            for (rn, role_iri) in &public_roles {
+                check_cancelled(token)?;
+                for obj in self.object_property_values(ind, Role::Atomic(*rn))? {
+                    if let Some(obj_iri) = interner.resolve_individual(obj) {
+                        emit(
+                            ind_iri.clone(),
+                            role_iri.clone(),
+                            ConstructObject::Iri(obj_iri.to_owned()),
+                        );
+                    }
+                }
+                for subj in self.object_property_values(ind, Role::Inverse(*rn))? {
+                    if let Some(subj_iri) = interner.resolve_individual(subj) {
+                        emit(
+                            subj_iri.to_owned(),
+                            role_iri.clone(),
+                            ConstructObject::Iri(ind_iri.clone()),
+                        );
+                    }
+                }
+            }
+
+            // 3. Entailed outgoing data properties.
+            for (dp, dp_iri) in &data_props {
+                check_cancelled(token)?;
+                for lit in self.data_property_values(ind, *dp)? {
+                    emit(
+                        ind_iri.clone(),
+                        dp_iri.clone(),
+                        ConstructObject::Literal(lit),
+                    );
+                }
+            }
+
+            // 4. Distinct entailed `owl:sameAs` peers.
+            for peer in self.same_individuals(ind)? {
+                if peer != ind
+                    && let Some(peer_iri) = interner.resolve_individual(peer)
+                {
+                    emit(
+                        ind_iri.clone(),
+                        OWL_SAME_AS_IRI.to_owned(),
+                        ConstructObject::Iri(peer_iri.to_owned()),
+                    );
+                }
+            }
+        }
+
+        triples.sort_by(|a, b| {
+            a.subject
+                .cmp(&b.subject)
+                .then_with(|| a.predicate.cmp(&b.predicate))
+                .then_with(|| match (&a.object, &b.object) {
+                    (ConstructObject::Iri(x), ConstructObject::Iri(y)) => x.cmp(y),
+                    (ConstructObject::Iri(_), ConstructObject::Literal(_)) => Ordering::Less,
+                    (ConstructObject::Literal(_), ConstructObject::Iri(_)) => Ordering::Greater,
+                    (ConstructObject::Literal(x), ConstructObject::Literal(y)) => cmp_literal(x, y),
+                })
+        });
+        Ok(triples)
+    }
+
     fn eval_graph_pattern(
         &self,
         pattern: &GraphPattern,
@@ -2898,6 +3110,11 @@ impl ReasonerSession {
                 let cq = ConjunctiveQuery::new(vars, atoms.clone());
                 self.answer_conjunctive_query_with_cancel(&cq, token)
             }
+            // A single `ReasonerSession` represents a default graph with no
+            // named graphs; per W3C SPARQL 1.1 §13.3, evaluating `GRAPH` over
+            // an empty named-graph map produces zero solutions. Use
+            // [`NamedGraphDataset::query_sparql`] for multi-graph datasets.
+            GraphPattern::Graph { .. } => Ok(Vec::new()),
             GraphPattern::Join(left, right) => {
                 let left_rows = self.eval_graph_pattern_with_outer(left, outer_row, token)?;
                 if left_rows.is_empty() {
@@ -2923,9 +3140,10 @@ impl ReasonerSession {
                                 let Some(sub_right) = substitute_pattern(right, lrow) else {
                                     return Ok(local);
                                 };
+                                let combined_outer = with_outer_fallback(lrow, outer_row);
                                 let right_rows = self.eval_graph_pattern_with_outer(
                                     &sub_right,
-                                    outer_row,
+                                    Some(&combined_outer),
                                     token,
                                 )?;
                                 for rrow in &right_rows {
@@ -2948,8 +3166,12 @@ impl ReasonerSession {
                     let Some(sub_right) = substitute_pattern(right, lrow) else {
                         continue;
                     };
-                    let right_rows =
-                        self.eval_graph_pattern_with_outer(&sub_right, outer_row, token)?;
+                    let combined_outer = with_outer_fallback(lrow, outer_row);
+                    let right_rows = self.eval_graph_pattern_with_outer(
+                        &sub_right,
+                        Some(&combined_outer),
+                        token,
+                    )?;
                     for rrow in &right_rows {
                         if let Some(merged) = merge_compatible(lrow, rrow) {
                             out.push(merged);
@@ -2990,9 +3212,10 @@ impl ReasonerSession {
                                 let mut local = Vec::new();
                                 let mut matched_any = false;
                                 if let Some(sub_right) = substitute_pattern(right, lrow) {
+                                    let combined_outer = with_outer_fallback(lrow, outer_row);
                                     let right_rows = self.eval_graph_pattern_with_outer(
                                         &sub_right,
-                                        outer_row,
+                                        Some(&combined_outer),
                                         token,
                                     )?;
                                     for rrow in &right_rows {
@@ -3031,8 +3254,12 @@ impl ReasonerSession {
                     check_cancelled(token)?;
                     let mut matched_any = false;
                     if let Some(sub_right) = substitute_pattern(right, lrow) {
-                        let right_rows =
-                            self.eval_graph_pattern_with_outer(&sub_right, outer_row, token)?;
+                        let combined_outer = with_outer_fallback(lrow, outer_row);
+                        let right_rows = self.eval_graph_pattern_with_outer(
+                            &sub_right,
+                            Some(&combined_outer),
+                            token,
+                        )?;
                         for rrow in &right_rows {
                             if let Some(merged) = merge_compatible(lrow, rrow) {
                                 let passes = match filter {
@@ -3562,6 +3789,12 @@ fn collect_pattern_bound_vars(pat: &GraphPattern, out: &mut FxSet<QueryVar>) {
                 out.insert(v);
             }
         }
+        GraphPattern::Graph { graph, pattern } => {
+            if let GraphTerm::Var(v) = graph {
+                out.insert(*v);
+            }
+            collect_pattern_bound_vars(pattern, out);
+        }
         GraphPattern::Join(l, r)
         | GraphPattern::LeftJoin {
             left: l, right: r, ..
@@ -3613,6 +3846,7 @@ fn collect_pattern_bound_vars(pat: &GraphPattern, out: &mut FxSet<QueryVar>) {
 fn pattern_is_self_contained(pat: &GraphPattern) -> bool {
     match pat {
         GraphPattern::Bgp(_) | GraphPattern::Values { .. } | GraphPattern::Subquery(_) => true,
+        GraphPattern::Graph { pattern, .. } => pattern_is_self_contained(pattern),
         GraphPattern::Join(l, r) | GraphPattern::Minus { left: l, right: r } => {
             pattern_is_self_contained(l) && pattern_is_self_contained(r)
         }

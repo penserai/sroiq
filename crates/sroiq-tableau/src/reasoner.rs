@@ -3846,6 +3846,13 @@ pub struct AlchReasoner {
     /// (including its ABox) is consistent, enabling the empty-seeded disjoint-
     /// union fast path when `abox_saturated_branch_free` is false.
     base_abox_known_consistent: bool,
+    /// Optional branch-free deterministic pre-disjunction snapshot of the full
+    /// seeded ABox (`branches.is_empty()`, `depth == 0`, `deps == ∅`, pending
+    /// disjunctive clauses preserved in `work_queue`). Reused by
+    /// [`Self::check_fresh_seeded_named_probe`] on nominal-sensitive ontologies
+    /// with disjunctions so each probe clones the already-propagated ABox
+    /// instead of re-seeding all individuals and re-running Horn propagation.
+    det_seed_prefix: Option<Arc<AlchReasoner>>,
     /// Branch metadata for a successor batch is committed, but selection of
     /// its first alternative was rolled back to the branch mark. A later
     /// request must resume this selection before ordinary agenda work.
@@ -4754,6 +4761,7 @@ impl AlchReasoner {
             pending_role_edges: VecDeque::new(),
             abox_saturated_branch_free: false,
             base_abox_known_consistent: false,
+            det_seed_prefix: None,
             pending_alternative_publication: None,
             universal_unit_clauses: Arc::new(universal_unit_clauses),
             transitive_disjunct_priorities,
@@ -5624,9 +5632,28 @@ impl AlchReasoner {
         }
         r.active_cancel_token = token.cloned();
         r.bulk_rule_cancelled = false;
+        let mut det_prefix: Option<Arc<AlchReasoner>> = None;
         let seeded = {
             r.seed_nominals();
             r.seed_unit_clauses();
+            if r.compiled.blocking_backflow.has_nominal_sensitivity() {
+                match r.drain_deterministic_prefix(token) {
+                    Ok(true) => {
+                        let mut snap = r.clone();
+                        snap.active_cancel_token = None;
+                        snap.bulk_rule_cancelled = false;
+                        snap.det_seed_prefix = None;
+                        det_prefix = Some(Arc::new(snap));
+                    }
+                    Ok(false) => {}
+                    Err(cancelled) => {
+                        r.active_memory_reservation.0 = None;
+                        r.active_cancel_token = None;
+                        r.bulk_rule_cancelled = false;
+                        return Err(cancelled);
+                    }
+                }
+            }
             r.run_to_saturation(token)
         };
         r.active_memory_reservation.0 = None;
@@ -5645,6 +5672,9 @@ impl AlchReasoner {
             && !r.tableau.had_checker_error
             && !r.tableau.had_incomplete_role_provenance;
         r.base_abox_known_consistent = verdict == Consistency::Consistent;
+        if verdict == Consistency::Consistent && !r.abox_saturated_branch_free {
+            r.det_seed_prefix = det_prefix;
+        }
         // Also clear the witness_clash so a per-pair clash assertion
         // after reset_to_seed_state captures the fresh witness, not
         // the pre-saturation witness (if the seeded saturation found
@@ -5831,6 +5861,150 @@ impl AlchReasoner {
         self
     }
 
+    pub(crate) fn with_det_seed_prefix(mut self, prefix: Option<Arc<AlchReasoner>>) -> Self {
+        self.det_seed_prefix = prefix;
+        self
+    }
+
+    pub(crate) fn det_seed_prefix_clone(&self) -> Option<Arc<AlchReasoner>> {
+        self.det_seed_prefix.as_ref().map(Arc::clone)
+    }
+
+    /// Drain only strictly deterministic, non-branching agenda firings
+    /// (`AbsorptionPropagation`, single-head Horn `Clause`, and `Forall` /
+    /// nominal-targeted `Exists` rule expansions) before any disjunctive
+    /// choice is opened. Preserves all pending non-deterministic clauses in
+    /// `work_queue`. Returns `Ok(true)` iff the resulting prefix is
+    /// branch-free (`branches.is_empty()`, `depth == 0`, `deps == ∅`),
+    /// clash-free, error-free, and NI-free, making it safe to clone as a
+    /// sound reusable seed prefix across independent named probes.
+    fn drain_deterministic_prefix(
+        &mut self,
+        cancel_token: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<bool, crate::cancel::Cancelled> {
+        const CANCEL_CHECK_INTERVAL: u32 = 1024;
+        const CANCEL_CHECK_MASK: u32 = CANCEL_CHECK_INTERVAL - 1;
+        if self.compiled.clausifier_state.normalization_error.is_some() {
+            return Ok(false);
+        }
+        let max_iterations = self
+            .iteration_limit
+            .unwrap_or_else(|| self.reasoning_limits.max_saturation_iterations());
+        let mut iterations = 0_usize;
+        let mut cancel_counter = 0_u32;
+
+        let is_det = |compiled: &CompiledOntology, firing: &Firing| -> bool {
+            match firing {
+                Firing::AbsorptionPropagation { .. } => true,
+                Firing::Clause { clause_id, .. } => compiled
+                    .absorbed
+                    .get(clause_id.as_u32() as usize)
+                    .is_some_and(|clause| clause.head.len() <= 1),
+                Firing::RuleExpansion {
+                    atom:
+                        GroundAtom::Concept {
+                            c,
+                            polarity: Polarity::Pos,
+                            ..
+                        },
+                    ..
+                } => matches!(
+                    compiled.definitions.get(c),
+                    Some(
+                        Definition::Forall(..)
+                            | Definition::Exists(_, Concept::Nominal(_))
+                    )
+                ),
+                Firing::RuleExpansion { .. } => false,
+            }
+        };
+
+        loop {
+            if self.bulk_rule_cancelled
+                || cancel_token.is_some_and(crate::CancellationToken::is_cancelled)
+            {
+                return Err(crate::cancel::Cancelled);
+            }
+            if !self.branches.is_empty()
+                || self.tableau.depth != 0
+                || self.tableau.is_inconsistent()
+                || self.last_resource_halt.is_some()
+                || self.tableau.had_checker_error
+                || self.tableau.had_datatype_choice
+                || self.tableau.had_incomplete_role_provenance
+                || self.tableau.ni_state.name_count() != 0
+                || self.probe_counter != 0
+            {
+                return Ok(false);
+            }
+            if iterations >= max_iterations {
+                return Ok(false);
+            }
+            if cancel_counter & CANCEL_CHECK_MASK == 0
+                && self.terminal_limit_exceeded(cancel_token)?
+            {
+                return Ok(false);
+            }
+            cancel_counter = cancel_counter.wrapping_add(1);
+
+            let compiled = Arc::clone(&self.compiled);
+            let firing = if self
+                .tableau
+                .work_queue
+                .front()
+                .is_some_and(|f| is_det(&compiled, f))
+            {
+                self.pop_agenda_front()
+            } else {
+                let mut preparation =
+                    joint_datatypes::PreparationBudget::new(self.active_cancel_token.clone());
+                let selected = self
+                    .tableau
+                    .work_queue
+                    .select_by_stable_priority(|f| u8::from(!is_det(&compiled, f)), || {
+                        preparation.charge()
+                    });
+                if preparation.was_cancelled() {
+                    self.bulk_rule_cancelled = true;
+                    return Err(crate::cancel::Cancelled);
+                }
+                match selected {
+                    Some(sel)
+                        if self
+                            .tableau
+                            .work_queue
+                            .selected(sel)
+                            .is_some_and(|f| is_det(&compiled, f)) =>
+                    {
+                        self.remove_selected_agenda(sel)
+                    }
+                    _ => None,
+                }
+            };
+            let Some(firing) = firing else {
+                break;
+            };
+            if self.deterministic_firing_is_already_satisfied(&firing) {
+                continue;
+            }
+            iterations += 1;
+            self.apply_firing(firing);
+        }
+
+        if self.bulk_rule_cancelled {
+            return Err(crate::cancel::Cancelled);
+        }
+        Ok(self.branches.is_empty()
+            && self.tableau.depth == 0
+            && !self.tableau.is_inconsistent()
+            && self.last_resource_halt.is_none()
+            && !self.tableau.had_checker_error
+            && !self.tableau.had_datatype_choice
+            && !self.tableau.had_incomplete_role_provenance
+            && self.tableau.ni_state.name_count() == 0
+            && self.probe_counter == 0)
+    }
+
     /// Empty-seeded classification is local only when continuations cannot
     /// reach fixed individuals. Nominal types can depend on their ABox facts
     /// even when the query mentions only class names, so do not cache a
@@ -5929,20 +6103,30 @@ impl AlchReasoner {
         if token.is_some_and(|t| t.is_cancelled()) {
             return Err(crate::cancel::Cancelled);
         }
-        let mut reasoner = Self::for_compiled(Arc::clone(&self.compiled));
+        let (mut reasoner, pre_seeded) = if let Some(prefix) = &self.det_seed_prefix {
+            ((**prefix).clone(), true)
+        } else {
+            (Self::for_compiled(Arc::clone(&self.compiled)), false)
+        };
         reasoner.forall_mode = self.forall_mode;
         reasoner.counting_search = self.counting_search;
         reasoner.population_reasoning = self.population_reasoning;
         reasoner.reasoning_limits = self.reasoning_limits;
         reasoner.disjunct_order = self.disjunct_order;
-        reasoner.agenda_order = self.agenda_order;
+        reasoner.agenda_order = if reasoner.compiled.blocking_backflow.has_nominal_sensitivity() {
+            AgendaOrder::DeterministicFirst
+        } else {
+            self.agenda_order
+        };
         reasoner.iteration_limit = self.iteration_limit;
         reasoner.process_admission = Arc::clone(&self.process_admission);
         reasoner.active_cancel_token = token.cloned();
         reasoner.bulk_rule_cancelled = false;
         let result = (|| {
-            reasoner.seed_nominals();
-            reasoner.seed_unit_clauses();
+            if !pre_seeded {
+                reasoner.seed_nominals();
+                reasoner.seed_unit_clauses();
+            }
             let probe_id = reasoner.one_shot_probe_individual();
             let probe_node = reasoner.create_probe_node(probe_id);
             reasoner.assert_named_concept_on_node(probe_node, pos);

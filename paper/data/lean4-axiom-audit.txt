@@ -2,7 +2,7 @@
 Lean (version 4.36.0, aarch64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
 ==> Checking source files for forbidden sorry/axiom declarations...
 ==> Building SroiqProofs library (pure core Init, zero external deps)...
-Build completed successfully (24 jobs).
+Build completed successfully (26 jobs).
 ==> Running #print axioms kernel audit on all paper theorems...
 'SroiqProofs.countermodel_certifies_consistency' depends on axioms: [propext]
 'SroiqProofs.countermodel_refutes_subsumption' depends on axioms: [propext]
@@ -61,6 +61,10 @@ Build completed successfully (24 jobs).
 'SroiqProofs.sparql_hash_minus_exact' does not depend on any axioms
 'SroiqProofs.csr_same_as_canonical_join_exact' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.parallel_branch_verdict_sound' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.lazy_rbox_dfa_equiv' does not depend on any axioms
+'SroiqProofs.det_seed_prefix_sound' depends on axioms: [propext]
+'SroiqProofs.rule_aware_local_eq_split_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.sparql_update_delta_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -68,4 +72,9 @@ Build completed successfully (24 jobs).
 'SroiqModel_b_not_sub_a.b_not_sub_a_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqConstructive_a_sub_c.a_sub_c' does not depend on any axioms
 'SroiqProofs.sample_b_not_sub_a_semantically_refuted' depends on axioms: [propext, Classical.choice, Quot.sound]
-==> PASS: 64 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+'SroiqKernel_modal_disj_sub.modal_disj_sub' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqKernel_chain_func_eq_clash.chain_func_eq_clash' does not depend on any axioms
+'SroiqKernel_at_most_one_entails_z.at_most_one_entails_z' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqKernel_adult_minor_facet_clash.adult_minor_facet_clash' depends on axioms: [propext, Quot.sound]
+'SroiqKernel_func_data_int_clash.func_data_int_clash' depends on axioms: [propext, Quot.sound]
+==> PASS: 73 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).

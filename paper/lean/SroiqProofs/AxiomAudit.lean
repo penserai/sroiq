@@ -84,7 +84,15 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.csr_same_as_canonical_join_exact
 #print axioms SroiqProofs.parallel_branch_verdict_sound
 
--- Verbatim Exported Certificates (Zero-axiom `by decide` & constructive modus ponens!)
+-- Theorem 7: Lazy RBox DFA Equivalence, Branch-Free Deterministic Seed Reuse,
+-- Equality-Rule-Aware Component-Local `owl:sameAs` Splits, & SPARQL 1.1 Update Exactness
+#print axioms SroiqProofs.lazy_rbox_dfa_equiv
+#print axioms SroiqProofs.det_seed_prefix_sound
+#print axioms SroiqProofs.rule_aware_local_eq_split_exact
+#print axioms SroiqProofs.sparql_update_delta_exact
+
+-- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
+-- & Track 5A kernel-replayed full hypertableau + concrete `xsd:integer` `omega` proofs!)
 #print axioms SroiqModel_b_not_sub_a.ax_0_holds
 #print axioms SroiqModel_b_not_sub_a.ax_1_holds
 #print axioms SroiqModel_b_not_sub_a.ax_2_holds
@@ -92,3 +100,8 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqModel_b_not_sub_a.b_not_sub_a_refuted
 #print axioms SroiqConstructive_a_sub_c.a_sub_c
 #print axioms SroiqProofs.sample_b_not_sub_a_semantically_refuted
+#print axioms SroiqKernel_modal_disj_sub.modal_disj_sub
+#print axioms SroiqKernel_chain_func_eq_clash.chain_func_eq_clash
+#print axioms SroiqKernel_at_most_one_entails_z.at_most_one_entails_z
+#print axioms SroiqKernel_adult_minor_facet_clash.adult_minor_facet_clash
+#print axioms SroiqKernel_func_data_int_clash.func_data_int_clash

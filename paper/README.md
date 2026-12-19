@@ -26,8 +26,9 @@ and raw empirical benchmark datasets accompanying:
 | `lean/SroiqProofs/WcojSoundness.lean` | **Theorem 4a & 4b**: `RoleQueryIndex` two-sided sandwich exactness & Leapfrog Triejoin sorted intersection / cyclic triangle exactness |
 | `lean/SroiqProofs/StratifiedDatalog.lean` | **Theorem 5a–5n**: Stratified Datalog uniqueness, `O(1)` unchanged-stratum skip, stratum-by-stratum FBF exactness, key-local SHACL maintenance, canonical `owl:sameAs` quotient soundness/completeness, redundant `owl:sameAs` retraction & component-local split FBF exactness, `O(1)` `DifferentIndividuals` clash conservation, & component-local hybrid $\bot$-locality delta coupling |
 | `lean/SroiqProofs/Track4Frontiers.lean` | **Theorem 6a–6e**: Monotonic TBox/RBox rule addition exactness, Rule-DRed TBox/RBox retraction & mixed delta exactness, always-exact W3C SPARQL 1.1 §8.2 Hash `MINUS`, CSR `owl:sameAs` canonical join & member expansion exactness, & parallel non-deterministic tableau three-valued verdict soundness |
-| `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates`, kernel-verified via `by decide` & constructive modus ponens |
-| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 64 exported theorems & certificates |
+| `lean/SroiqProofs/Track5Frontiers.lean` | **Theorem 7a–7d**: Demand-driven lock-free `OnceLock` lazy RBox DFA equivalence, branch-free deterministic pre-disjunction seed prefix reuse soundness, equality-rule-aware component-local `owl:sameAs` split exactness, & live SPARQL 1.1 Update incremental delta exactness |
+| `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates` / `kernel_cert`, kernel-verified via `by decide`, constructive modus ponens, `rcases`/Skolem, `Eq.subst`, & `Int` `omega` |
+| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 73 exported theorems & certificates |
 | `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
 | `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
 | `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
@@ -38,6 +39,7 @@ and raw empirical benchmark datasets accompanying:
 | `data/incremental_updates.csv` | Tier 1 (1k–100k clusters), Tier 2 (single-hub `LUBM-1`), and conservative fallback (`UOBM-DL-1`, `BioPharma`) |
 | `data/rl_fbf_hub_incremental.csv` | Tier 0 backward-pruned FBF/DRed on 100%-connected hub OWL 2 RL graphs (1k–100k ind) + Naive-DRed vs. FBF ablation |
 | `data/track4_frontiers.csv` | Track 4 3-trial median benchmarks: incremental RL TBox/RBox deltas (100k ind), CSR SPARQL/bidirectional paths/Hash OPTIONAL+MINUS/CONSTRUCT, & parallel non-Horn tableau search (1k–4k leaves) |
+| `data/track5_frontiers.csv` | Track 5 3-trial uncontended median benchmarks: kernel-replayed Lean 4 & typed LFSC export, lazy RBox DFAs + batched GALEN SHIF (`89.06 ms`), UOBM-DL-1 seed prefix cache (`181.20 ms`), 100k-ind equality-rule-aware local `owl:sameAs` splits (`2.5 µs`), & SPARQL 1.1 `DESCRIBE` / `GRAPH` / live Updates |
 | `SHA256SUMS.txt` | Cryptographic SHA-256 manifest of every proof file, dataset, and manuscript source |
 
 ## 1. Machine-Verify All Paper Proofs in Lean 4 (< 5 seconds)
@@ -56,7 +58,7 @@ cd paper/lean
 
 Expected final line:
 ```text
-==> PASS: 64 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 73 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
 ```
 
 ## 2. Verify Cryptographic Checksums
@@ -88,6 +90,9 @@ cargo +1.88 run --release -p sroiq-bench --bin bench_incremental_churn
 
 # Table 7: Track 4 Core-Engine Frontiers (Incremental TBox/RBox Rule-DRed, CSR SPARQL Hash Joins & Bidirectional Paths, Parallel Tableau Search)
 cargo +1.88 run --release -p sroiq-bench --bin bench_track4_frontiers
+
+# Table 8: Track 5 Core-Engine Frontiers (Kernel-Replayed Lean 4/LFSC Export, Lazy RBox DFAs & GALEN 89.1 ms, Rule-Aware Local Splits, SPARQL 1.1 DESCRIBE/GRAPH/Updates)
+cargo +1.88 run --release -p sroiq-bench --bin bench_track5_frontiers
 
 # Table 1: ORE 2015 6-Track panel (streamed from Zenodo DOI 10.5281/zenodo.18578)
 python3 corpus/scripts/ore2015/run_6track_panel.py --start 0 --limit 15 --timeout 20

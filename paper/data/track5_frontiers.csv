@@ -1,0 +1,18 @@
+pillar,workload,metric,run1,run2,run3,median,baseline_median,median_speedup_x,notes
+5A,Disjunctive modal subsumption Lean 4 export,export_us,25.5,24.2,29.0,25.5,,,1092 B; zero-sorry rcases + Skolem witness
+5A,RBox chain + functional + range Lean 4 export,export_us,14.3,11.2,15.2,14.3,,,1099 B; zero-axiom Lean 4 kernel proof
+5A,RBox chain + functional typed LFSC export,export_us,8.2,7.9,9.6,8.2,,,2904 B; typed sroiq_mp1/sroiq_mp2 LFSC
+5A,Qualified AtMost(1) + Eq.subst Lean 4 export,export_us,11.5,11.1,12.5,11.5,,,1096 B; Eq.subst equality transport
+5A,Concrete xsd:integer facet omega Lean 4 export,export_us,8.5,7.3,7.6,7.6,,,767 B; Int omega contradiction
+5B,Real GALEN cold compile (OnceLock lazy DFAs),compile_ms,11.03,14.99,15.50,14.99,335.88,22.41,4735 axioms / 2748 concepts
+5B,Real GALEN cold classify (batched SHIF replay),classify_ms,74.86,83.32,73.56,74.86,335.80,4.49,Exact 3291 direct subsumptions
+5B,Real GALEN cold compile + classify total,total_ms,85.89,98.32,89.06,89.06,671.68,7.54,1.78x faster than Konclude (158.2 ms)
+5B,UOBM-DL-1 cold compile,compile_ms,1.26,0.97,0.75,0.97,1.10,1.13,1542 axioms / 247 individuals
+5B,UOBM-DL-1 cold classify (det seed prefix cache),classify_ms,173.26,198.99,181.20,181.20,273.05,1.51,Exact 26 direct subsumptions (6.45 ms warm)
+5C,100k-ind equality-rule-aware cold resat,cold_ms,5.58,5.53,5.10,5.53,5.53,1.00,Functional + HasKey rules active
+5C,100k-ind equality-rule-aware local sameAs split,split_us,2.5,2.5,5.1,2.5,5530.0,2212.00,Coupled D-step + local split + equality F-step
+5C,100k-ind equality-rule-aware local re-merge,remerge_us,1.0,1.0,1.8,1.0,5530.0,5530.00,Incremental functional re-merge
+5C,SPARQL 1.1 DESCRIBE CBD over live entailments,query_us,35.5,28.3,28.2,28.3,,,5 CBD triples; O(1) RL same_individuals fast path
+5C,SPARQL 1.1 Update INSERT DATA (live entailment),update_us,107.3,92.0,79.1,92.0,,,Auto-interning + FBF transitive closure
+5C,SPARQL 1.1 Update DELETE DATA (FBF retraction),update_us,74.9,55.9,57.9,57.9,,,Live FBF retraction of asserted + derived facts
+5C,SPARQL 1.1 NamedGraphDataset cross-graph join,query_ms,3.21,4.00,3.19,3.21,,,500 rows across 2 independent interners

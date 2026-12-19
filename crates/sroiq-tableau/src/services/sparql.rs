@@ -1132,7 +1132,7 @@ fn instantiate_iri_from_ground_term_pattern(
                 QueryValue::Literal(_) => None,
             }
         }
-        SpGroundTermPattern::Literal(_) => None,
+        _ => None,
     }
 }
 
@@ -1176,6 +1176,7 @@ fn instantiate_obj_from_term_pattern(
     }
 }
 
+#[allow(unreachable_patterns)]
 fn instantiate_obj_from_ground_term_pattern(
     tp: &SpGroundTermPattern,
     row: &BTreeMap<QueryVar, QueryValue>,
@@ -1194,6 +1195,7 @@ fn instantiate_obj_from_ground_term_pattern(
                 QueryValue::Literal(lit) => Some(GroundTripleObj::Literal(lit.clone())),
             }
         }
+        _ => None,
     }
 }
 
@@ -1269,12 +1271,18 @@ impl ReasonerSession {
                                 "SPARQL Update on single ReasonerSession only supports the default graph (use NamedGraphDataset::apply_sparql_update for named graphs)".into(),
                             ));
                         }
+                        #[allow(unreachable_patterns)]
                         let obj = match &quad.object {
                             SpGroundTerm::NamedNode(nn) => {
                                 GroundTripleObj::Iri(nn.as_str().to_owned())
                             }
                             SpGroundTerm::Literal(l) => {
                                 GroundTripleObj::Literal(lower_sp_literal(l))
+                            }
+                            other => {
+                                return Err(ReasonerError::InvalidArgument(format!(
+                                    "SPARQL Update DELETE DATA unsupported object term '{other}'"
+                                )));
                             }
                         };
                         if let Some(ax) = resolve_update_triple_to_axiom(
@@ -1697,12 +1705,18 @@ impl NamedGraphDataset {
                             SpGraphName::DefaultGraph => None,
                             SpGraphName::NamedNode(nn) => Some(nn.as_str().to_owned()),
                         };
+                        #[allow(unreachable_patterns)]
                         let obj = match &quad.object {
                             SpGroundTerm::NamedNode(nn) => {
                                 GroundTripleObj::Iri(nn.as_str().to_owned())
                             }
                             SpGroundTerm::Literal(l) => {
                                 GroundTripleObj::Literal(lower_sp_literal(l))
+                            }
+                            other => {
+                                return Err(ReasonerError::InvalidArgument(format!(
+                                    "SPARQL Update DELETE DATA unsupported object term '{other}'"
+                                )));
                             }
                         };
                         by_graph.entry(g).or_default().push((
@@ -1754,6 +1768,7 @@ impl NamedGraphDataset {
         })
     }
 
+    #[allow(unreachable_patterns)]
     fn pattern_contains_graph(pat: &SpGraphPattern) -> bool {
         match pat {
             SpGraphPattern::Graph { .. } => true,
@@ -1775,6 +1790,7 @@ impl NamedGraphDataset {
             | SpGraphPattern::Slice { inner, .. }
             | SpGraphPattern::Group { inner, .. }
             | SpGraphPattern::Service { inner, .. } => Self::pattern_contains_graph(inner),
+            _ => false,
         }
     }
 

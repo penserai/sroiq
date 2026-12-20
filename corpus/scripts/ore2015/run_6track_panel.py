@@ -10,8 +10,12 @@ win / loss / timeout / exact-parity Markdown report.
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
 import json
+import math
+import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -73,6 +77,102 @@ def run_classify_agreement(
     }
 
 
+def parse_sroiq_consistency_verdict(stdout: str, stderr: str) -> str | None:
+    text = f"{stdout}\n{stderr}"
+    if "(Inconsistent)" in text:
+        return "inconsistent"
+    if "(Consistent)" in text:
+        return "consistent"
+    return None
+
+
+def parse_konclude_consistency_verdict(stdout: str, stderr: str) -> str | None:
+    text = f"{stdout}\n{stderr}".lower()
+    if "is inconsistent." in text:
+        return "inconsistent"
+    if "is consistent." in text:
+        return "consistent"
+    return None
+
+
+def run_sroiq_consistency(
+    time_classify_bin: Path, ont_path: Path, timeout_s: float
+) -> tuple[str, float | None]:
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [
+                str(time_classify_bin),
+                str(ont_path),
+                "--consistency-only",
+                "--skip-projection-reports",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ("timeout", None)
+    elapsed = round(time.monotonic() - t0, 4)
+    if proc.returncode != 0:
+        return ("error", None)
+    verdict = parse_sroiq_consistency_verdict(proc.stdout, proc.stderr)
+    if verdict is None:
+        return ("error", None)
+    return (verdict, elapsed)
+
+
+def run_konclude_consistency(
+    konclude_bin: Path, ont_path: Path, timeout_s: float
+) -> tuple[str, float | None]:
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [str(konclude_bin), "consistency", "-i", str(ont_path), "-w", "AUTO"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ("timeout", None)
+    elapsed = round(time.monotonic() - t0, 4)
+    if proc.returncode != 0:
+        return ("error", None)
+    verdict = parse_konclude_consistency_verdict(proc.stdout, proc.stderr)
+    if verdict is None:
+        return ("error", None)
+    return (verdict, elapsed)
+
+
+def run_consistency_agreement(
+    time_classify_bin: Path,
+    konclude_bin: Path,
+    ont_path: Path,
+    timeout_s: float,
+) -> dict[str, object]:
+    s_verdict, s_s = run_sroiq_consistency(time_classify_bin, ont_path, timeout_s)
+    k_verdict, k_s = run_konclude_consistency(konclude_bin, ont_path, timeout_s)
+    out: dict[str, object] = {
+        "sroiq_verdict": s_verdict,
+        "konclude_verdict": k_verdict,
+    }
+    if s_s is not None:
+        out["sroiq_s"] = s_s
+    if k_s is not None:
+        out["konclude_s"] = k_s
+    if s_verdict == "timeout" or k_verdict == "timeout":
+        out["status"] = "timeout"
+    elif s_verdict in ("consistent", "inconsistent") and s_verdict == k_verdict:
+        out["status"] = "pass" if s_verdict == "consistent" else "pass_inconsistent"
+    elif s_verdict in ("consistent", "inconsistent") and k_verdict in ("consistent", "inconsistent"):
+        out["status"] = "mismatch"
+    else:
+        out["status"] = "error"
+    return out
+
+
 def time_konclude_classify(konclude_bin: Path, ont_path: Path, timeout_s: float) -> float | None:
     t0 = time.monotonic()
     try:
@@ -94,7 +194,7 @@ def time_sroiq_classify(time_classify_bin: Path, ont_path: Path, timeout_s: floa
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            [str(time_classify_bin), str(ont_path)],
+            [str(time_classify_bin), str(ont_path), "--skip-projection-reports"],
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -109,41 +209,67 @@ def time_sroiq_classify(time_classify_bin: Path, ont_path: Path, timeout_s: floa
 
 def summarize_track(track: str, records: list[dict[str, object]]) -> dict[str, object]:
     counts = Counter(str(r.get("status", "unknown")) for r in records)
+    skipped = counts["skipped_size"]
+    non_skipped = len(records) - skipped
     passed = counts["pass"] + counts["pass_inconsistent"]
     mismatches = counts["mismatch"]
     timeouts = counts["timeout"]
     errors = counts["error"]
+    sroiq_timeouts = 0
+    ref_timeouts = 0
     sroiq_wins = 0
     konclude_wins = 0
     sroiq_total = 0.0
     konclude_total = 0.0
     both_timed = 0
+    ratios: list[float] = []
     for r in records:
+        if r.get("status") == "skipped_size":
+            continue
         st = r.get("sroiq_s")
         kt = r.get("konclude_s")
+        if r.get("status") == "timeout":
+            s_missing = not isinstance(st, (int, float))
+            k_missing = not isinstance(kt, (int, float))
+            if s_missing:
+                sroiq_timeouts += 1
+            if k_missing or not s_missing:
+                ref_timeouts += 1
         if isinstance(st, (int, float)) and isinstance(kt, (int, float)):
             both_timed += 1
             sroiq_total += float(st)
             konclude_total += float(kt)
+            ratios.append(max(float(kt), 0.005) / max(float(st), 0.005))
             if float(st) <= float(kt):
                 sroiq_wins += 1
             else:
                 konclude_wins += 1
+    geomean = round(math.exp(sum(math.log(x) for x in ratios) / len(ratios)), 2) if ratios else 0.0
+    median = round(statistics.median(ratios), 2) if ratios else 0.0
+    agg = round(konclude_total / max(sroiq_total, 1e-6), 2) if sroiq_total > 0 else 0.0
     return {
         "track": track,
         "total": len(records),
+        "evaluated": len(records),
+        "skipped_size_gt_20mib": skipped,
+        "non_skipped": non_skipped,
         "passed": passed,
+        "exact_parity_pass": passed,
         "mismatches": mismatches,
         "timeouts": timeouts,
+        "sroiq_timeouts_20s": sroiq_timeouts,
+        "reference_timeouts_20s": ref_timeouts,
         "errors": errors,
         "both_timed": both_timed,
+        "both_timed_vs_konclude": both_timed,
         "sroiq_wins": sroiq_wins,
         "konclude_wins": konclude_wins,
         "sroiq_total_s": round(sroiq_total, 3),
         "konclude_total_s": round(konclude_total, 3),
-        "speedup_vs_konclude": round(konclude_total / max(sroiq_total, 1e-6), 2)
-        if sroiq_total > 0
-        else 0.0,
+        "speedup_vs_konclude": agg,
+        "aggregate_speedup": agg,
+        "geomean_speedup": geomean,
+        "median_speedup": median,
     }
 
 
@@ -187,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     tracks = [t.strip() for t in args.tracks.split(",") if t.strip()]
     summaries: list[dict[str, object]] = []
 
+    all_records: list[dict[str, object]] = []
     for track in tracks:
         selected = rkt.select_track_entries(
             sparse.http_range, entries, track, args.start, args.limit
@@ -194,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         records: list[dict[str, object]] = []
         jsonl_path = args.output / f"ore2015_{track}.jsonl.gz"
         is_instantiation = track.endswith("instantiation")
+        is_consistency = track.endswith("consistency")
         is_el = track.startswith("el_")
         refs = ["konclude", "elk"] if is_el else ["konclude", "hermit"]
 
@@ -213,6 +341,13 @@ def main(argv: list[str] | None = None) -> int:
                             outcome = rkt.run_one(
                                 args.realize_exe, ont_path, args.timeout
                             )
+                        elif is_consistency:
+                            outcome = run_consistency_agreement(
+                                args.time_classify_exe,
+                                args.konclude_bin,
+                                ont_path,
+                                args.timeout,
+                            )
                         else:
                             outcome = run_classify_agreement(
                                 args.agreement_exe, ont_path, refs, args.timeout
@@ -229,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
                                 outcome["konclude_s"] = k_s
                     rec = {**item, **outcome}
                 records.append(rec)
+                all_records.append(rec)
                 gz.write(json.dumps(rec, sort_keys=True) + "\n")
                 gz.flush()
                 print(
@@ -241,6 +377,31 @@ def main(argv: list[str] | None = None) -> int:
         summary = summarize_track(track, records)
         summaries.append(summary)
         print(f"=== TRACK SUMMARY {track}: {json.dumps(summary)} ===\n", flush=True)
+
+    csv_fields = [
+        "track",
+        "rank",
+        "filename",
+        "crc32",
+        "expressivity",
+        "classes",
+        "individuals",
+        "logical_axioms",
+        "uncompressed_bytes",
+        "status",
+        "sroiq_s",
+        "konclude_s",
+    ]
+    with (args.output / "ore2015_6track_per_ontology.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as fh:
+        writer = csv.DictWriter(fh, fieldnames=csv_fields)
+        writer.writeheader()
+        for rec in all_records:
+            row = {k: rec.get(k, "") for k in csv_fields}
+            if row["uncompressed_bytes"] == "" and "uncompressed_size" in rec:
+                row["uncompressed_bytes"] = rec["uncompressed_size"]
+            writer.writerow(row)
 
     (args.output / "summary.json").write_text(
         json.dumps(summaries, indent=2, sort_keys=True) + "\n", encoding="utf-8"

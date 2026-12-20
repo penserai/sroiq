@@ -33,7 +33,7 @@ and raw empirical benchmark datasets accompanying:
 | `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
 | `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
 | `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
-| `data/ore2015_6track_summary.json` | Per-track ORE 2015 summary (aggregate, geometric mean, and median speedups; SROIQ vs. HermiT timeouts) |
+| `data/ore2015_6track_summary.json` | Post-Track-6 per-track ORE 2015 summary (`73/73` SROIQ completions, `0` mismatches, `0` SROIQ timeouts, `65–7` / `90.3%` wins vs. Konclude, `1.43×` aggregate / `7.28×` geomean / `9.82×` median) |
 | `data/head_to_head_reasoners.csv` | Cold-process 3-run median comparison vs. Konclude v0.7.0 and HermiT 1.4.5 |
 | `data/docker_triple_stores_uobm.csv` | Live Dockerized GraphDB Free 10.8.1 & Virtuoso 7 (`rdfs_rule_set` + default) vs. SROIQ on `UOBM-DL-1` |
 | `data/scale_stress_lubm.csv` | Linear $O(N)$ scaling & Leapfrog Triejoin WCOJ (`LUBM-1`–`LUBM-200`, up to 90,200 individuals / 282,232 axioms) |

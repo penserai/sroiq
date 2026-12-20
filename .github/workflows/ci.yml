@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -36,15 +40,10 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache Cargo registry
-        uses: actions/cache@v4
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-
+          shared-key: rust-core-debug
 
       - name: Clippy (all workspace targets)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -69,15 +68,10 @@ jobs:
       - name: Install Rust 1.88
         uses: dtolnay/rust-toolchain@1.88
 
-      - name: Cache Cargo registry
-        uses: actions/cache@v4
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-
+          shared-key: rust-conformance-debug
 
       - name: Run I/O, conformance, planning, and bench tests
         run: |
@@ -111,15 +105,10 @@ jobs:
       - name: Install Rust 1.88
         uses: dtolnay/rust-toolchain@1.88
 
-      - name: Cache Cargo registry
-        uses: actions/cache@v4
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-
+          shared-key: rust-release-conformance
 
       - name: Run release core and conformance tests
         run: |

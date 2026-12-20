@@ -91,8 +91,17 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.rule_aware_local_eq_split_exact
 #print axioms SroiqProofs.sparql_update_delta_exact
 
+-- Theorem 8: Generalized `AtMost(k)` Pigeonhole, Dense `Rat` Bound Refutation,
+-- `O(1)` Nonempty Fast-Index Filtering, & SHIF Coupling Decline Latching
+#print axioms SroiqProofs.atmost_k_pigeonhole_unsat
+#print axioms SroiqProofs.dense_rat_bound_refutation_sound
+#print axioms SroiqProofs.rat_open_interval_nonempty_witness
+#print axioms SroiqProofs.nonempty_fast_index_sound
+#print axioms SroiqProofs.shif_coupling_decline_latch_sound
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
--- & Track 5A kernel-replayed full hypertableau + concrete `xsd:integer` `omega` proofs!)
+-- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
+-- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)
 #print axioms SroiqModel_b_not_sub_a.ax_0_holds
 #print axioms SroiqModel_b_not_sub_a.ax_1_holds
 #print axioms SroiqModel_b_not_sub_a.ax_2_holds
@@ -105,3 +114,12 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqKernel_at_most_one_entails_z.at_most_one_entails_z
 #print axioms SroiqKernel_adult_minor_facet_clash.adult_minor_facet_clash
 #print axioms SroiqKernel_func_data_int_clash.func_data_int_clash
+#print axioms SroiqKernel_at_most_2_pigeonhole.at_most_2_pigeonhole
+#print axioms SroiqKernel_at_most_2_forced_merge_z.at_most_2_forced_merge_z
+#print axioms SroiqKernel_decimal_facet_rat_clash.decimal_facet_rat_clash
+#print axioms SroiqKernel_decimal_strict_boundary_clash.decimal_strict_boundary_clash
+#print axioms SroiqKernel_func_data_decimal_clash.func_data_decimal_clash
+#print axioms SroiqKernel_boolean_complement_clash.boolean_complement_clash
+#print axioms SroiqKernel_string_length_omega_clash.string_length_omega_clash
+#print axioms SroiqKernel_string_oneof_length_clash.string_oneof_length_clash
+#print axioms SroiqKernel_func_data_string_clash.func_data_string_clash

@@ -41,23 +41,100 @@ pub(crate) struct NonemptyFastIndex {
     exact_cardinalities: sroiq_syntax::FxMap<ConceptName, ExactNamedCardinalityDefinition>,
     named_supers: sroiq_syntax::FxMap<ConceptName, Vec<ConceptName>>,
     can_be_empty: dashmap::DashMap<ConceptName, bool, rustc_hash::FxBuildHasher>,
+    /// Per-concept count (saturated at 2) of binary `EquivalentClasses([c, _])`
+    /// axioms, eliminating repeated `O(|O|)` `binary_named_definition_count`
+    /// scans across all `checked_*` prechecks.
+    binary_named_def_count: Vec<u8>,
+    /// Concepts with at least one `SubClassOf(Named(c), Forall(Atomic(_), _))`.
+    has_forall_subclass: Vec<bool>,
+    /// Whether any binary `EquivalentClasses` defines a 1-individual nominal carrier.
+    has_singleton_nominal_carrier: bool,
+    /// Whether any binary `EquivalentClasses` defines a finite nominal enumeration.
+    has_finite_nominal_def: bool,
 }
 
 impl NonemptyFastIndex {
     pub(crate) fn build(source: &Ontology) -> Self {
         let mut exact_cardinalities = sroiq_syntax::FxMap::default();
         let can_be_empty = dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher);
+        let concept_count = source.interner().concept_count();
+        let mut binary_named_def_count = vec![0u8; concept_count];
+        let mut has_forall_subclass = vec![false; concept_count];
+        let mut has_singleton_nominal_carrier = false;
+        let mut has_finite_nominal_def = false;
+
+        let mut bump_binary_def = |c: ConceptName| {
+            let idx = c.as_u32() as usize;
+            if idx >= binary_named_def_count.len() {
+                binary_named_def_count.resize(idx + 1, 0);
+            }
+            binary_named_def_count[idx] = binary_named_def_count[idx].saturating_add(1).min(2);
+        };
+
+        let check_nominal_rhs = |expr: &Concept,
+                                 has_singleton: &mut bool,
+                                 has_finite: &mut bool| {
+            match expr {
+                Concept::Nominal(_) => {
+                    *has_singleton = true;
+                    *has_finite = true;
+                }
+                Concept::Or(options)
+                    if !options.is_empty() && options.len() <= MAX_CARDINALITY_ENUMERATION_SIZE =>
+                {
+                    if options.iter().all(|o| matches!(o, Concept::Nominal(_))) {
+                        *has_finite = true;
+                        let first = match &options[0] {
+                            Concept::Nominal(i) => Some(*i),
+                            _ => None,
+                        };
+                        if options.iter().all(|o| matches!(o, Concept::Nominal(i) if Some(*i) == first)) {
+                            *has_singleton = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
 
         for (_, axiom) in source.axioms() {
             match axiom {
                 Axiom::EquivalentClasses(expressions) => {
                     if let [left, right] = expressions.as_slice() {
+                        if let Concept::Named(c) = left {
+                            bump_binary_def(*c);
+                            check_nominal_rhs(
+                                right,
+                                &mut has_singleton_nominal_carrier,
+                                &mut has_finite_nominal_def,
+                            );
+                        }
+                        if let Concept::Named(c) = right
+                            && left != right
+                        {
+                            bump_binary_def(*c);
+                            check_nominal_rhs(
+                                left,
+                                &mut has_singleton_nominal_carrier,
+                                &mut has_finite_nominal_def,
+                            );
+                        }
                         if let Some((target, def)) =
                             parse_exact_named_cardinality_pair(left, right)
                         {
                             exact_cardinalities.entry(target).or_insert(def);
                         }
                     }
+                }
+                Axiom::SubClassOf(
+                    Concept::Named(target),
+                    Concept::Forall(Role::Atomic(_), _),
+                ) => {
+                    let idx = target.as_u32() as usize;
+                    if idx >= has_forall_subclass.len() {
+                        has_forall_subclass.resize(idx + 1, false);
+                    }
+                    has_forall_subclass[idx] = true;
                 }
                 Axiom::ClassAssertion(Concept::Named(c), _) => {
                     can_be_empty.insert(*c, false);
@@ -91,7 +168,27 @@ impl NonemptyFastIndex {
             exact_cardinalities,
             named_supers,
             can_be_empty,
+            binary_named_def_count,
+            has_forall_subclass,
+            has_singleton_nominal_carrier,
+            has_finite_nominal_def,
         }
+    }
+
+    #[inline]
+    fn binary_def_count(&self, class: ConceptName) -> u8 {
+        self.binary_named_def_count
+            .get(class.as_u32() as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn has_forall_subclass(&self, class: ConceptName) -> bool {
+        self.has_forall_subclass
+            .get(class.as_u32() as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     fn inherited_exact_cardinalities(
@@ -4871,10 +4968,15 @@ impl ReasonerSession {
                 Err(ReasonerError::Cancelled)
             };
         }
-        let source = &self.compiled().source_ontology;
-        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS
-            || binary_named_definition_count(source, sup) != 1
-        {
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
+        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS {
+            return Ok(false);
+        }
+        let fast = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        if fast.exact_cardinalities.is_empty() || fast.binary_def_count(sup) != 1 {
             return Ok(false);
         }
         let Some(sup_definition) = binary_named_definition(source, sup) else {
@@ -4986,10 +5088,17 @@ impl ReasonerSession {
                 Err(ReasonerError::Cancelled)
             };
         }
-        let source = &self.compiled().source_ontology;
-        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS
-            || binary_named_definition_count(source, sub) != 1
-            || binary_named_definition_count(source, sup) != 1
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
+        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS {
+            return Ok(false);
+        }
+        let fast = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        if !fast.has_singleton_nominal_carrier
+            || fast.binary_def_count(sub) != 1
+            || fast.binary_def_count(sup) != 1
         {
             return Ok(false);
         }
@@ -5072,10 +5181,15 @@ impl ReasonerSession {
                 Err(ReasonerError::Cancelled)
             };
         }
-        let source = &self.compiled().source_ontology;
-        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS
-            || binary_named_definition_count(source, sup) != 1
-        {
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
+        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS {
+            return Ok(false);
+        }
+        let fast = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        if !fast.has_finite_nominal_def || fast.binary_def_count(sup) != 1 {
             return Ok(false);
         }
         let Some(sub_members) = finite_nominal_definition(source, sub) else {
@@ -5193,13 +5307,18 @@ impl ReasonerSession {
                 Err(ReasonerError::Cancelled)
             };
         }
-        let source = &self.compiled().source_ontology;
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
         if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS
             || !source.interner().is_public_concept(sub)
             || !source.interner().is_public_concept(sup)
-            || binary_named_definition_count(source, sub) != 1
-            || binary_named_definition_count(source, sup) != 1
         {
+            return Ok(false);
+        }
+        let fast = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        if fast.binary_def_count(sub) != 1 || fast.binary_def_count(sup) != 1 {
             return Ok(false);
         }
         let Some(sub_definition) = binary_named_definition(source, sub) else {
@@ -5410,11 +5529,15 @@ impl ReasonerSession {
                 Err(ReasonerError::Cancelled)
             };
         }
-        let source = &self.compiled().source_ontology;
-        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS
-            || binary_named_definition_count(source, sup) != 1
-            || binary_named_definition_count(source, sub) > 1
-        {
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
+        if source.len() > MAX_CARDINALITY_WITNESS_AXIOMS {
+            return Ok(false);
+        }
+        let fast = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        if fast.binary_def_count(sup) != 1 || fast.binary_def_count(sub) > 1 {
             return Ok(false);
         }
         let Some(sup_definition) = binary_named_definition(source, sup) else {
@@ -6146,10 +6269,17 @@ impl ReasonerSession {
         if token.is_some_and(CancellationToken::is_cancelled) {
             return Err(ReasonerError::Cancelled);
         }
-        let source = &self.compiled().source_ontology;
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
         if !source.interner().is_public_concept(class)
             || source.len() > MAX_CARDINALITY_WITNESS_AXIOMS
         {
+            return Ok(false);
+        }
+        let fast = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        if !fast.has_forall_subclass(class) {
             return Ok(false);
         }
 

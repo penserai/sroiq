@@ -1,26 +1,31 @@
 //! Zero-`sorry`, zero-custom-`axiom` kernel-replayed Lean 4 proof export.
 //!
 //! Translates OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) inconsistency,
-//! subsumption, class-assertion, and concrete-integer datatype refutations
-//! directly into self-contained **Lean 4 (core `Init`-only, zero Mathlib)**
-//! theorems whose vocabulary and source axioms are universally quantified
-//! theorem parameters (zero `axiom` declarations anywhere in the output) and
-//! whose proof body replays every tableau rule step-by-step in Lean 4's kernel:
+//! subsumption, class-assertion, qualified cardinality (`AtMost(k)` /
+//! `AtLeast(k)`), and concrete datatype refutations directly into
+//! self-contained **Lean 4 (core `Init`-only, zero Mathlib)** theorems whose
+//! vocabulary and source axioms are universally quantified theorem parameters
+//! (zero `axiom` declarations anywhere in the output) and whose proof body
+//! replays every tableau rule step-by-step in Lean 4's kernel:
 //!
 //! - Propositional & modal decomposition (`∧`, `∨` branching via `rcases`, `¬`,
-//!   `∃ R.C` Skolem witnesses, `∀ R.C`, `HasSelf`, `AtLeast(1)`, `AtMost(0/1)`).
+//!   `∃ R.C` Skolem witnesses, `∀ R.C`, `HasSelf`, `AtLeast(k)` & `AtMost(k)`
+//!   pigeonhole equality case-splits for $k \le 6$).
 //! - Full RBox inference (`SubObjectPropertyOf`, role chains, `Transitive`,
 //!   `Symmetric`, `Inverse`, `Reflexive`, `Irreflexive`, `Asymmetric`,
 //!   `DisjointObjectProperties`, `Domain`, `Range`, `Functional`,
 //!   `InverseFunctional`).
 //! - Nominals, `SameIndividual`, `DifferentIndividuals`, and `Eq.subst`
 //!   equality transport across both parameter and witness terms.
-//! - Concrete `xsd:integer`-derived datatypes, facet intervals (`minInclusive`,
-//!   `maxInclusive`, `minExclusive`, `maxExclusive`), `DataOneOf`,
+//! - Concrete `xsd:integer`-derived (`Int`, `omega`), `xsd:decimal` (native
+//!   dense `Rat` / `mkRat` order lemmas + `decide`), `xsd:boolean` (`Bool`,
+//!   `cases`/`simp_all`/`decide`), and `xsd:string` (`String`, `minLength`/
+//!   `maxLength`/`length` via `omega` + `OneOf`/functional via `decide`), plus
 //!   `DataPropertyDomain`/`Range`, `FunctionalDataProperty`,
-//!   `NegativeDataPropertyAssertion`, `DataSomeValuesFrom`/`DataAllValuesFrom`/
-//!   `DataHasValue` discharged natively by Lean 4's `omega` tactic.
+//!   `NegativeDataPropertyAssertion`, and `DataSomeValuesFrom`/
+//!   `DataAllValuesFrom`/`DataHasValue`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -35,6 +40,7 @@ use crate::explanation::Proof;
 const MAX_BRANCH_DEPTH: usize = 10;
 const MAX_PROOF_STEPS: usize = 320;
 const MAX_WITNESS_NODES: usize = 24;
+const MAX_EXPORTED_CARDINALITY: u32 = 6;
 
 /// Sanitize an IRI fragment into a deterministic Lean 4 identifier.
 fn sanitize_ident(prefix: &str, raw: &str, id: u32) -> String {
@@ -75,8 +81,112 @@ fn ind_ident(interner: &Interner, i: IndividualName) -> String {
     )
 }
 
+/// Supported concrete Lean 4 Core (`Init`) datatype sorts for kernel replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataSort {
+    /// `xsd:integer` and all XSD integer subtypes (`Int`, discharged by `omega`).
+    Int,
+    /// `xsd:decimal` (native dense Lean 4 `Rat` / `mkRat`, discharged by `Rat` order lemmas + `decide`).
+    Decimal,
+    /// `xsd:boolean` (`Bool`, discharged by `cases`/`simp_all`/`decide`).
+    Bool,
+    /// `xsd:string` (`String`, length facets via `omega` + `OneOf`/equality via `decide`).
+    String,
+}
+
+impl DataSort {
+    fn lean_type(self) -> &'static str {
+        match self {
+            Self::Int => "Int",
+            Self::Decimal => "Rat",
+            Self::Bool => "Bool",
+            Self::String => "String",
+        }
+    }
+}
+
+type DataSortMap = BTreeMap<DataPropertyName, DataSort>;
+
+/// Exact reduced rational value (`num / den`, `den > 0`, `gcd(|num|, den) == 1`)
+/// matching Lean 4 Core's `mkRat num den : Rat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RatVal {
+    num: i128,
+    den: u128,
+}
+
+impl RatVal {
+    fn new(num: i128, den: u128) -> Option<Self> {
+        if den == 0 {
+            return None;
+        }
+        let g = gcd_u128(num.unsigned_abs(), den);
+        let red_num = num / i128::try_from(g).ok()?;
+        let red_den = den / g;
+        Some(Self {
+            num: red_num,
+            den: red_den,
+        })
+    }
+
+    fn render(self) -> String {
+        format!("(mkRat ({}) ({}))", self.num, self.den)
+    }
+}
+
+impl Ord for RatVal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // `parse_decimal_rat` caps |num| <= 10^18 and den <= 10^18, so cross-products
+        // fit comfortably inside i128 (<= 10^36 < 1.7e38).
+        let lhs = self.num.saturating_mul(other.den as i128);
+        let rhs = other.num.saturating_mul(self.den as i128);
+        lhs.cmp(&rhs)
+    }
+}
+
+impl PartialOrd for RatVal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
 fn render_int_lit(n: i128) -> String {
     format!("({n} : Int)")
+}
+
+fn render_bool_lit(b: bool) -> String {
+    if b {
+        "true".to_owned()
+    } else {
+        "false".to_owned()
+    }
+}
+
+fn render_string_lit(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => return None,
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Some(out)
 }
 
 /// Extract an integer value from an integer-derived OWL literal.
@@ -85,6 +195,99 @@ fn parse_int_literal(lit: &Literal) -> Option<i128> {
         return None;
     }
     lit.lexical.trim().parse::<i128>().ok()
+}
+
+/// Extract a non-negative `usize` length facet value.
+fn parse_length_facet_literal(lit: &Literal) -> Option<usize> {
+    let n = parse_int_literal(lit)?;
+    usize::try_from(n).ok()
+}
+
+/// Parse an exact decimal-family literal (`xsd:decimal` or `xsd:integer` subtype)
+/// into a reduced `RatVal`. Caps mantissa and fractional precision at 18 digits
+/// so exact cross-multiplication never overflows `i128`.
+fn parse_decimal_rat(lit: &Literal) -> Option<RatVal> {
+    if !lit.datatype.is_decimal_family() {
+        return None;
+    }
+    let s = lit.lexical.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, f)
+        }
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_trimmed = frac_part.trim_end_matches('0');
+    let int_trimmed = int_part.trim_start_matches('0');
+    let frac_len = frac_trimmed.len();
+    if frac_len > 18 || int_trimmed.len() + frac_len > 18 {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_trimmed.len() + frac_len + 1);
+    digits.push_str(int_trimmed);
+    digits.push_str(frac_trimmed);
+    let abs_num: i128 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse::<i128>().ok()?
+    };
+    let num = if neg && abs_num != 0 {
+        abs_num.checked_neg()?
+    } else {
+        abs_num
+    };
+    let den = 10u128.checked_pow(u32::try_from(frac_len).ok()?)?;
+    RatVal::new(num, den)
+}
+
+fn parse_bool_literal(lit: &Literal) -> Option<bool> {
+    if lit.datatype != Datatype::Boolean {
+        return None;
+    }
+    match lit.lexical.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_string_literal(lit: &Literal) -> Option<String> {
+    if lit.datatype != Datatype::String || lit.lang.is_some() {
+        return None;
+    }
+    // Validate Lean-renderability eagerly so we fail closed before emitting.
+    render_string_lit(&lit.lexical)?;
+    Some(lit.lexical.clone())
+}
+
+fn parse_literal_for_sort(lit: &Literal, sort: DataSort) -> Option<DataVal> {
+    match sort {
+        DataSort::Int => parse_int_literal(lit).map(DataVal::IntLit),
+        DataSort::Decimal => parse_decimal_rat(lit).map(DataVal::RatLit),
+        DataSort::Bool => parse_bool_literal(lit).map(DataVal::BoolLit),
+        DataSort::String => parse_string_literal(lit).map(DataVal::StringLit),
+    }
 }
 
 fn is_integer_datatype(dt: &Datatype) -> bool {
@@ -104,6 +307,256 @@ fn is_integer_datatype(dt: &Datatype) -> bool {
             | Datatype::NonPositiveInteger
             | Datatype::NegativeInteger
     )
+}
+
+fn datatype_sort(dt: &Datatype) -> Option<DataSort> {
+    if is_integer_datatype(dt) {
+        Some(DataSort::Int)
+    } else {
+        match dt {
+            Datatype::Decimal => Some(DataSort::Decimal),
+            Datatype::Boolean => Some(DataSort::Bool),
+            Datatype::String => Some(DataSort::String),
+            _ => None,
+        }
+    }
+}
+
+fn unify_data_sort(a: DataSort, b: DataSort) -> Option<DataSort> {
+    match (a, b) {
+        (x, y) if x == y => Some(x),
+        (DataSort::Int, DataSort::Decimal) | (DataSort::Decimal, DataSort::Int) => {
+            Some(DataSort::Decimal)
+        }
+        _ => None,
+    }
+}
+
+fn infer_literal_sort(lit: &Literal) -> Option<DataSort> {
+    let sort = datatype_sort(&lit.datatype)?;
+    parse_literal_for_sort(lit, sort)?;
+    Some(sort)
+}
+
+/// Infer the `DataSort` of a `DataRange`. Returns `None` if unsupported/mixed,
+/// `Some(None)` for empty sort-agnostic ranges (`OneOf([])`, `Intersection([])`, `Union([])`),
+/// and `Some(Some(sort))` when a concrete sort is implied.
+fn infer_datarange_sort(dr: &DataRange) -> Option<Option<DataSort>> {
+    match dr {
+        DataRange::Datatype(dt) => Some(Some(datatype_sort(dt)?)),
+        DataRange::Restriction { base, facets } => {
+            let base_sort = datatype_sort(base)?;
+            match base_sort {
+                DataSort::Int => {
+                    for (f, lit) in facets {
+                        if !matches!(
+                            f,
+                            Facet::MinInclusive
+                                | Facet::MinExclusive
+                                | Facet::MaxInclusive
+                                | Facet::MaxExclusive
+                        ) {
+                            return None;
+                        }
+                        parse_int_literal(lit)?;
+                    }
+                    Some(Some(DataSort::Int))
+                }
+                DataSort::Decimal => {
+                    for (f, lit) in facets {
+                        if !matches!(
+                            f,
+                            Facet::MinInclusive
+                                | Facet::MinExclusive
+                                | Facet::MaxInclusive
+                                | Facet::MaxExclusive
+                        ) {
+                            return None;
+                        }
+                        parse_decimal_rat(lit)?;
+                    }
+                    Some(Some(DataSort::Decimal))
+                }
+                DataSort::Bool => {
+                    if facets.is_empty() {
+                        Some(Some(DataSort::Bool))
+                    } else {
+                        None
+                    }
+                }
+                DataSort::String => {
+                    for (f, lit) in facets {
+                        if !matches!(f, Facet::MinLength | Facet::MaxLength | Facet::Length) {
+                            return None;
+                        }
+                        parse_length_facet_literal(lit)?;
+                    }
+                    Some(Some(DataSort::String))
+                }
+            }
+        }
+        DataRange::OneOf(lits) => {
+            let mut acc: Option<DataSort> = None;
+            for l in lits {
+                let s = infer_literal_sort(l)?;
+                acc = match acc {
+                    None => Some(s),
+                    Some(prev) => Some(unify_data_sort(prev, s)?),
+                };
+            }
+            Some(acc)
+        }
+        DataRange::Intersection(ds) | DataRange::Union(ds) => {
+            let mut acc: Option<DataSort> = None;
+            for d in ds {
+                if let Some(s) = infer_datarange_sort(d)? {
+                    acc = match acc {
+                        None => Some(s),
+                        Some(prev) => Some(unify_data_sort(prev, s)?),
+                    };
+                }
+            }
+            Some(acc)
+        }
+        DataRange::Complement(inner) => infer_datarange_sort(inner),
+    }
+}
+
+fn record_dp_sort(
+    sorts: &mut DataSortMap,
+    dp: DataPropertyName,
+    sort: DataSort,
+) -> Option<()> {
+    match sorts.get(&dp).copied() {
+        None => {
+            sorts.insert(dp, sort);
+            Some(())
+        }
+        Some(existing) => {
+            let unified = unify_data_sort(existing, sort)?;
+            sorts.insert(dp, unified);
+            Some(())
+        }
+    }
+}
+
+fn infer_concept_data_sorts(c: &Concept, sorts: &mut DataSortMap) -> Option<()> {
+    match c {
+        Concept::Not(inner) => infer_concept_data_sorts(inner, sorts),
+        Concept::And(ps) | Concept::Or(ps) => {
+            for p in ps {
+                infer_concept_data_sorts(p, sorts)?;
+            }
+            Some(())
+        }
+        Concept::Exists(_, f)
+        | Concept::Forall(_, f)
+        | Concept::AtLeast(_, _, f)
+        | Concept::AtMost(_, _, f) => infer_concept_data_sorts(f, sorts),
+        Concept::DataSomeValuesFrom(dp, dr)
+        | Concept::DataAllValuesFrom(dp, dr)
+        | Concept::DataMinCardinality(_, dp, dr)
+        | Concept::DataMaxCardinality(_, dp, dr) => {
+            if let Some(s) = infer_datarange_sort(dr)? {
+                record_dp_sort(sorts, *dp, s)?;
+            }
+            Some(())
+        }
+        Concept::DataHasValue(dp, lit) => {
+            let s = infer_literal_sort(lit)?;
+            record_dp_sort(sorts, *dp, s)
+        }
+        Concept::Top
+        | Concept::Bottom
+        | Concept::Named(_)
+        | Concept::Nominal(_)
+        | Concept::HasSelf(_) => Some(()),
+    }
+}
+
+fn infer_data_sorts(
+    selected: &[(usize, &Axiom)],
+    extra_concepts: &[&Concept],
+    vocab: &UsedVocab,
+) -> Option<DataSortMap> {
+    let mut sorts = DataSortMap::new();
+    let mut sub_edges: Vec<(DataPropertyName, DataPropertyName)> = Vec::new();
+
+    for &(_, ax) in selected {
+        match ax {
+            Axiom::SubClassOf(c, d) => {
+                infer_concept_data_sorts(c, &mut sorts)?;
+                infer_concept_data_sorts(d, &mut sorts)?;
+            }
+            Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
+                for c in cs {
+                    infer_concept_data_sorts(c, &mut sorts)?;
+                }
+            }
+            Axiom::ClassAssertion(c, _)
+            | Axiom::ObjectPropertyDomain(_, c)
+            | Axiom::ObjectPropertyRange(_, c)
+            | Axiom::DataPropertyDomain(_, c) => {
+                infer_concept_data_sorts(c, &mut sorts)?;
+            }
+            Axiom::DataPropertyAssertion(dp, _, lit)
+            | Axiom::NegativeDataPropertyAssertion(dp, _, lit) => {
+                let s = infer_literal_sort(lit)?;
+                record_dp_sort(&mut sorts, *dp, s)?;
+            }
+            Axiom::DataPropertyRange(dp, dr) => {
+                if let Some(s) = infer_datarange_sort(dr)? {
+                    record_dp_sort(&mut sorts, *dp, s)?;
+                }
+            }
+            Axiom::SubDataPropertyOf(dp1, dp2) => {
+                sub_edges.push((*dp1, *dp2));
+            }
+            _ => {}
+        }
+    }
+    for c in extra_concepts {
+        infer_concept_data_sorts(c, &mut sorts)?;
+    }
+
+    // Propagate sorts across SubDataPropertyOf so sub/super properties share a Lean type.
+    loop {
+        let mut changed = false;
+        for &(dp1, dp2) in &sub_edges {
+            match (sorts.get(&dp1).copied(), sorts.get(&dp2).copied()) {
+                (Some(s1), Some(s2)) => {
+                    let u = unify_data_sort(s1, s2)?;
+                    if u != s1 {
+                        sorts.insert(dp1, u);
+                        changed = true;
+                    }
+                    if u != s2 {
+                        sorts.insert(dp2, u);
+                        changed = true;
+                    }
+                }
+                (Some(s1), None) => {
+                    sorts.insert(dp2, s1);
+                    changed = true;
+                }
+                (None, Some(s2)) => {
+                    sorts.insert(dp1, s2);
+                    changed = true;
+                }
+                (None, None) => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Default any unconstrained data properties (e.g. standalone FunctionalDataProperty) to Int.
+    for &dp in &vocab.data_props {
+        sorts.entry(dp).or_insert(DataSort::Int);
+    }
+
+    Some(sorts)
 }
 
 fn datatype_int_bounds(dt: &Datatype) -> Option<(Option<i128>, Option<i128>)> {
@@ -139,42 +592,120 @@ fn render_int_datatype_prop(dt: &Datatype, v: &str) -> Option<String> {
     }
 }
 
-fn render_datarange_prop(dr: &DataRange, v: &str) -> Option<String> {
+fn render_datarange_prop(dr: &DataRange, v: &str, sort: DataSort) -> Option<String> {
     match dr {
-        DataRange::Datatype(dt) => render_int_datatype_prop(dt, v),
-        DataRange::Restriction { base, facets } => {
-            let mut parts = Vec::new();
-            let base_prop = render_int_datatype_prop(base, v)?;
-            if base_prop != "True" {
-                parts.push(base_prop);
-            }
-            for (facet, lit) in facets {
-                let n = parse_int_literal(lit)?;
-                let lit_s = render_int_lit(n);
-                match facet {
-                    Facet::MinInclusive => parts.push(format!("({lit_s} ≤ {v})")),
-                    Facet::MinExclusive => parts.push(format!("({lit_s} < {v})")),
-                    Facet::MaxInclusive => parts.push(format!("({v} ≤ {lit_s})")),
-                    Facet::MaxExclusive => parts.push(format!("({v} < {lit_s})")),
-                    _ => return None,
+        DataRange::Datatype(dt) => match sort {
+            DataSort::Int => render_int_datatype_prop(dt, v),
+            DataSort::Decimal => {
+                if *dt == Datatype::Decimal {
+                    Some("True".to_owned())
+                } else {
+                    None
                 }
             }
-            if parts.is_empty() {
-                Some("True".to_owned())
-            } else if parts.len() == 1 {
-                Some(parts.remove(0))
-            } else {
-                Some(format!("({})", parts.join(" ∧ ")))
+            DataSort::Bool => {
+                if *dt == Datatype::Boolean {
+                    Some("True".to_owned())
+                } else {
+                    None
+                }
             }
-        }
+            DataSort::String => {
+                if *dt == Datatype::String {
+                    Some("True".to_owned())
+                } else {
+                    None
+                }
+            }
+        },
+        DataRange::Restriction { base, facets } => match sort {
+            DataSort::Int => {
+                let mut parts = Vec::new();
+                let base_prop = render_int_datatype_prop(base, v)?;
+                if base_prop != "True" {
+                    parts.push(base_prop);
+                }
+                for (facet, lit) in facets {
+                    let n = parse_int_literal(lit)?;
+                    let lit_s = render_int_lit(n);
+                    match facet {
+                        Facet::MinInclusive => parts.push(format!("({lit_s} ≤ {v})")),
+                        Facet::MinExclusive => parts.push(format!("({lit_s} < {v})")),
+                        Facet::MaxInclusive => parts.push(format!("({v} ≤ {lit_s})")),
+                        Facet::MaxExclusive => parts.push(format!("({v} < {lit_s})")),
+                        _ => return None,
+                    }
+                }
+                if parts.is_empty() {
+                    Some("True".to_owned())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("({})", parts.join(" ∧ ")))
+                }
+            }
+            DataSort::Decimal => {
+                if *base != Datatype::Decimal {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                for (facet, lit) in facets {
+                    let r = parse_decimal_rat(lit)?;
+                    let lit_s = r.render();
+                    match facet {
+                        Facet::MinInclusive => parts.push(format!("({lit_s} ≤ {v})")),
+                        Facet::MinExclusive => parts.push(format!("({lit_s} < {v})")),
+                        Facet::MaxInclusive => parts.push(format!("({v} ≤ {lit_s})")),
+                        Facet::MaxExclusive => parts.push(format!("({v} < {lit_s})")),
+                        _ => return None,
+                    }
+                }
+                if parts.is_empty() {
+                    Some("True".to_owned())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("({})", parts.join(" ∧ ")))
+                }
+            }
+            DataSort::Bool => {
+                if *base == Datatype::Boolean && facets.is_empty() {
+                    Some("True".to_owned())
+                } else {
+                    None
+                }
+            }
+            DataSort::String => {
+                if *base != Datatype::String {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                for (facet, lit) in facets {
+                    let len = parse_length_facet_literal(lit)?;
+                    match facet {
+                        Facet::MinLength => parts.push(format!("(({len} : Nat) ≤ ({v}).length)")),
+                        Facet::MaxLength => parts.push(format!("(({v}).length ≤ ({len} : Nat))")),
+                        Facet::Length => parts.push(format!("(({v}).length = ({len} : Nat))")),
+                        _ => return None,
+                    }
+                }
+                if parts.is_empty() {
+                    Some("True".to_owned())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("({})", parts.join(" ∧ ")))
+                }
+            }
+        },
         DataRange::OneOf(lits) => {
             if lits.is_empty() {
                 return Some("False".to_owned());
             }
             let mut parts = Vec::with_capacity(lits.len());
             for l in lits {
-                let n = parse_int_literal(l)?;
-                parts.push(format!("({v} = {})", render_int_lit(n)));
+                let dv = parse_literal_for_sort(l, sort)?;
+                parts.push(format!("({v} = {})", dv.render()));
             }
             if parts.len() == 1 {
                 Some(parts.remove(0))
@@ -188,7 +719,7 @@ fn render_datarange_prop(dr: &DataRange, v: &str) -> Option<String> {
             }
             let mut parts = Vec::with_capacity(ds.len());
             for d in ds {
-                parts.push(render_datarange_prop(d, v)?);
+                parts.push(render_datarange_prop(d, v, sort)?);
             }
             if parts.len() == 1 {
                 Some(parts.remove(0))
@@ -202,7 +733,7 @@ fn render_datarange_prop(dr: &DataRange, v: &str) -> Option<String> {
             }
             let mut parts = Vec::with_capacity(ds.len());
             for d in ds {
-                parts.push(render_datarange_prop(d, v)?);
+                parts.push(render_datarange_prop(d, v, sort)?);
             }
             if parts.len() == 1 {
                 Some(parts.remove(0))
@@ -211,42 +742,92 @@ fn render_datarange_prop(dr: &DataRange, v: &str) -> Option<String> {
             }
         }
         DataRange::Complement(inner) => {
-            Some(format!("(¬ {})", render_datarange_prop(inner, v)?))
+            Some(format!("(¬ {})", render_datarange_prop(inner, v, sort)?))
         }
     }
 }
 
-/// Evaluate whether an integer `DataRange` holds for a concrete `i128` value.
-fn eval_int_datarange(dr: &DataRange, val: i128) -> Option<bool> {
+/// Evaluate whether a `DataRange` holds for a concrete `DataVal` literal.
+fn eval_datarange(dr: &DataRange, val: &DataVal, sort: DataSort) -> Option<bool> {
     match dr {
-        DataRange::Datatype(dt) => {
-            let (lo, hi) = datatype_int_bounds(dt)?;
-            Some(lo.is_none_or(|a| val >= a) && hi.is_none_or(|b| val <= b))
-        }
-        DataRange::Restriction { base, facets } => {
-            let (lo, hi) = datatype_int_bounds(base)?;
-            if !(lo.is_none_or(|a| val >= a) && hi.is_none_or(|b| val <= b)) {
-                return Some(false);
+        DataRange::Datatype(dt) => match (sort, val) {
+            (DataSort::Int, DataVal::IntLit(n)) => {
+                let (lo, hi) = datatype_int_bounds(dt)?;
+                Some(lo.is_none_or(|a| *n >= a) && hi.is_none_or(|b| *n <= b))
             }
-            for (facet, lit) in facets {
-                let n = parse_int_literal(lit)?;
-                let ok = match facet {
-                    Facet::MinInclusive => val >= n,
-                    Facet::MinExclusive => val > n,
-                    Facet::MaxInclusive => val <= n,
-                    Facet::MaxExclusive => val < n,
-                    _ => return None,
-                };
-                if !ok {
+            (DataSort::Decimal, DataVal::RatLit(_)) => (*dt == Datatype::Decimal).then_some(true),
+            (DataSort::Bool, DataVal::BoolLit(_)) => (*dt == Datatype::Boolean).then_some(true),
+            (DataSort::String, DataVal::StringLit(_)) => (*dt == Datatype::String).then_some(true),
+            _ => None,
+        },
+        DataRange::Restriction { base, facets } => match (sort, val) {
+            (DataSort::Int, DataVal::IntLit(n)) => {
+                let (lo, hi) = datatype_int_bounds(base)?;
+                if !(lo.is_none_or(|a| *n >= a) && hi.is_none_or(|b| *n <= b)) {
                     return Some(false);
                 }
+                for (facet, lit) in facets {
+                    let b = parse_int_literal(lit)?;
+                    let ok = match facet {
+                        Facet::MinInclusive => *n >= b,
+                        Facet::MinExclusive => *n > b,
+                        Facet::MaxInclusive => *n <= b,
+                        Facet::MaxExclusive => *n < b,
+                        _ => return None,
+                    };
+                    if !ok {
+                        return Some(false);
+                    }
+                }
+                Some(true)
             }
-            Some(true)
-        }
+            (DataSort::Decimal, DataVal::RatLit(r)) => {
+                if *base != Datatype::Decimal {
+                    return None;
+                }
+                for (facet, lit) in facets {
+                    let b = parse_decimal_rat(lit)?;
+                    let ok = match facet {
+                        Facet::MinInclusive => *r >= b,
+                        Facet::MinExclusive => *r > b,
+                        Facet::MaxInclusive => *r <= b,
+                        Facet::MaxExclusive => *r < b,
+                        _ => return None,
+                    };
+                    if !ok {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            (DataSort::Bool, DataVal::BoolLit(_)) => {
+                (*base == Datatype::Boolean && facets.is_empty()).then_some(true)
+            }
+            (DataSort::String, DataVal::StringLit(s)) => {
+                if *base != Datatype::String {
+                    return None;
+                }
+                let slen = s.chars().count();
+                for (facet, lit) in facets {
+                    let bound = parse_length_facet_literal(lit)?;
+                    let ok = match facet {
+                        Facet::MinLength => slen >= bound,
+                        Facet::MaxLength => slen <= bound,
+                        Facet::Length => slen == bound,
+                        _ => return None,
+                    };
+                    if !ok {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            _ => None,
+        },
         DataRange::OneOf(lits) => {
             let mut found = false;
             for l in lits {
-                if parse_int_literal(l)? == val {
+                if &parse_literal_for_sort(l, sort)? == val {
                     found = true;
                 }
             }
@@ -254,7 +835,7 @@ fn eval_int_datarange(dr: &DataRange, val: i128) -> Option<bool> {
         }
         DataRange::Intersection(ds) => {
             for d in ds {
-                if !eval_int_datarange(d, val)? {
+                if !eval_datarange(d, val, sort)? {
                     return Some(false);
                 }
             }
@@ -262,13 +843,13 @@ fn eval_int_datarange(dr: &DataRange, val: i128) -> Option<bool> {
         }
         DataRange::Union(ds) => {
             for d in ds {
-                if eval_int_datarange(d, val)? {
+                if eval_datarange(d, val, sort)? {
                     return Some(true);
                 }
             }
             Some(false)
         }
-        DataRange::Complement(inner) => Some(!eval_int_datarange(inner, val)?),
+        DataRange::Complement(inner) => Some(!eval_datarange(inner, val, sort)?),
     }
 }
 
@@ -299,7 +880,13 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
                 }
             }
             DataRange::Restriction { base, facets } => {
-                collect(&DataRange::Datatype(base.clone()), lo, hi, one_of_sets, excluded);
+                collect(
+                    &DataRange::Datatype(base.clone()),
+                    lo,
+                    hi,
+                    one_of_sets,
+                    excluded,
+                );
                 for (facet, lit) in facets {
                     if let Some(n) = parse_int_literal(lit) {
                         match facet {
@@ -362,7 +949,9 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
             let mut any_sat = false;
             for v in a..=b {
                 if !excluded.contains(&v)
-                    && ranges.iter().all(|dr| eval_int_datarange(dr, v) == Some(true))
+                    && ranges
+                        .iter()
+                        .all(|dr| eval_datarange(dr, &DataVal::IntLit(v), DataSort::Int) == Some(true))
                 {
                     any_sat = true;
                     break;
@@ -383,7 +972,7 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
             !excluded.contains(v)
                 && ranges
                     .iter()
-                    .all(|dr| eval_int_datarange(dr, *v) == Some(true))
+                    .all(|dr| eval_datarange(dr, &DataVal::IntLit(*v), DataSort::Int) == Some(true))
         });
         if candidates.is_empty() {
             return true;
@@ -391,6 +980,139 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
     }
 
     false
+}
+
+/// Find a dense-order contradiction among `xsd:decimal` (`Rat`) bounds on a variable,
+/// returning a direct zero-`sorry` Lean 4 proof term closing `False`.
+fn find_decimal_bound_clash(bounds: &[(DataRange, String)]) -> Option<String> {
+    // `(bound_val, is_strict, proof_term)`
+    let mut lowers: Vec<(RatVal, bool, String)> = Vec::new();
+    let mut uppers: Vec<(RatVal, bool, String)> = Vec::new();
+
+    fn collect(
+        dr: &DataRange,
+        expr: &str,
+        lowers: &mut Vec<(RatVal, bool, String)>,
+        uppers: &mut Vec<(RatVal, bool, String)>,
+    ) {
+        match dr {
+            DataRange::Restriction { base, facets } if *base == Datatype::Decimal => {
+                let total = facets.len();
+                for (idx, (facet, lit)) in facets.iter().enumerate() {
+                    let Some(r) = parse_decimal_rat(lit) else {
+                        continue;
+                    };
+                    let proj = conj_proj(expr, idx, total);
+                    match facet {
+                        Facet::MinInclusive => lowers.push((r, false, proj)),
+                        Facet::MinExclusive => lowers.push((r, true, proj)),
+                        Facet::MaxInclusive => uppers.push((r, false, proj)),
+                        Facet::MaxExclusive => uppers.push((r, true, proj)),
+                        _ => {}
+                    }
+                }
+            }
+            DataRange::Intersection(ds) => {
+                let total = ds.len();
+                for (idx, d) in ds.iter().enumerate() {
+                    let proj = conj_proj(expr, idx, total);
+                    collect(d, &proj, lowers, uppers);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (dr, hyp) in bounds {
+        collect(dr, hyp, &mut lowers, &mut uppers);
+    }
+
+    for (lo, lo_strict, lo_expr) in &lowers {
+        for (hi, hi_strict, hi_expr) in &uppers {
+            match lo.cmp(hi) {
+                Ordering::Greater => {
+                    let lo_le = if *lo_strict {
+                        format!("Rat.le_of_lt ({lo_expr})")
+                    } else {
+                        lo_expr.clone()
+                    };
+                    let hi_le = if *hi_strict {
+                        format!("Rat.le_of_lt ({hi_expr})")
+                    } else {
+                        hi_expr.clone()
+                    };
+                    return Some(format!(
+                        "exact absurd (Rat.le_trans ({lo_le}) ({hi_le})) (by decide)"
+                    ));
+                }
+                Ordering::Equal if *lo_strict || *hi_strict => {
+                    return match (*lo_strict, *hi_strict) {
+                        (false, true) => Some(format!("exact Rat.not_le.mpr ({hi_expr}) ({lo_expr})")),
+                        (true, false) => Some(format!("exact Rat.not_le.mpr ({lo_expr}) ({hi_expr})")),
+                        (true, true) => Some(format!(
+                            "exact Rat.not_le.mpr ({lo_expr}) (Rat.le_of_lt ({hi_expr}))"
+                        )),
+                        (false, false) => unreachable!(),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Find a direct zero-`sorry`, zero-axiom Lean 4 refutation for an unsatisfiable
+/// conjunction of `xsd:boolean` bounds on `var` by identifying the exact bound
+/// violated at `false` and at `true`.
+fn find_bool_bound_clash(var: &str, bounds: &[(DataRange, String)]) -> Option<String> {
+    let (_, h_false) = bounds
+        .iter()
+        .find(|(dr, _)| eval_datarange(dr, &DataVal::BoolLit(false), DataSort::Bool) == Some(false))?;
+    let (_, h_true) = bounds
+        .iter()
+        .find(|(dr, _)| eval_datarange(dr, &DataVal::BoolLit(true), DataSort::Bool) == Some(false))?;
+    Some(format!(
+        "cases {var} with | false => exact absurd ({h_false}) (by decide) | true => exact absurd ({h_true}) (by decide)"
+    ))
+}
+
+/// Check if a conjunction of `xsd:string` length facets (`minLength`/`maxLength`/`length`)
+/// is unsat over `Nat` (discharged natively by Lean 4 `omega`).
+fn string_length_ranges_unsat(ranges: &[DataRange]) -> bool {
+    let mut lo: usize = 0;
+    let mut hi: Option<usize> = None;
+
+    fn collect(dr: &DataRange, lo: &mut usize, hi: &mut Option<usize>) {
+        match dr {
+            DataRange::Restriction { base, facets } if *base == Datatype::String => {
+                for (facet, lit) in facets {
+                    if let Some(n) = parse_length_facet_literal(lit) {
+                        match facet {
+                            Facet::MinLength => *lo = (*lo).max(n),
+                            Facet::MaxLength => *hi = Some(hi.map_or(n, |cur| cur.min(n))),
+                            Facet::Length => {
+                                *lo = (*lo).max(n);
+                                *hi = Some(hi.map_or(n, |cur| cur.min(n)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            DataRange::Intersection(ds) => {
+                for d in ds {
+                    collect(d, lo, hi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for dr in ranges {
+        collect(dr, &mut lo, &mut hi);
+    }
+    hi.is_some_and(|b| lo > b)
 }
 
 fn render_role_app(interner: &Interner, role: Role, x: &str, y: &str) -> String {
@@ -404,6 +1126,7 @@ fn render_role_app(interner: &Interner, role: Role, x: &str, y: &str) -> String 
 /// Fail-closed Lean 4 proposition renderer for exact source-level replay.
 fn render_concept_exact(
     interner: &Interner,
+    data_sorts: &DataSortMap,
     concept: &Concept,
     x: &str,
     depth: usize,
@@ -418,17 +1141,17 @@ fn render_concept_exact(
         Concept::Nominal(i) => Some(format!("({x} = {})", ind_ident(interner, *i))),
         Concept::Not(inner) => Some(format!(
             "(¬ {})",
-            render_concept_exact(interner, inner, x, depth + 1)?
+            render_concept_exact(interner, data_sorts, inner, x, depth + 1)?
         )),
         Concept::And(parts) => {
             if parts.is_empty() {
                 Some("True".to_owned())
             } else if parts.len() == 1 {
-                render_concept_exact(interner, &parts[0], x, depth + 1)
+                render_concept_exact(interner, data_sorts, &parts[0], x, depth + 1)
             } else {
                 let mut rendered = Vec::with_capacity(parts.len());
                 for p in parts {
-                    rendered.push(render_concept_exact(interner, p, x, depth + 1)?);
+                    rendered.push(render_concept_exact(interner, data_sorts, p, x, depth + 1)?);
                 }
                 Some(format!("({})", rendered.join(" ∧ ")))
             }
@@ -437,11 +1160,11 @@ fn render_concept_exact(
             if parts.is_empty() {
                 Some("False".to_owned())
             } else if parts.len() == 1 {
-                render_concept_exact(interner, &parts[0], x, depth + 1)
+                render_concept_exact(interner, data_sorts, &parts[0], x, depth + 1)
             } else {
                 let mut rendered = Vec::with_capacity(parts.len());
                 for p in parts {
-                    rendered.push(render_concept_exact(interner, p, x, depth + 1)?);
+                    rendered.push(render_concept_exact(interner, data_sorts, p, x, depth + 1)?);
                 }
                 Some(format!("({})", rendered.join(" ∨ ")))
             }
@@ -449,76 +1172,144 @@ fn render_concept_exact(
         Concept::Exists(r, filler) | Concept::AtLeast(1, r, filler) => Some(format!(
             "(∃ {y} : Dom, {} ∧ {})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, filler, &y, depth + 1)?
+            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?
         )),
+        Concept::AtLeast(0, _, _) => Some("True".to_owned()),
+        Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+            let k = *k as usize;
+            let vars: Vec<String> = (0..k).map(|i| format!("y{depth}_{i}")).collect();
+            let mut conj = Vec::with_capacity(2 * k + k * (k - 1) / 2);
+            for yi in &vars {
+                conj.push(render_role_app(interner, *r, x, yi));
+                conj.push(render_concept_exact(
+                    interner,
+                    data_sorts,
+                    filler,
+                    yi,
+                    depth + 1,
+                )?);
+            }
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    conj.push(format!("({} ≠ {})", vars[i], vars[j]));
+                }
+            }
+            Some(format!("(∃ {} : Dom, {})", vars.join(" "), conj.join(" ∧ ")))
+        }
         Concept::Forall(r, filler) => Some(format!(
             "(∀ {y} : Dom, {} → {})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, filler, &y, depth + 1)?
+            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?
         )),
         Concept::HasSelf(r) => Some(render_role_app(interner, *r, x, x)),
         Concept::AtMost(0, r, filler) => Some(format!(
             "(∀ {y} : Dom, {} → ¬ {})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, filler, &y, depth + 1)?
+            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?
         )),
         Concept::AtMost(1, r, filler) => Some(format!(
             "(∀ {y} {z} : Dom, {} → {} → {} → {} → {y} = {z})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, filler, &y, depth + 1)?,
+            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?,
             render_role_app(interner, *r, x, &z),
-            render_concept_exact(interner, filler, &z, depth + 1)?,
+            render_concept_exact(interner, data_sorts, filler, &z, depth + 1)?,
         )),
-        Concept::DataSomeValuesFrom(dp, dr) | Concept::DataMinCardinality(1, dp, dr) => {
+        Concept::AtMost(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+            let n = (*k as usize) + 1;
+            let vars: Vec<String> = (0..n).map(|i| format!("y{depth}_{i}")).collect();
+            let mut prems = Vec::with_capacity(2 * n);
+            for yi in &vars {
+                prems.push(render_role_app(interner, *r, x, yi));
+                prems.push(render_concept_exact(
+                    interner,
+                    data_sorts,
+                    filler,
+                    yi,
+                    depth + 1,
+                )?);
+            }
+            let mut eqs = Vec::with_capacity(n * (n - 1) / 2);
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    eqs.push(format!("({} = {})", vars[i], vars[j]));
+                }
+            }
             Some(format!(
-                "(∃ {v} : Int, ({} {x} {v}) ∧ {})",
-                dp_ident(interner, *dp),
-                render_datarange_prop(dr, &v)?
+                "(∀ {} : Dom, {} → ({}))",
+                vars.join(" "),
+                prems.join(" → "),
+                eqs.join(" ∨ ")
             ))
         }
-        Concept::DataAllValuesFrom(dp, dr) => Some(format!(
-            "(∀ {v} : Int, ({} {x} {v}) → {})",
-            dp_ident(interner, *dp),
-            render_datarange_prop(dr, &v)?
-        )),
+        Concept::DataSomeValuesFrom(dp, dr) | Concept::DataMinCardinality(1, dp, dr) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "(∃ {v} : {}, ({} {x} {v}) ∧ {})",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                render_datarange_prop(dr, &v, sort)?
+            ))
+        }
+        Concept::DataAllValuesFrom(dp, dr) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "(∀ {v} : {}, ({} {x} {v}) → {})",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                render_datarange_prop(dr, &v, sort)?
+            ))
+        }
         Concept::DataHasValue(dp, lit) => {
-            let n = parse_int_literal(lit)?;
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            let val = parse_literal_for_sort(lit, sort)?;
             Some(format!(
                 "({} {x} {})",
                 dp_ident(interner, *dp),
-                render_int_lit(n)
+                val.render()
             ))
         }
-        Concept::DataMaxCardinality(0, dp, dr) => Some(format!(
-            "(∀ {v} : Int, ({} {x} {v}) → ¬ {})",
-            dp_ident(interner, *dp),
-            render_datarange_prop(dr, &v)?
-        )),
-        Concept::DataMaxCardinality(1, dp, dr) => Some(format!(
-            "(∀ {v} {z} : Int, ({} {x} {v}) → {} → ({} {x} {z}) → {} → {v} = {z})",
-            dp_ident(interner, *dp),
-            render_datarange_prop(dr, &v)?,
-            dp_ident(interner, *dp),
-            render_datarange_prop(dr, &z)?,
-        )),
+        Concept::DataMaxCardinality(0, dp, dr) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "(∀ {v} : {}, ({} {x} {v}) → ¬ {})",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                render_datarange_prop(dr, &v, sort)?
+            ))
+        }
+        Concept::DataMaxCardinality(1, dp, dr) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "(∀ {v} {z} : {}, ({} {x} {v}) → {} → ({} {x} {z}) → {} → {v} = {z})",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                render_datarange_prop(dr, &v, sort)?,
+                dp_ident(interner, *dp),
+                render_datarange_prop(dr, &z, sort)?,
+            ))
+        }
         _ => None,
     }
 }
 
-fn render_axiom_exact(interner: &Interner, axiom: &Axiom) -> Option<String> {
+fn render_axiom_exact(
+    interner: &Interner,
+    data_sorts: &DataSortMap,
+    axiom: &Axiom,
+) -> Option<String> {
     match axiom {
         Axiom::SubClassOf(c, d) => Some(format!(
             "∀ x : Dom, {} → {}",
-            render_concept_exact(interner, c, "x", 0)?,
-            render_concept_exact(interner, d, "x", 0)?
+            render_concept_exact(interner, data_sorts, c, "x", 0)?,
+            render_concept_exact(interner, data_sorts, d, "x", 0)?
         )),
         Axiom::EquivalentClasses(cs) if cs.len() >= 2 => {
             let mut clauses = Vec::new();
             for pair in cs.windows(2) {
                 clauses.push(format!(
                     "(∀ x : Dom, {} ↔ {})",
-                    render_concept_exact(interner, &pair[0], "x", 0)?,
-                    render_concept_exact(interner, &pair[1], "x", 0)?
+                    render_concept_exact(interner, data_sorts, &pair[0], "x", 0)?,
+                    render_concept_exact(interner, data_sorts, &pair[1], "x", 0)?
                 ));
             }
             if clauses.len() == 1 {
@@ -533,8 +1324,8 @@ fn render_axiom_exact(interner: &Interner, axiom: &Axiom) -> Option<String> {
                 for j in (i + 1)..cs.len() {
                     clauses.push(format!(
                         "(∀ x : Dom, {} → {} → False)",
-                        render_concept_exact(interner, &cs[i], "x", 0)?,
-                        render_concept_exact(interner, &cs[j], "x", 0)?
+                        render_concept_exact(interner, data_sorts, &cs[i], "x", 0)?,
+                        render_concept_exact(interner, data_sorts, &cs[j], "x", 0)?
                     ));
                 }
             }
@@ -545,7 +1336,7 @@ fn render_axiom_exact(interner: &Interner, axiom: &Axiom) -> Option<String> {
             }
         }
         Axiom::ClassAssertion(c, a) => {
-            render_concept_exact(interner, c, &ind_ident(interner, *a), 0)
+            render_concept_exact(interner, data_sorts, c, &ind_ident(interner, *a), 0)
         }
         Axiom::ObjectPropertyAssertion(r, a, b) => Some(render_role_app(
             interner,
@@ -650,12 +1441,12 @@ fn render_axiom_exact(interner: &Interner, axiom: &Axiom) -> Option<String> {
         Axiom::ObjectPropertyDomain(r, c) => Some(format!(
             "∀ x y : Dom, {} → {}",
             render_role_app(interner, *r, "x", "y"),
-            render_concept_exact(interner, c, "x", 0)?
+            render_concept_exact(interner, data_sorts, c, "x", 0)?
         )),
         Axiom::ObjectPropertyRange(r, c) => Some(format!(
             "∀ x y : Dom, {} → {}",
             render_role_app(interner, *r, "x", "y"),
-            render_concept_exact(interner, c, "y", 0)?
+            render_concept_exact(interner, data_sorts, c, "y", 0)?
         )),
         Axiom::FunctionalObjectProperty(r) => Some(format!(
             "∀ x y z : Dom, {} → {} → y = z",
@@ -692,43 +1483,61 @@ fn render_axiom_exact(interner: &Interner, axiom: &Axiom) -> Option<String> {
             render_role_app(interner, *r, "x", "z")
         )),
         Axiom::DataPropertyAssertion(dp, a, lit) => {
-            let n = parse_int_literal(lit)?;
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            let val = parse_literal_for_sort(lit, sort)?;
             Some(format!(
                 "({} {} {})",
                 dp_ident(interner, *dp),
                 ind_ident(interner, *a),
-                render_int_lit(n)
+                val.render()
             ))
         }
         Axiom::NegativeDataPropertyAssertion(dp, a, lit) => {
-            let n = parse_int_literal(lit)?;
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            let val = parse_literal_for_sort(lit, sort)?;
             Some(format!(
                 "¬ ({} {} {})",
                 dp_ident(interner, *dp),
                 ind_ident(interner, *a),
-                render_int_lit(n)
+                val.render()
             ))
         }
-        Axiom::DataPropertyDomain(dp, c) => Some(format!(
-            "∀ (x : Dom) (v : Int), ({} x v) → {}",
-            dp_ident(interner, *dp),
-            render_concept_exact(interner, c, "x", 0)?
-        )),
-        Axiom::DataPropertyRange(dp, dr) => Some(format!(
-            "∀ (x : Dom) (v : Int), ({} x v) → {}",
-            dp_ident(interner, *dp),
-            render_datarange_prop(dr, "v")?
-        )),
-        Axiom::FunctionalDataProperty(dp) => Some(format!(
-            "∀ (x : Dom) (v1 v2 : Int), ({} x v1) → ({} x v2) → v1 = v2",
-            dp_ident(interner, *dp),
-            dp_ident(interner, *dp)
-        )),
-        Axiom::SubDataPropertyOf(dp1, dp2) => Some(format!(
-            "∀ (x : Dom) (v : Int), ({} x v) → ({} x v)",
-            dp_ident(interner, *dp1),
-            dp_ident(interner, *dp2)
-        )),
+        Axiom::DataPropertyDomain(dp, c) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "∀ (x : Dom) (v : {}), ({} x v) → {}",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                render_concept_exact(interner, data_sorts, c, "x", 0)?
+            ))
+        }
+        Axiom::DataPropertyRange(dp, dr) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "∀ (x : Dom) (v : {}), ({} x v) → {}",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                render_datarange_prop(dr, "v", sort)?
+            ))
+        }
+        Axiom::FunctionalDataProperty(dp) => {
+            let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "∀ (x : Dom) (v1 v2 : {}), ({} x v1) → ({} x v2) → v1 = v2",
+                sort.lean_type(),
+                dp_ident(interner, *dp),
+                dp_ident(interner, *dp)
+            ))
+        }
+        Axiom::SubDataPropertyOf(dp1, dp2) => {
+            let sort = data_sorts.get(dp1).copied().unwrap_or(DataSort::Int);
+            Some(format!(
+                "∀ (x : Dom) (v : {}), ({} x v) → ({} x v)",
+                sort.lean_type(),
+                dp_ident(interner, *dp1),
+                dp_ident(interner, *dp2)
+            ))
+        }
         _ => None,
     }
 }
@@ -766,14 +1575,24 @@ fn disj_inj(proof_expr: &str, idx: usize, total: usize) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DataVal {
-    Lit(i128),
+    IntLit(i128),
+    RatLit(RatVal),
+    BoolLit(bool),
+    StringLit(String),
     Var(String),
 }
 
 impl DataVal {
+    fn is_lit(&self) -> bool {
+        !matches!(self, Self::Var(_))
+    }
+
     fn render(&self) -> String {
         match self {
-            Self::Lit(n) => render_int_lit(*n),
+            Self::IntLit(n) => render_int_lit(*n),
+            Self::RatLit(r) => r.render(),
+            Self::BoolLit(b) => render_bool_lit(*b),
+            Self::StringLit(s) => render_string_lit(s).expect("validated on parse"),
             Self::Var(v) => v.clone(),
         }
     }
@@ -905,7 +1724,7 @@ enum ReplayAxiom {
     NegData {
         dp: DataPropertyName,
         a: String,
-        val: i128,
+        val: DataVal,
         expr: String,
     },
 }
@@ -921,6 +1740,7 @@ fn canonical_role_fact(role: Role, from: &str, to: &str) -> (Role, String, Strin
 #[derive(Clone)]
 struct ProofState<'a> {
     interner: &'a Interner,
+    data_sorts: &'a DataSortMap,
     axioms: &'a [ReplayAxiom],
     active_terms: BTreeSet<String>,
     /// `(term, concept) -> Lean hypothesis name`
@@ -933,18 +1753,28 @@ struct ProofState<'a> {
     neq_facts: BTreeMap<(String, String), String>,
     /// `(dp, from, val) -> Lean hypothesis proving D from val`
     data_facts: BTreeMap<(DataPropertyName, String, DataVal), String>,
+    /// `data_var -> DataSort`
+    data_var_sorts: BTreeMap<String, DataSort>,
     /// `data_var -> Vec<(DataRange, hyp)>`
     data_bounds: BTreeMap<String, Vec<(DataRange, String)>>,
     /// Data equalities `(v1, v2) -> hyp`
     data_eqs: BTreeMap<(DataVal, DataVal), String>,
     /// Track already-decomposed/branched class facts so we never loop.
     expanded_class: FxSet<(String, Concept)>,
+    /// Track already-branched `(term, AtMost(k), witness_tuple)` pigeonhole splits.
+    branched_at_most: BTreeSet<(String, Vec<String>)>,
+    /// Track already-branched `(data_var, DataRange::OneOf)` splits.
+    branched_data_one_of: BTreeSet<(String, String)>,
     next_id: usize,
     witness_count: usize,
     steps_used: usize,
 }
 
 impl<'a> ProofState<'a> {
+    fn dp_sort(&self, dp: DataPropertyName) -> DataSort {
+        self.data_sorts.get(&dp).copied().unwrap_or(DataSort::Int)
+    }
+
     fn fresh_hyp(&mut self, prefix: &str) -> String {
         let id = self.next_id;
         self.next_id += 1;
@@ -1017,6 +1847,9 @@ impl<'a> ProofState<'a> {
         hyp: String,
     ) -> bool {
         self.active_terms.insert(from.clone());
+        if let DataVal::Var(ref v) = val {
+            self.data_var_sorts.insert(v.clone(), self.dp_sort(dp));
+        }
         let key = (dp, from, val);
         if self.data_facts.contains_key(&key) {
             return false;
@@ -1041,7 +1874,7 @@ impl<'a> ProofState<'a> {
             return Some(h.clone());
         }
         match concept {
-            Concept::Top => Some("True.intro".to_owned()),
+            Concept::Top | Concept::AtLeast(0, _, _) => Some("True.intro".to_owned()),
             Concept::Nominal(a) => {
                 let target = ind_ident(self.interner, *a);
                 if term == target {
@@ -1094,31 +1927,99 @@ impl<'a> ProofState<'a> {
                 }
                 None
             }
+            Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+                let k = *k as usize;
+                let mut cands: Vec<(String, String, String)> = Vec::new();
+                for ((cr, u, v), r_hyp) in &self.role_facts {
+                    let matched_to = match *r {
+                        Role::Atomic(rn) if *cr == Role::Atomic(rn) && u == term => Some(v.as_str()),
+                        Role::Inverse(rn) if *cr == Role::Atomic(rn) && v == term => {
+                            Some(u.as_str())
+                        }
+                        _ => None,
+                    };
+                    if let Some(y) = matched_to
+                        && !cands.iter().any(|(w, _, _)| w == y)
+                        && let Some(f_proof) = self.prove_concept(y, filler)
+                    {
+                        cands.push((y.to_owned(), r_hyp.clone(), f_proof));
+                    }
+                }
+                if cands.len() < k {
+                    return None;
+                }
+                let mut picked: Vec<usize> = Vec::with_capacity(k);
+                fn find_distinct_clique(
+                    cands: &[(String, String, String)],
+                    neq_facts: &BTreeMap<(String, String), String>,
+                    start: usize,
+                    k: usize,
+                    picked: &mut Vec<usize>,
+                ) -> bool {
+                    if picked.len() == k {
+                        return true;
+                    }
+                    for idx in start..cands.len() {
+                        if picked
+                            .iter()
+                            .all(|&p| neq_facts.contains_key(&(cands[p].0.clone(), cands[idx].0.clone())))
+                        {
+                            picked.push(idx);
+                            if find_distinct_clique(cands, neq_facts, idx + 1, k, picked) {
+                                return true;
+                            }
+                            picked.pop();
+                        }
+                    }
+                    false
+                }
+                if !find_distinct_clique(&cands, &self.neq_facts, 0, k, &mut picked) {
+                    return None;
+                }
+                let mut parts: Vec<String> = Vec::new();
+                for &idx in &picked {
+                    parts.push(cands[idx].0.clone());
+                }
+                for &idx in &picked {
+                    parts.push(format!("({})", cands[idx].1));
+                    parts.push(format!("({})", cands[idx].2));
+                }
+                for a in 0..k {
+                    for b in (a + 1)..k {
+                        let hne = &self.neq_facts
+                            [&(cands[picked[a]].0.clone(), cands[picked[b]].0.clone())];
+                        parts.push(format!("({hne})"));
+                    }
+                }
+                Some(format!("⟨{}⟩", parts.join(", ")))
+            }
             Concept::HasSelf(r) => self.get_role_fact(*r, term, term).cloned(),
             Concept::DataHasValue(dp, lit) => {
-                let n = parse_int_literal(lit)?;
-                self.data_facts
-                    .get(&(*dp, term.to_owned(), DataVal::Lit(n)))
-                    .cloned()
+                let sort = self.dp_sort(*dp);
+                let val = parse_literal_for_sort(lit, sort)?;
+                self.data_facts.get(&(*dp, term.to_owned(), val)).cloned()
             }
             Concept::DataSomeValuesFrom(dp, dr) | Concept::DataMinCardinality(1, dp, dr) => {
+                let sort = self.dp_sort(*dp);
                 for ((d_prop, from, val), d_hyp) in &self.data_facts {
                     if *d_prop != *dp || from != term {
                         continue;
                     }
                     match val {
-                        DataVal::Lit(n) if eval_int_datarange(dr, *n) == Some(true) => {
-                            return Some(format!(
-                                "⟨{}, {d_hyp}, by omega⟩",
-                                render_int_lit(*n)
-                            ));
-                        }
                         DataVal::Var(v) => {
                             if let Some(bounds) = self.data_bounds.get(v)
                                 && let Some((_, b_hyp)) = bounds.iter().find(|(b, _)| b == dr)
                             {
                                 return Some(format!("⟨{v}, {d_hyp}, {b_hyp}⟩"));
                             }
+                        }
+                        lit if eval_datarange(dr, lit, sort) == Some(true) => {
+                            let tactic = if sort == DataSort::Int {
+                                "by omega"
+                            } else {
+                                "by decide"
+                            };
+                            return Some(format!("⟨{}, {d_hyp}, {tactic}⟩", lit.render()));
                         }
                         _ => {}
                     }
@@ -1156,7 +2057,7 @@ impl<'a> ProofState<'a> {
                 }
             }
         }
-        // 4. Role clashes: DisjointRoles, Irreflexive, Asymmetric, NegRole.
+        // 4. Role clashes: DisjointRoles, Irreflexive, Asymmetric, NegRole, NegData.
         for ax in self.axioms {
             match ax {
                 ReplayAxiom::DisjointRoles { a, b, expr } => {
@@ -1196,7 +2097,7 @@ impl<'a> ProofState<'a> {
                     }
                 }
                 ReplayAxiom::NegData { dp, a, val, expr } => {
-                    if let Some(h) = self.data_facts.get(&(*dp, a.clone(), DataVal::Lit(*val))) {
+                    if let Some(h) = self.data_facts.get(&(*dp, a.clone(), val.clone())) {
                         return Some(format!("exact ({expr}) ({h})"));
                     }
                 }
@@ -1212,30 +2113,62 @@ impl<'a> ProofState<'a> {
                 return Some(format!("exact ({hneq}) ({heq})"));
             }
         }
-        // 6. Concrete integer datatype clashes (closed natively by Lean 4 `omega`!).
-        for (v1, v2) in self.data_eqs.keys() {
-            if let (DataVal::Lit(a), DataVal::Lit(b)) = (v1, v2)
-                && a != b
-            {
-                return Some("omega".to_owned());
+        // 6. Concrete datatype clashes (`Int`, `Decimal`/`Rat`, `Bool`, `String`).
+        for ((v1, v2), heq) in &self.data_eqs {
+            if v1.is_lit() && v2.is_lit() && v1 != v2 {
+                return match v1 {
+                    DataVal::IntLit(_) => Some("omega".to_owned()),
+                    DataVal::RatLit(_) | DataVal::BoolLit(_) | DataVal::StringLit(_) => {
+                        Some(format!("exact absurd ({heq}) (by decide)"))
+                    }
+                    DataVal::Var(_) => unreachable!(),
+                };
             }
         }
         for (var, bounds) in &self.data_bounds {
+            let sort = self
+                .data_var_sorts
+                .get(var)
+                .copied()
+                .unwrap_or(DataSort::Int);
             let drs: Vec<DataRange> = bounds.iter().map(|(d, _)| d.clone()).collect();
-            if int_ranges_unsat(&drs) {
-                return Some("omega".to_owned());
+            match sort {
+                DataSort::Int => {
+                    if int_ranges_unsat(&drs) {
+                        return Some("omega".to_owned());
+                    }
+                }
+                DataSort::Decimal => {
+                    if let Some(closer) = find_decimal_bound_clash(bounds) {
+                        return Some(closer);
+                    }
+                }
+                DataSort::Bool => {
+                    if let Some(closer) = find_bool_bound_clash(var, bounds) {
+                        return Some(closer);
+                    }
+                }
+                DataSort::String => {
+                    if string_length_ranges_unsat(&drs) {
+                        return Some("omega".to_owned());
+                    }
+                }
             }
-            // Check if `var` is equated to a concrete literal violating a bound.
-            for (v1, v2) in self.data_eqs.keys() {
-                let lit_opt = match (v1, v2) {
-                    (DataVal::Var(s), DataVal::Lit(n)) if s == var => Some(*n),
-                    (DataVal::Lit(n), DataVal::Var(s)) if s == var => Some(*n),
-                    _ => None,
-                };
-                if let Some(n) = lit_opt
-                    && drs.iter().any(|d| eval_int_datarange(d, n) == Some(false))
+            // Check if `var` is equated to a concrete literal violating any bound.
+            for ((v1, v2), heq) in &self.data_eqs {
+                if let DataVal::Var(s) = v1
+                    && s == var
+                    && v2.is_lit()
                 {
-                    return Some("omega".to_owned());
+                    for (dr, hb) in bounds {
+                        if eval_datarange(dr, v2, sort) == Some(false) {
+                            return if sort == DataSort::Int {
+                                Some("omega".to_owned())
+                            } else {
+                                Some(format!("rw [{heq}] at {hb}; exact absurd ({hb}) (by decide)"))
+                            };
+                        }
+                    }
                 }
             }
         }
@@ -1306,6 +2239,48 @@ impl<'a> ProofState<'a> {
                     self.add_class_fact(w, filler.as_ref().clone(), hf);
                     return Some(true);
                 }
+                Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+                    self.expanded_class.insert(key);
+                    let k = *k as usize;
+                    let mut ws = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        ws.push(self.fresh_witness("w")?);
+                    }
+                    let mut hrs = Vec::with_capacity(k);
+                    let mut hfs = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        hrs.push(self.fresh_hyp("hr"));
+                        hfs.push(self.fresh_hyp("hf"));
+                    }
+                    let mut hnes = Vec::with_capacity(k * (k - 1) / 2);
+                    for _ in 0..(k * (k - 1) / 2) {
+                        hnes.push(self.fresh_hyp("hne"));
+                    }
+                    let mut binders = Vec::with_capacity(3 * k + hnes.len());
+                    binders.extend(ws.iter().cloned());
+                    for i in 0..k {
+                        binders.push(hrs[i].clone());
+                        binders.push(hfs[i].clone());
+                    }
+                    binders.extend(hnes.iter().cloned());
+                    steps.push(BranchStep::Line(format!(
+                        "rcases {h} with ⟨{}⟩",
+                        binders.join(", ")
+                    )));
+                    self.steps_used += 1;
+                    for i in 0..k {
+                        self.add_role_fact(*r, t.clone(), ws[i].clone(), hrs[i].clone());
+                        self.add_class_fact(ws[i].clone(), filler.as_ref().clone(), hfs[i].clone());
+                    }
+                    let mut idx = 0;
+                    for i in 0..k {
+                        for j in (i + 1)..k {
+                            self.add_neq_fact(ws[i].clone(), ws[j].clone(), hnes[idx].clone());
+                            idx += 1;
+                        }
+                    }
+                    return Some(true);
+                }
                 Concept::HasSelf(r) => {
                     self.expanded_class.insert(key);
                     if self.add_role_fact(*r, t.clone(), t.clone(), h.clone()) {
@@ -1334,8 +2309,9 @@ impl<'a> ProofState<'a> {
                 }
                 Concept::DataHasValue(dp, lit) => {
                     self.expanded_class.insert(key);
-                    if let Some(n) = parse_int_literal(lit)
-                        && self.add_data_fact(*dp, t.clone(), DataVal::Lit(n), h.clone())
+                    let sort = self.dp_sort(*dp);
+                    if let Some(val) = parse_literal_for_sort(lit, sort)
+                        && self.add_data_fact(*dp, t.clone(), val, h.clone())
                     {
                         return Some(true);
                     }
@@ -1356,7 +2332,8 @@ impl<'a> ProofState<'a> {
                         for (idx, p) in parts.iter().enumerate() {
                             let hn = self.fresh_hyp("h");
                             let inj = disj_inj("hc", idx, parts.len());
-                            let p_prop = render_concept_exact(self.interner, p, t, 0)?;
+                            let p_prop =
+                                render_concept_exact(self.interner, self.data_sorts, p, t, 0)?;
                             steps.push(BranchStep::Line(format!(
                                 "have {hn} : ¬ {p_prop} := fun hc => {h} ({inj})"
                             )));
@@ -1369,7 +2346,8 @@ impl<'a> ProofState<'a> {
                         self.expanded_class.insert(key);
                         let hall = self.fresh_hyp("hall");
                         let r_app = render_role_app(self.interner, *r, t, "y");
-                        let f_prop = render_concept_exact(self.interner, filler, "y", 1)?;
+                        let f_prop =
+                            render_concept_exact(self.interner, self.data_sorts, filler, "y", 1)?;
                         steps.push(BranchStep::Line(format!(
                             "have {hall} : ∀ y : Dom, {r_app} → ¬ {f_prop} := fun y hr hc => {h} ⟨y, hr, hc⟩"
                         )));
@@ -1387,7 +2365,8 @@ impl<'a> ProofState<'a> {
                         let hr = self.fresh_hyp("hr");
                         let hnf = self.fresh_hyp("hnf");
                         let r_app = render_role_app(self.interner, *r, t, "y");
-                        let f_prop = render_concept_exact(self.interner, filler, "y", 1)?;
+                        let f_prop =
+                            render_concept_exact(self.interner, self.data_sorts, filler, "y", 1)?;
                         steps.push(BranchStep::Line(format!(
                             "have ⟨{w}, {hr}, {hnf}⟩ : ∃ y : Dom, {r_app} ∧ ¬ {f_prop} := Classical.byContradiction (fun hne => {h} (fun y hry => Classical.byContradiction (fun hncy => hne ⟨y, hry, hncy⟩)))"
                         )));
@@ -1492,6 +2471,7 @@ impl<'a> ProofState<'a> {
                     }
                 }
                 Concept::DataAllValuesFrom(dp, dr) => {
+                    let sort = self.dp_sort(*dp);
                     for (d_prop, from, val, d_hyp) in &data_snapshot {
                         if d_prop != dp || from != t {
                             continue;
@@ -1512,26 +2492,26 @@ impl<'a> ProofState<'a> {
                                     return Some(true);
                                 }
                             }
-                            DataVal::Lit(n) => {
-                                if eval_int_datarange(dr, *n) == Some(false) {
-                                    let hn = self.fresh_hyp("hdr");
-                                    steps.push(BranchStep::Line(format!(
-                                        "have {hn} := {h} {} ({d_hyp})",
-                                        render_int_lit(*n)
-                                    )));
-                                    self.steps_used += 1;
-                                    let fake_var = format!("__lit_{n}");
-                                    self.add_data_bound(fake_var, dr.clone(), hn);
-                                    // Direct omega clash since constant violates range!
-                                    steps.push(BranchStep::Line("omega".to_owned()));
-                                    self.add_class_fact(
-                                        t.clone(),
-                                        Concept::Bottom,
-                                        "by omega".to_owned(),
-                                    );
-                                    return Some(true);
-                                }
+                            lit if eval_datarange(dr, lit, sort) == Some(false) => {
+                                let hn = self.fresh_hyp("hdr");
+                                let hbot = self.fresh_hyp("hbot");
+                                steps.push(BranchStep::Line(format!(
+                                    "have {hn} := {h} {} ({d_hyp})",
+                                    lit.render()
+                                )));
+                                let refuter = if sort == DataSort::Int {
+                                    "by omega".to_owned()
+                                } else {
+                                    format!("absurd ({hn}) (by decide)")
+                                };
+                                steps.push(BranchStep::Line(format!(
+                                    "have {hbot} : False := {refuter}"
+                                )));
+                                self.steps_used += 2;
+                                self.add_class_fact(t.clone(), Concept::Bottom, hbot);
+                                return Some(true);
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -1794,6 +2774,7 @@ impl<'a> ProofState<'a> {
                     }
                 }
                 ReplayAxiom::DataRangeAx { dp, dr, expr } => {
+                    let sort = self.dp_sort(*dp);
                     for (d_prop, from, val, d_hyp) in &data_snapshot {
                         if d_prop != dp {
                             continue;
@@ -1814,23 +2795,26 @@ impl<'a> ProofState<'a> {
                                     return Some(true);
                                 }
                             }
-                            DataVal::Lit(n) => {
-                                if eval_int_datarange(dr, *n) == Some(false) {
-                                    let hn = self.fresh_hyp("hdr");
-                                    steps.push(BranchStep::Line(format!(
-                                        "have {hn} := ({expr}) {from} {} ({d_hyp})",
-                                        render_int_lit(*n)
-                                    )));
-                                    steps.push(BranchStep::Line("omega".to_owned()));
-                                    self.steps_used += 1;
-                                    self.add_class_fact(
-                                        from.clone(),
-                                        Concept::Bottom,
-                                        "by omega".to_owned(),
-                                    );
-                                    return Some(true);
-                                }
+                            lit if eval_datarange(dr, lit, sort) == Some(false) => {
+                                let hn = self.fresh_hyp("hdr");
+                                let hbot = self.fresh_hyp("hbot");
+                                steps.push(BranchStep::Line(format!(
+                                    "have {hn} := ({expr}) {from} {} ({d_hyp})",
+                                    lit.render()
+                                )));
+                                let refuter = if sort == DataSort::Int {
+                                    "by omega".to_owned()
+                                } else {
+                                    format!("absurd ({hn}) (by decide)")
+                                };
+                                steps.push(BranchStep::Line(format!(
+                                    "have {hbot} : False := {refuter}"
+                                )));
+                                self.steps_used += 2;
+                                self.add_class_fact(from.clone(), Concept::Bottom, hbot);
+                                return Some(true);
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -1909,7 +2893,8 @@ impl<'a> ProofState<'a> {
                 if let Some(h_nr) = self.class_facts.get(&(t.clone(), neg_rhs)).cloned()
                     && !self.class_facts.contains_key(&(t.clone(), neg_lhs.clone()))
                 {
-                    let lhs_prop = render_concept_exact(self.interner, lhs, t, 0)?;
+                    let lhs_prop =
+                        render_concept_exact(self.interner, self.data_sorts, lhs, t, 0)?;
                     let hn = self.fresh_hyp("h");
                     steps.push(BranchStep::Line(format!(
                         "have {hn} : ¬ {lhs_prop} := fun hc => ({h_nr}) (({expr}) {t} hc)"
@@ -1943,7 +2928,7 @@ impl<'a> ProofState<'a> {
             // Transport class facts from `u` to `v`.
             for (t, c, h) in &class_snapshot {
                 if t == u && !self.class_facts.contains_key(&(v.clone(), c.clone())) {
-                    let motive = render_concept_exact(self.interner, c, "_t", 0)?;
+                    let motive = render_concept_exact(self.interner, self.data_sorts, c, "_t", 0)?;
                     let hn = self.fresh_hyp("h");
                     steps.push(BranchStep::Line(format!(
                         "have {hn} := Eq.subst (motive := fun _t => {motive}) ({heq}) ({h})"
@@ -1988,6 +2973,62 @@ impl<'a> ProofState<'a> {
                     self.steps_used += 1;
                     self.add_data_fact(*dp, v.clone(), val.clone(), hn);
                     return Some(true);
+                }
+            }
+        }
+
+        // E2. Singleton `DataRange::OneOf([lit])` extraction & data-variable `Eq.subst` transport.
+        let bounds_snapshot: Vec<(String, Vec<(DataRange, String)>)> = self
+            .data_bounds
+            .iter()
+            .map(|(v, bs)| (v.clone(), bs.clone()))
+            .collect();
+        for (var, bs) in &bounds_snapshot {
+            let sort = self
+                .data_var_sorts
+                .get(var)
+                .copied()
+                .unwrap_or(DataSort::Int);
+            for (dr, hb) in bs {
+                if let DataRange::OneOf(lits) = dr
+                    && lits.len() == 1
+                    && let Some(lit_val) = parse_literal_for_sort(&lits[0], sort)
+                {
+                    let key = (DataVal::Var(var.clone()), lit_val.clone());
+                    if !self.data_eqs.contains_key(&key) {
+                        self.data_eqs.insert(key, hb.clone());
+                        self.data_eqs
+                            .insert((lit_val, DataVal::Var(var.clone())), format!("({hb}).symm"));
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        let deq_snapshot: Vec<(DataVal, DataVal, String)> = self
+            .data_eqs
+            .iter()
+            .map(|((v1, v2), h)| (v1.clone(), v2.clone(), h.clone()))
+            .collect();
+        for (v1, v2, heq) in &deq_snapshot {
+            if let (DataVal::Var(u), DataVal::Var(v)) = (v1, v2)
+                && let Some(bs) = self.data_bounds.get(u).cloned()
+            {
+                let sort = self.data_var_sorts.get(u).copied().unwrap_or(DataSort::Int);
+                for (dr, hb) in bs {
+                    let already = self
+                        .data_bounds
+                        .get(v)
+                        .is_some_and(|existing| existing.iter().any(|(d, _)| d == &dr));
+                    if !already {
+                        let motive = render_datarange_prop(&dr, "_v", sort)?;
+                        let hn = self.fresh_hyp("hdr");
+                        steps.push(BranchStep::Line(format!(
+                            "have {hn} := Eq.subst (motive := fun _v => {motive}) ({heq}) ({hb})"
+                        )));
+                        self.steps_used += 1;
+                        self.add_data_bound(v.clone(), dr, hn);
+                        return Some(true);
+                    }
                 }
             }
         }
@@ -2117,8 +3158,8 @@ impl<'a> ProofState<'a> {
                 } else {
                     Concept::And(parts[1..].to_vec())
                 };
-                let first_prop = render_concept_exact(self.interner, first, t, 0)?;
-                let rest_prop = render_concept_exact(self.interner, &rest, t, 0)?;
+                let first_prop = render_concept_exact(self.interner, self.data_sorts, first, t, 0)?;
+                let rest_prop = render_concept_exact(self.interner, self.data_sorts, &rest, t, 0)?;
                 let h_pos = self.fresh_hyp("h");
                 let h_neg_rest = self.fresh_hyp("h");
 
@@ -2145,6 +3186,183 @@ impl<'a> ProofState<'a> {
                     branches: vec![pos_steps, neg_steps],
                 });
                 return Some(prefix_steps);
+            }
+        }
+
+        // 3. Qualified cardinality `AtMost(k, r, filler)` (2 <= k <= 6) pigeonhole case-split.
+        let role_snapshot: Vec<(Role, String, String, String)> = self
+            .role_facts
+            .iter()
+            .map(|((r, u, v), h)| (*r, u.clone(), v.clone(), h.clone()))
+            .collect();
+        for (t, c, h) in &class_snapshot {
+            let Concept::AtMost(k, r, filler) = c else {
+                continue;
+            };
+            if *k < 2 || *k > MAX_EXPORTED_CARDINALITY {
+                continue;
+            }
+            let need = (*k as usize) + 1;
+            let mut witnesses: Vec<(String, String, String)> = Vec::new();
+            for (cr, u, v, r_hyp) in &role_snapshot {
+                let target = match *r {
+                    Role::Atomic(rn) if *cr == Role::Atomic(rn) && u == t => Some(v),
+                    Role::Inverse(rn) if *cr == Role::Atomic(rn) && v == t => Some(u),
+                    _ => None,
+                };
+                if let Some(y) = target
+                    && !witnesses.iter().any(|(w, _, _)| w == y)
+                    && let Some(f_proof) = self.prove_concept(y, filler)
+                {
+                    witnesses.push((y.clone(), r_hyp.clone(), f_proof));
+                }
+            }
+            if witnesses.len() < need {
+                continue;
+            }
+            // Prefer a `(k + 1)`-tuple where all pairs are already distinct in `neq_facts`,
+            // falling back to the first `(k + 1)`-tuple with no pair equated in `eq_facts`.
+            fn find_tuple(
+                state: &ProofState<'_>,
+                witnesses: &[(String, String, String)],
+                t: &str,
+                need: usize,
+                require_all_neq: bool,
+                start: usize,
+                picked: &mut Vec<usize>,
+            ) -> bool {
+                if picked.len() == need {
+                    let key_names: Vec<String> =
+                        picked.iter().map(|&idx| witnesses[idx].0.clone()).collect();
+                    return !state.branched_at_most.contains(&(t.to_owned(), key_names));
+                }
+                for idx in start..witnesses.len() {
+                    let ok = picked.iter().all(|&p| {
+                        let pair = (witnesses[p].0.clone(), witnesses[idx].0.clone());
+                        !state.eq_facts.contains_key(&pair)
+                            && (!require_all_neq || state.neq_facts.contains_key(&pair))
+                    });
+                    if ok {
+                        picked.push(idx);
+                        if find_tuple(state, witnesses, t, need, require_all_neq, idx + 1, picked) {
+                            return true;
+                        }
+                        picked.pop();
+                    }
+                }
+                false
+            }
+            let mut picked = Vec::with_capacity(need);
+            let found = find_tuple(self, &witnesses, t, need, true, 0, &mut picked)
+                || find_tuple(self, &witnesses, t, need, false, 0, &mut picked);
+            if !found {
+                continue;
+            }
+            let tuple_names: Vec<String> =
+                picked.iter().map(|&idx| witnesses[idx].0.clone()).collect();
+            let branch_key = (t.clone(), tuple_names.clone());
+            let hpig = self.fresh_hyp("hpig");
+            let mut app_args = Vec::with_capacity(3 * need);
+            for &idx in &picked {
+                app_args.push(witnesses[idx].0.clone());
+            }
+            for &idx in &picked {
+                app_args.push(format!("({})", witnesses[idx].1));
+                app_args.push(format!("({})", witnesses[idx].2));
+            }
+            let pairs_count = need * (need - 1) / 2;
+            let mut branch_names = Vec::with_capacity(pairs_count);
+            for _ in 0..pairs_count {
+                branch_names.push(self.fresh_hyp("heq"));
+            }
+            let mut sub_proofs = Vec::with_capacity(pairs_count);
+            let mut b_idx = 0usize;
+            for a in 0..need {
+                for b in (a + 1)..need {
+                    let u = &witnesses[picked[a]].0;
+                    let v = &witnesses[picked[b]].0;
+                    let heq = &branch_names[b_idx];
+                    b_idx += 1;
+                    if let Some(hneq) = self.neq_facts.get(&(u.clone(), v.clone())) {
+                        sub_proofs.push(vec![BranchStep::Line(format!(
+                            "exact ({hneq}) ({heq})"
+                        ))]);
+                    } else {
+                        let mut child = self.clone();
+                        child.branched_at_most.insert(branch_key.clone());
+                        child.steps_used += 2;
+                        child.add_eq_fact(u.clone(), v.clone(), heq.clone());
+                        sub_proofs.push(child.refute(depth + 1)?);
+                    }
+                }
+            }
+            prefix_steps.push(BranchStep::Line(format!(
+                "have {hpig} := {h} {}",
+                app_args.join(" ")
+            )));
+            prefix_steps.push(BranchStep::CaseSplit {
+                header: format!("rcases {hpig} with {}", branch_names.join(" | ")),
+                branches: sub_proofs,
+            });
+            return Some(prefix_steps);
+        }
+
+        // 4. Enumerated concrete `DataRange::OneOf(lits)` (`lits.len() >= 2`) case-split.
+        let bounds_snapshot: Vec<(String, Vec<(DataRange, String)>)> = self
+            .data_bounds
+            .iter()
+            .map(|(v, bs)| (v.clone(), bs.clone()))
+            .collect();
+        for (var, bs) in &bounds_snapshot {
+            let sort = self
+                .data_var_sorts
+                .get(var)
+                .copied()
+                .unwrap_or(DataSort::Int);
+            for (dr, hb) in bs {
+                if let DataRange::OneOf(lits) = dr
+                    && lits.len() >= 2
+                {
+                    let branch_key = (var.clone(), hb.clone());
+                    if self.branched_data_one_of.contains(&branch_key) {
+                        continue;
+                    }
+                    let mut parsed_vals = Vec::with_capacity(lits.len());
+                    let mut all_ok = true;
+                    for l in lits {
+                        if let Some(v) = parse_literal_for_sort(l, sort) {
+                            parsed_vals.push(v);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if !all_ok {
+                        continue;
+                    }
+                    let mut branch_names = Vec::with_capacity(parsed_vals.len());
+                    for _ in &parsed_vals {
+                        branch_names.push(self.fresh_hyp("hdeq"));
+                    }
+                    let mut sub_proofs = Vec::with_capacity(parsed_vals.len());
+                    for (lit_val, bn) in parsed_vals.into_iter().zip(&branch_names) {
+                        let mut child = self.clone();
+                        child.branched_data_one_of.insert(branch_key.clone());
+                        child.steps_used += 1;
+                        child
+                            .data_eqs
+                            .insert((DataVal::Var(var.clone()), lit_val.clone()), bn.clone());
+                        child
+                            .data_eqs
+                            .insert((lit_val, DataVal::Var(var.clone())), format!("({bn}).symm"));
+                        sub_proofs.push(child.refute(depth + 1)?);
+                    }
+                    prefix_steps.push(BranchStep::CaseSplit {
+                        header: format!("rcases {hb} with {}", branch_names.join(" | ")),
+                        branches: sub_proofs,
+                    });
+                    return Some(prefix_steps);
+                }
             }
         }
 
@@ -2291,6 +3509,7 @@ type LoadedAxiomState = (Vec<ReplayAxiom>, Vec<(usize, String)>, ProofStateSeed)
 /// Compile selected source axioms into replayable rules + initial ground facts.
 fn load_axioms_into_state(
     interner: &Interner,
+    data_sorts: &DataSortMap,
     axioms: &[(usize, &Axiom)],
 ) -> Option<LoadedAxiomState> {
     let mut rendered_params = Vec::with_capacity(axioms.len());
@@ -2298,7 +3517,7 @@ fn load_axioms_into_state(
     let mut seed = ProofStateSeed::default();
 
     for &(ax_idx, ax) in axioms {
-        let prop = render_axiom_exact(interner, ax)?;
+        let prop = render_axiom_exact(interner, data_sorts, ax)?;
         let ax_name = format!("ax_{ax_idx}");
         rendered_params.push((ax_idx, prop));
 
@@ -2492,16 +3711,18 @@ fn load_axioms_into_state(
                 });
             }
             Axiom::DataPropertyAssertion(dp, a, lit) => {
-                let n = parse_int_literal(lit)?;
+                let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+                let val = parse_literal_for_sort(lit, sort)?;
                 seed.data_facts
-                    .push((*dp, ind_ident(interner, *a), DataVal::Lit(n), ax_name));
+                    .push((*dp, ind_ident(interner, *a), val, ax_name));
             }
             Axiom::NegativeDataPropertyAssertion(dp, a, lit) => {
-                let n = parse_int_literal(lit)?;
+                let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
+                let val = parse_literal_for_sort(lit, sort)?;
                 replay.push(ReplayAxiom::NegData {
                     dp: *dp,
                     a: ind_ident(interner, *a),
-                    val: n,
+                    val,
                     expr: ax_name,
                 });
             }
@@ -2550,6 +3771,7 @@ struct ProofStateSeed {
 
 fn emit_lean_theorem(
     interner: &Interner,
+    data_sorts: &DataSortMap,
     theorem_name: &str,
     vocab: &UsedVocab,
     axiom_params: &[(usize, String)],
@@ -2572,7 +3794,13 @@ fn emit_lean_theorem(
         let _ = writeln!(out, "    ({} : Dom → Dom → Prop)", r_ident(interner, r));
     }
     for &dp in &vocab.data_props {
-        let _ = writeln!(out, "    ({} : Dom → Int → Prop)", dp_ident(interner, dp));
+        let sort = data_sorts.get(&dp).copied().unwrap_or(DataSort::Int);
+        let _ = writeln!(
+            out,
+            "    ({} : Dom → {} → Prop)",
+            dp_ident(interner, dp),
+            sort.lean_type()
+        );
     }
     for &i in &vocab.individuals {
         let _ = writeln!(out, "    ({} : Dom)", ind_ident(interner, i));
@@ -2589,13 +3817,15 @@ fn emit_lean_theorem(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_replay_for_axioms(
     interner: &Interner,
     selected: &[(usize, &Axiom)],
+    extra_concepts: &[&Concept],
     extra_vocab: impl FnOnce(&mut UsedVocab),
+    build_goal: impl FnOnce(&DataSortMap) -> Option<String>,
     seed_goal: impl FnOnce(&mut ProofState<'_>),
     theorem_name: &str,
-    goal_type: &str,
     preamble: &[String],
 ) -> Option<String> {
     let mut vocab = UsedVocab::new();
@@ -2604,9 +3834,12 @@ fn run_replay_for_axioms(
     }
     extra_vocab(&mut vocab);
 
-    let (replay, axiom_params, seed) = load_axioms_into_state(interner, selected)?;
+    let data_sorts = infer_data_sorts(selected, extra_concepts, &vocab)?;
+    let goal_type = build_goal(&data_sorts)?;
+    let (replay, axiom_params, seed) = load_axioms_into_state(interner, &data_sorts, selected)?;
     let mut state = ProofState {
         interner,
+        data_sorts: &data_sorts,
         axioms: &replay,
         active_terms: BTreeSet::new(),
         class_facts: FxMap::default(),
@@ -2614,9 +3847,12 @@ fn run_replay_for_axioms(
         eq_facts: BTreeMap::new(),
         neq_facts: BTreeMap::new(),
         data_facts: BTreeMap::new(),
+        data_var_sorts: BTreeMap::new(),
         data_bounds: BTreeMap::new(),
         data_eqs: BTreeMap::new(),
         expanded_class: FxSet::default(),
+        branched_at_most: BTreeSet::new(),
+        branched_data_one_of: BTreeSet::new(),
         next_id: 0,
         witness_count: 0,
         steps_used: 0,
@@ -2645,10 +3881,11 @@ fn run_replay_for_axioms(
     let body = state.refute(0)?;
     Some(emit_lean_theorem(
         interner,
+        &data_sorts,
         theorem_name,
         &vocab,
         &axiom_params,
-        goal_type,
+        &goal_type,
         preamble,
         &body,
     ))
@@ -2680,18 +3917,21 @@ pub fn export_verified_inconsistency_lean4(
     run_replay_for_axioms(
         ontology.interner(),
         &selected,
+        &[],
         |_| {},
+        |_| Some("False".to_owned()),
         |_| {},
         theorem_name,
-        "False",
         &[],
     )
 }
 
 /// Export a **zero-`sorry`, zero-custom-`axiom` kernel-replayed Lean 4** proof
 /// of an arbitrary OWL 2 DL subsumption `sub ⊑ sup` (including disjunctions,
-/// existentials, universals, role chains, functional roles, nominals, and
-/// integer datatype facet contradictions).
+/// existentials, universals, role chains, functional roles, qualified
+/// cardinalities `AtMost(k)` / `AtLeast(k)`, nominals, and concrete
+/// `xsd:integer`, `xsd:decimal`, `xsd:boolean`, and `xsd:string` datatype
+/// refutations).
 #[must_use]
 pub fn export_verified_subsumption_lean4(
     ontology: &Ontology,
@@ -2701,8 +3941,6 @@ pub fn export_verified_subsumption_lean4(
     theorem_name: &str,
 ) -> Option<String> {
     let interner = ontology.interner();
-    let sub_prop = render_concept_exact(interner, sub, "x0", 0)?;
-    let sup_prop = render_concept_exact(interner, sup, "x0", 0)?;
     let all = ontology.axioms_slice();
     let selected: Vec<(usize, &Axiom)> = match subset_axioms {
         Some(ids) => ids
@@ -2715,7 +3953,6 @@ pub fn export_verified_subsumption_lean4(
         None => all.iter().enumerate().collect(),
     };
 
-    let goal_type = format!("∀ x0 : Dom, {sub_prop} → {sup_prop}");
     let preamble = vec![
         "intro x0 h_sub".to_owned(),
         "apply Classical.byContradiction".to_owned(),
@@ -2725,9 +3962,15 @@ pub fn export_verified_subsumption_lean4(
     run_replay_for_axioms(
         interner,
         &selected,
+        &[sub, sup],
         |vocab| {
             vocab.visit_concept(sub);
             vocab.visit_concept(sup);
+        },
+        |data_sorts| {
+            let sub_prop = render_concept_exact(interner, data_sorts, sub, "x0", 0)?;
+            let sup_prop = render_concept_exact(interner, data_sorts, sup, "x0", 0)?;
+            Some(format!("∀ x0 : Dom, {sub_prop} → {sup_prop}"))
         },
         |state| {
             state.add_class_fact("x0".to_owned(), sub.clone(), "h_sub".to_owned());
@@ -2738,7 +3981,6 @@ pub fn export_verified_subsumption_lean4(
             );
         },
         theorem_name,
-        &goal_type,
         &preamble,
     )
 }
@@ -2755,7 +3997,6 @@ pub fn export_verified_class_assertion_lean4(
 ) -> Option<String> {
     let interner = ontology.interner();
     let ind_s = ind_ident(interner, ind);
-    let goal_type = render_concept_exact(interner, concept, &ind_s, 0)?;
     let all = ontology.axioms_slice();
     let selected: Vec<(usize, &Axiom)> = match subset_axioms {
         Some(ids) => ids
@@ -2772,13 +4013,16 @@ pub fn export_verified_class_assertion_lean4(
         "intro h_not_goal".to_owned(),
     ];
 
+    let ind_s_for_goal = ind_s.clone();
     run_replay_for_axioms(
         interner,
         &selected,
+        &[concept],
         |vocab| {
             vocab.individuals.insert(ind);
             vocab.visit_concept(concept);
         },
+        |data_sorts| render_concept_exact(interner, data_sorts, concept, &ind_s_for_goal, 0),
         |state| {
             state.add_class_fact(
                 ind_s,
@@ -2787,7 +4031,6 @@ pub fn export_verified_class_assertion_lean4(
             );
         },
         theorem_name,
-        &goal_type,
         &preamble,
     )
 }

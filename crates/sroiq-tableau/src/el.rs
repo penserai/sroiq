@@ -841,13 +841,18 @@ fn normalize_subclass<F>(
 
 // ---------------------------------------------------------------- saturation
 
-/// Completion rows start sparse but can become extremely dense after
-/// structural normalization. `IndexSet` is ideal for the usual short EL row,
-/// yet its hash table and insertion-order vector are prohibitively expensive
-/// for hundreds of millions of memberships. Promote only when a plain bitmap
-/// is smaller than the sparse representation's conservative payload estimate.
+/// Three-tier completion row representation:
+/// - `Inline`: stack-inline `SmallVec<[ConceptName; 12]>` for typical short
+///   EL/SHIF rows (zero heap allocations, zero hashing, L1-resident scan).
+/// - `Sparse`: `FxSet` (`IndexSet`) for medium rows before dense bitset payoff.
+/// - `Dense`: plain `Vec<u64>` bitmap for large rows (`O(1)` 1-instruction
+///   bit test in `contains()`).
 #[derive(Clone, Debug)]
 enum SubsumerSet {
+    Inline {
+        values: SmallVec<[ConceptName; 12]>,
+        dense_word_count: usize,
+    },
     Sparse {
         values: FxSet<ConceptName>,
         // Covers both the initial universe and every inserted raw ID. Keep
@@ -862,23 +867,26 @@ enum SubsumerSet {
 
 impl Default for SubsumerSet {
     fn default() -> Self {
-        Self::Sparse {
-            values: FxSet::default(),
+        Self::Inline {
+            values: SmallVec::new(),
             dense_word_count: 0,
         }
     }
 }
 
 impl SubsumerSet {
+    const INLINE_CAP: usize = 12;
+
     fn with_universe(concept_count: usize) -> Self {
-        Self::Sparse {
-            values: FxSet::default(),
+        Self::Inline {
+            values: SmallVec::new(),
             dense_word_count: concept_count.div_ceil(64),
         }
     }
 
     fn len(&self) -> usize {
         match self {
+            Self::Inline { values, .. } => values.len(),
             Self::Sparse { values, .. } => values.len(),
             Self::Dense { len, .. } => *len,
         }
@@ -886,13 +894,16 @@ impl SubsumerSet {
 
     fn storage_counts(&self) -> (usize, usize) {
         match self {
+            Self::Inline { values, .. } => (values.len(), 0),
             Self::Sparse { values, .. } => (values.len(), 0),
             Self::Dense { words, .. } => (0, words.len()),
         }
     }
 
+    #[inline]
     fn contains(&self, value: &ConceptName) -> bool {
         match self {
+            Self::Inline { values, .. } => values.contains(value),
             Self::Sparse { values, .. } => values.contains(value),
             Self::Dense { words, .. } => {
                 let raw = value.as_u32() as usize;
@@ -905,6 +916,32 @@ impl SubsumerSet {
 
     fn insert(&mut self, value: ConceptName) -> bool {
         match self {
+            Self::Inline {
+                values,
+                dense_word_count,
+            } => {
+                if values.contains(&value) {
+                    return false;
+                }
+                *dense_word_count = (*dense_word_count).max(value.as_u32() as usize / 64 + 1);
+                if values.len() < Self::INLINE_CAP {
+                    values.push(value);
+                    return true;
+                }
+                let mut set = FxSet::default();
+                set.reserve(Self::INLINE_CAP * 2);
+                for v in values.iter().copied() {
+                    set.insert(v);
+                }
+                set.insert(value);
+                let wc = *dense_word_count;
+                *self = Self::Sparse {
+                    values: set,
+                    dense_word_count: wc,
+                };
+                self.maybe_promote();
+                true
+            }
             Self::Sparse {
                 values,
                 dense_word_count,
@@ -940,11 +977,14 @@ impl SubsumerSet {
         else {
             return;
         };
-        if values.len() < 256 {
-            return;
-        }
         let word_count = *dense_word_count;
-        if word_count > values.len().saturating_mul(2) {
+        // Promote early (at 64 entries) for moderate universes (≤ 32k concepts,
+        // ≤ 4 KiB/row) where `contains()` bit-testing dominates SHIF completion
+        // (e.g., `ore_ont_9724`); keep the tighter 2× payload guard for huge
+        // universes so memory stays bounded.
+        let promote = (values.len() >= 64 && word_count <= 512)
+            || (values.len() >= 256 && word_count <= values.len().saturating_mul(2));
+        if !promote {
             return;
         }
         let mut words = vec![0u64; word_count];
@@ -958,6 +998,7 @@ impl SubsumerSet {
 
     fn iter(&self) -> SubsumerIter<'_> {
         match self {
+            Self::Inline { values, .. } => SubsumerIter::Inline(values.iter().copied()),
             Self::Sparse { values, .. } => SubsumerIter::Sparse(values.iter().copied()),
             Self::Dense { words, .. } => SubsumerIter::Dense(DenseSubsumerIter {
                 words,
@@ -969,6 +1010,7 @@ impl SubsumerSet {
 
     fn into_fx_set(self) -> FxSet<ConceptName> {
         match self {
+            Self::Inline { values, .. } => values.into_iter().collect(),
             Self::Sparse { values, .. } => values,
             dense => dense.iter().collect(),
         }
@@ -1029,6 +1071,7 @@ impl FromIterator<ConceptName> for SubsumerSet {
 }
 
 enum SubsumerIter<'a> {
+    Inline(Copied<std::slice::Iter<'a, ConceptName>>),
     Sparse(Copied<indexmap::set::Iter<'a, ConceptName>>),
     Dense(DenseSubsumerIter<'a>),
 }
@@ -1038,6 +1081,7 @@ impl Iterator for SubsumerIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            Self::Inline(iter) => iter.next(),
             Self::Sparse(iter) => iter.next(),
             Self::Dense(iter) => iter.next(),
         }
@@ -2820,13 +2864,12 @@ impl ElClassifier {
         // reflexive-transitive closure is precomputed (no per-call BFS
         // or Vec); index-by-position keeps the borrow off across the
         // `fire_*` calls (the closure map never changes mid-saturate).
-        let closure_len = self.role_super_closure.get(&role).map_or(1, Vec::len);
+        let supers: SmallVec<[RoleName; 4]> = match self.role_super_closure.get(&role) {
+            Some(v) => v.iter().copied().collect(),
+            None => smallvec::smallvec![role],
+        };
         let mut any_inserted = false;
-        for ri in 0..closure_len {
-            let r = match self.role_super_closure.get(&role) {
-                Some(v) => v[ri],
-                None => role,
-            };
+        for r in supers {
             let inserted = self.r.entry((r, x)).or_default().insert(b);
             if inserted {
                 any_inserted = true;

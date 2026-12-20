@@ -35,8 +35,11 @@ if echo "$AUDIT_OUT" | grep -qE 'sorryAx|error:|warning:'; then
   exit 1
 fi
 
-# Verify every line only mentions allowed standard Lean 4 axioms
-DISALLOWED=$(echo "$AUDIT_OUT" | grep "depends on axioms:" | \
+# Verify every printed axiom list only mentions allowed standard Lean 4 axioms
+# (joining wrapped multi-line `[propext,\n Classical.choice,\n Quot.sound]` lists).
+DISALLOWED=$(echo "$AUDIT_OUT" | \
+  awk '/^'\''/ { if (buf != "") print buf; buf = $0; next } { buf = buf " " $0 } END { if (buf != "") print buf }' | \
+  grep "depends on axioms:" | \
   sed -E 's/.*depends on axioms: \[([^]]*)\].*/\1/' | tr ',' '\n' | tr -d ' ' | \
   grep -v '^$' | grep -vE '^(propext|Classical\.choice|Quot\.sound)$' || true)
 if [[ -n "$DISALLOWED" ]]; then

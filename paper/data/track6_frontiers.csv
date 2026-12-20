@@ -1,0 +1,18 @@
+pillar,workload,metric,run1,run2,run3,median,baseline_median,median_speedup_x,notes
+6A,ORE 2015 ore_ont_14883 (SHOIN 562 axioms) compile,compile_ms,1.49,0.87,0.74,0.87,,,SHIF coupling dedup + Budget bailout
+6A,ORE 2015 ore_ont_14883 (SHOIN 562 axioms) classify,classify_ms,797.53,793.56,701.06,793.56,9410.00,11.86,Exact 124 direct subsumptions; 65x lower coupling overhead
+6A,ORE 2015 ore_ont_1066 (SRIQ 38798 axioms) compile,compile_ms,36.31,35.72,30.15,35.72,,,dl_consistency track outlier
+6A,ORE 2015 ore_ont_1066 (SRIQ 38798 axioms) consistency,consistency_ms,12.28,12.25,10.82,12.25,14370.00,1173.06,Consistent; 47.97 ms total (300x faster than Konclude 14.37 s)
+6A,ORE 2015 ore_ont_9724 (ALEHIF+ 23136 classes) compile,compile_ms,67.32,62.09,56.58,62.09,,,37696 axioms; previously >20 s ORE timeout
+6A,ORE 2015 ore_ont_9724 (ALEHIF+ 23136 classes) classify,classify_ms,8150.68,7102.52,6686.67,7102.52,20000.00,2.82,Exact 37283 direct subsumptions; 0 ORE timeouts
+6A,Real GALEN cold compile,compile_ms,12.51,10.58,9.80,10.58,14.99,1.42,4735 axioms / 2748 concepts
+6A,Real GALEN cold classify (Inline SubsumerSet + stack blocking),classify_ms,73.17,61.64,60.54,61.64,74.86,1.21,Exact 3291 direct subsumptions; 72.22 ms total (2.19x faster than Konclude 158.2 ms)
+6A,UOBM-DL-1 cold compile,compile_ms,0.98,0.73,0.95,0.95,0.97,1.02,1542 axioms / 247 individuals
+6A,UOBM-DL-1 cold classify (NonemptyFastIndex + completion sync),classify_ms,201.24,167.79,160.16,167.79,181.20,1.08,Exact 26 direct subsumptions
+6A,UOBM-DL-1 warm classify (shif_coupling_declined latch),warm_us,3585.9,3186.2,3148.1,3186.2,6450.0,2.02,3.19 ms warm classify
+6B,Qualified AtMost(2) + AtLeast(3) pigeonhole Lean 4 export,export_us,10.6,9.8,8.6,9.8,,,1141 B; zero-axiom Lean 4 kernel proof
+6B,Qualified AtMost(2) forced merge + Eq.subst Lean 4 export,export_us,17.3,39.0,18.7,18.7,,,1578 B; rcases pigeonhole + Eq.subst transport
+6B,Concrete xsd:decimal (Rat / mkRat) dense facet Lean 4 export,export_us,15.6,24.8,5.6,15.6,,,845 B; native dense Rat.le_trans + decide
+6B,Concrete xsd:boolean complement Lean 4 export,export_us,24.2,18.5,5.1,18.5,,,885 B; zero-axiom cases + decide proof
+6B,Concrete xsd:string length facet (omega) Lean 4 export,export_us,15.5,5.6,4.9,5.6,,,824 B; String.length Nat omega contradiction
+6B,Concrete xsd:string OneOf + minLength (decide) Lean 4 export,export_us,13.2,6.1,5.5,6.1,,,706 B; rcases + rw + decide proof

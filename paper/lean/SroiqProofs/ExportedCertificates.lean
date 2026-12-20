@@ -212,3 +212,192 @@ theorem func_data_int_clash
   have hdeq_0 : (42 : Int) = (99 : Int) := (ax_0) ind_p5_0 (42 : Int) (99 : Int) (ax_1) (ax_2)
   omega
 end SroiqKernel_func_data_int_clash
+
+
+-- Track 6B Verbatim Exported Kernel-Replayed Certificates (`AtMost(k)`, `Rat`, `Bool`, `String`)
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_at_most_2_pigeonhole
+theorem at_most_2_pigeonhole
+    (Dom : Type)
+    (C_Item_0 : Dom → Prop)
+    (R_hasItem_0 : Dom → Dom → Prop)
+    (ind_box_0 : Dom)
+    (ax_0 : (∃ y0_0 y0_1 y0_2 : Dom, (R_hasItem_0 ind_box_0 y0_0) ∧ (C_Item_0 y0_0) ∧ (R_hasItem_0 ind_box_0 y0_1) ∧ (C_Item_0 y0_1) ∧ (R_hasItem_0 ind_box_0 y0_2) ∧ (C_Item_0 y0_2) ∧ (y0_0 ≠ y0_1) ∧ (y0_0 ≠ y0_2) ∧ (y0_1 ≠ y0_2)))
+    (ax_1 : (∀ y0_0 y0_1 y0_2 : Dom, (R_hasItem_0 ind_box_0 y0_0) → (C_Item_0 y0_0) → (R_hasItem_0 ind_box_0 y0_1) → (C_Item_0 y0_1) → (R_hasItem_0 ind_box_0 y0_2) → (C_Item_0 y0_2) → ((y0_0 = y0_1) ∨ (y0_0 = y0_2) ∨ (y0_1 = y0_2))))
+    : False := by
+  rcases ax_0 with ⟨w_0, w_1, w_2, hr_3, hf_4, hr_5, hf_6, hr_7, hf_8, hne_9, hne_10, hne_11⟩
+  have hpig_12 := ax_1 w_0 w_1 w_2 (hr_3) (hf_4) (hr_5) (hf_6) (hr_7) (hf_8)
+  rcases hpig_12 with heq_13 | heq_14 | heq_15
+  ·
+    exact (hne_9) (heq_13)
+  ·
+    exact (hne_10) (heq_14)
+  ·
+    exact (hne_11) (heq_15)
+end SroiqKernel_at_most_2_pigeonhole
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_at_most_2_forced_merge_z
+theorem at_most_2_forced_merge_z
+    (Dom : Type)
+    (C_Slot_0 : Dom → Prop)
+    (C_Gold_1 : Dom → Prop)
+    (C_Valuable_2 : Dom → Prop)
+    (R_holds_0 : Dom → Dom → Prop)
+    (ind_bag_0 : Dom)
+    (ind_s1_1 : Dom)
+    (ind_s2_2 : Dom)
+    (ind_s3_3 : Dom)
+    (ax_0 : (∀ y0_0 y0_1 y0_2 : Dom, (R_holds_0 ind_bag_0 y0_0) → (C_Slot_0 y0_0) → (R_holds_0 ind_bag_0 y0_1) → (C_Slot_0 y0_1) → (R_holds_0 ind_bag_0 y0_2) → (C_Slot_0 y0_2) → ((y0_0 = y0_1) ∨ (y0_0 = y0_2) ∨ (y0_1 = y0_2))))
+    (ax_1 : (R_holds_0 ind_bag_0 ind_s1_1))
+    (ax_2 : (C_Slot_0 ind_s1_1))
+    (ax_3 : (R_holds_0 ind_bag_0 ind_s2_2))
+    (ax_4 : (C_Slot_0 ind_s2_2))
+    (ax_5 : (R_holds_0 ind_bag_0 ind_s3_3))
+    (ax_6 : (C_Slot_0 ind_s3_3))
+    (ax_7 : (ind_s1_1 ≠ ind_s2_2))
+    (ax_8 : (ind_s1_1 ≠ ind_s3_3))
+    (ax_9 : (C_Gold_1 ind_s2_2))
+    (ax_10 : ∀ x : Dom, (C_Gold_1 x) → (C_Valuable_2 x))
+    : (C_Valuable_2 ind_s3_3) := by
+  apply Classical.byContradiction
+  intro h_not_goal
+  have h_0 := (ax_10) ind_s2_2 (ax_9)
+  have h_1 : ¬ (C_Gold_1 ind_s3_3) := fun hc => (h_not_goal) ((ax_10) ind_s3_3 hc)
+  have hpig_2 := ax_0 ind_s1_1 ind_s2_2 ind_s3_3 (ax_1) (ax_2) (ax_3) (ax_4) (ax_5) (ax_6)
+  rcases hpig_2 with heq_3 | heq_4 | heq_5
+  ·
+    exact (ax_7) (heq_3)
+  ·
+    exact (ax_8) (heq_4)
+  ·
+    have h_6 := Eq.subst (motive := fun _t => (C_Gold_1 _t)) (heq_5) (ax_9)
+    exact (h_1) (h_6)
+end SroiqKernel_at_most_2_forced_merge_z
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_decimal_facet_rat_clash
+theorem decimal_facet_rat_clash
+    (Dom : Type)
+    (C_Premium_0 : Dom → Prop)
+    (C_Budget_1 : Dom → Prop)
+    (D_price_0 : Dom → Rat → Prop)
+    (ind_sku1_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_Premium_0 x) → (∃ v0 : Rat, (D_price_0 x v0) ∧ ((mkRat (11) (4)) ≤ v0)))
+    (ax_1 : ∀ x : Dom, (C_Budget_1 x) → (∀ v0 : Rat, (D_price_0 x v0) → (v0 ≤ (mkRat (5) (2)))))
+    (ax_2 : (C_Premium_0 ind_sku1_0))
+    (ax_3 : (C_Budget_1 ind_sku1_0))
+    : False := by
+  have h_0 := (ax_0) ind_sku1_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_sku1_0 (ax_3)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  exact absurd (Rat.le_trans (hdr_3) (hdr_5)) (by decide)
+end SroiqKernel_decimal_facet_rat_clash
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_decimal_strict_boundary_clash
+theorem decimal_strict_boundary_clash
+    (Dom : Type)
+    (C_AtLeastHalf_0 : Dom → Prop)
+    (C_BelowHalf_1 : Dom → Prop)
+    (D_rate_0 : Dom → Rat → Prop)
+    (ind_item_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_AtLeastHalf_0 x) → (∃ v0 : Rat, (D_rate_0 x v0) ∧ ((mkRat (3) (2)) ≤ v0)))
+    (ax_1 : ∀ x : Dom, (C_BelowHalf_1 x) → (∀ v0 : Rat, (D_rate_0 x v0) → (v0 < (mkRat (3) (2)))))
+    (ax_2 : (C_AtLeastHalf_0 ind_item_0))
+    (ax_3 : (C_BelowHalf_1 ind_item_0))
+    : False := by
+  have h_0 := (ax_0) ind_item_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_item_0 (ax_3)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  exact Rat.not_le.mpr (hdr_5) (hdr_3)
+end SroiqKernel_decimal_strict_boundary_clash
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_func_data_decimal_clash
+theorem func_data_decimal_clash
+    (Dom : Type)
+    (D_weight_0 : Dom → Rat → Prop)
+    (ind_pkg_0 : Dom)
+    (ax_0 : ∀ (x : Dom) (v1 v2 : Rat), (D_weight_0 x v1) → (D_weight_0 x v2) → v1 = v2)
+    (ax_1 : (D_weight_0 ind_pkg_0 (mkRat (5) (4))))
+    (ax_2 : (D_weight_0 ind_pkg_0 (mkRat (3) (2))))
+    : False := by
+  have hdeq_0 : (mkRat (5) (4)) = (mkRat (3) (2)) := (ax_0) ind_pkg_0 (mkRat (5) (4)) (mkRat (3) (2)) (ax_1) (ax_2)
+  exact absurd (hdeq_0) (by decide)
+end SroiqKernel_func_data_decimal_clash
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_boolean_complement_clash
+theorem boolean_complement_clash
+    (Dom : Type)
+    (C_Enabled_0 : Dom → Prop)
+    (C_Disabled_1 : Dom → Prop)
+    (D_active_0 : Dom → Bool → Prop)
+    (ind_dev1_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_Enabled_0 x) → (∃ v0 : Bool, (D_active_0 x v0) ∧ (v0 = true)))
+    (ax_1 : ∀ x : Dom, (C_Disabled_1 x) → (∀ v0 : Bool, (D_active_0 x v0) → (¬ (v0 = true))))
+    (ax_2 : (C_Enabled_0 ind_dev1_0))
+    (ax_3 : (C_Disabled_1 ind_dev1_0))
+    : False := by
+  have h_0 := (ax_0) ind_dev1_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_dev1_0 (ax_3)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  cases dv_1 with | false => exact absurd (hdr_3) (by decide) | true => exact absurd (hdr_5) (by decide)
+end SroiqKernel_boolean_complement_clash
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_string_length_omega_clash
+theorem string_length_omega_clash
+    (Dom : Type)
+    (C_LongCode_0 : Dom → Prop)
+    (C_ShortCode_1 : Dom → Prop)
+    (D_code_0 : Dom → String → Prop)
+    (ind_rec1_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_LongCode_0 x) → (∃ v0 : String, (D_code_0 x v0) ∧ ((5 : Nat) ≤ (v0).length)))
+    (ax_1 : ∀ x : Dom, (C_ShortCode_1 x) → (∀ v0 : String, (D_code_0 x v0) → ((v0).length ≤ (3 : Nat))))
+    (ax_2 : (C_LongCode_0 ind_rec1_0))
+    (ax_3 : (C_ShortCode_1 ind_rec1_0))
+    : False := by
+  have h_0 := (ax_0) ind_rec1_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_rec1_0 (ax_3)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  omega
+end SroiqKernel_string_length_omega_clash
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_string_oneof_length_clash
+theorem string_oneof_length_clash
+    (Dom : Type)
+    (D_tag_0 : Dom → String → Prop)
+    (ind_doc1_0 : Dom)
+    (ax_0 : (∃ v0 : String, (D_tag_0 ind_doc1_0 v0) ∧ ((v0 = "ok") ∨ (v0 = "no"))))
+    (ax_1 : (∀ v0 : String, (D_tag_0 ind_doc1_0 v0) → ((5 : Nat) ≤ (v0).length)))
+    : False := by
+  rcases ax_0 with ⟨dv_0, hd_1, hdr_2⟩
+  have hdr_3 := ax_1 dv_0 (hd_1)
+  rcases hdr_2 with hdeq_4 | hdeq_5
+  ·
+    rw [hdeq_4] at hdr_3; exact absurd (hdr_3) (by decide)
+  ·
+    rw [hdeq_5] at hdr_3; exact absurd (hdr_3) (by decide)
+end SroiqKernel_string_oneof_length_clash
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_func_data_string_clash
+theorem func_data_string_clash
+    (Dom : Type)
+    (D_sku_0 : Dom → String → Prop)
+    (ind_e1_0 : Dom)
+    (ax_0 : ∀ (x : Dom) (v1 v2 : String), (D_sku_0 x v1) → (D_sku_0 x v2) → v1 = v2)
+    (ax_1 : (D_sku_0 ind_e1_0 "alpha"))
+    (ax_2 : (D_sku_0 ind_e1_0 "beta"))
+    : False := by
+  have hdeq_0 : "alpha" = "beta" := (ax_0) ind_e1_0 "alpha" "beta" (ax_1) (ax_2)
+  exact absurd (hdeq_0) (by decide)
+end SroiqKernel_func_data_string_clash

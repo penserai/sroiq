@@ -218,3 +218,362 @@ fn kernel_replayed_lean4_covers_disjunction_modal_rbox_equality_and_datatypes() 
         std::fs::write(path, dumped).expect("write dumped Lean 4 certificates");
     }
 }
+
+#[test]
+fn kernel_replayed_lean4_covers_atmost_k_and_non_integer_datatypes() {
+    let mut dumped = String::new();
+
+    // 1. Pigeonhole inconsistency: `AtLeast(3, r, C) ⊓ AtMost(2, r, C)`
+    let mut ont_pig = Ontology::new();
+    let c_cls = ont_pig.interner_mut().intern_concept("http://ex.org/Item");
+    let r = ont_pig.interner_mut().intern_role("http://ex.org/hasItem");
+    let box_ind = ont_pig
+        .interner_mut()
+        .intern_individual("http://ex.org/box");
+    ont_pig.add_axiom(Axiom::ClassAssertion(
+        Concept::at_least(3, Role::Atomic(r), Concept::named(c_cls)),
+        box_ind,
+    ));
+    ont_pig.add_axiom(Axiom::ClassAssertion(
+        Concept::at_most(2, Role::Atomic(r), Concept::named(c_cls)),
+        box_ind,
+    ));
+    let cert_pig = export_verified_inconsistency_lean4(&ont_pig, None, "at_most_2_pigeonhole")
+        .expect("AtMost(2) pigeonhole cert must replay");
+    assert_clean_kernel_lean(&cert_pig, "at_most_2_pigeonhole");
+    dumped.push_str(&cert_pig);
+    dumped.push_str("\n#print axioms SroiqKernel_at_most_2_pigeonhole.at_most_2_pigeonhole\n\n");
+
+    // 2. Qualified `AtMost(2)` forced equality merge + `Eq.subst` class assertion entailment.
+    let mut ont_m2 = Ontology::new();
+    let x_c = ont_m2.interner_mut().intern_concept("http://ex.org/Slot");
+    let y_c = ont_m2.interner_mut().intern_concept("http://ex.org/Gold");
+    let z_c = ont_m2.interner_mut().intern_concept("http://ex.org/Valuable");
+    let rel = ont_m2.interner_mut().intern_role("http://ex.org/holds");
+    let u = ont_m2.interner_mut().intern_individual("http://ex.org/bag");
+    let v1 = ont_m2.interner_mut().intern_individual("http://ex.org/s1");
+    let v2 = ont_m2.interner_mut().intern_individual("http://ex.org/s2");
+    let v3 = ont_m2.interner_mut().intern_individual("http://ex.org/s3");
+    ont_m2.add_axiom(Axiom::ClassAssertion(
+        Concept::at_most(2, Role::Atomic(rel), Concept::named(x_c)),
+        u,
+    ));
+    for v in [v1, v2, v3] {
+        ont_m2.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(rel), u, v));
+        ont_m2.add_axiom(Axiom::ClassAssertion(Concept::named(x_c), v));
+    }
+    ont_m2.add_axiom(Axiom::DifferentIndividuals(vec![v1, v2]));
+    ont_m2.add_axiom(Axiom::DifferentIndividuals(vec![v1, v3]));
+    ont_m2.add_axiom(Axiom::ClassAssertion(Concept::named(y_c), v2));
+    ont_m2.add_axiom(Axiom::SubClassOf(Concept::named(y_c), Concept::named(z_c)));
+    let cert_m2 = export_verified_class_assertion_lean4(
+        &ont_m2,
+        v3,
+        &Concept::named(z_c),
+        None,
+        "at_most_2_forced_merge_z",
+    )
+    .expect("AtMost(2) forced merge cert must replay");
+    assert_clean_kernel_lean(&cert_m2, "at_most_2_forced_merge_z");
+    dumped.push_str(&cert_m2);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_at_most_2_forced_merge_z.at_most_2_forced_merge_z\n\n",
+    );
+
+    // 3. Concrete `xsd:decimal` (native dense Lean 4 `Rat`) facet contradiction: `>= 2.75 ∧ <= 2.50`.
+    let mut ont_dec = Ontology::new();
+    let hi = ont_dec
+        .interner_mut()
+        .intern_concept("http://ex.org/Premium");
+    let lo = ont_dec
+        .interner_mut()
+        .intern_concept("http://ex.org/Budget");
+    let price = ont_dec
+        .interner_mut()
+        .intern_data_property("http://ex.org/price");
+    let sku = ont_dec
+        .interner_mut()
+        .intern_individual("http://ex.org/sku1");
+    let ge_275 = DataRange::restriction(
+        Datatype::Decimal,
+        [(Facet::MinInclusive, Literal::typed("2.75", Datatype::Decimal))],
+    );
+    let le_250 = DataRange::restriction(
+        Datatype::Decimal,
+        [(Facet::MaxInclusive, Literal::typed("2.50", Datatype::Decimal))],
+    );
+    ont_dec.add_axiom(Axiom::SubClassOf(
+        Concept::named(hi),
+        Concept::data_exists(price, ge_275),
+    ));
+    ont_dec.add_axiom(Axiom::SubClassOf(
+        Concept::named(lo),
+        Concept::data_forall(price, le_250),
+    ));
+    ont_dec.add_axiom(Axiom::ClassAssertion(Concept::named(hi), sku));
+    ont_dec.add_axiom(Axiom::ClassAssertion(Concept::named(lo), sku));
+    let cert_dec =
+        export_verified_inconsistency_lean4(&ont_dec, None, "decimal_facet_rat_clash")
+            .expect("decimal facet clash must replay");
+    assert_clean_kernel_lean(&cert_dec, "decimal_facet_rat_clash");
+    assert!(cert_dec.contains("Rat"), "expected Rat-typed decimal theorem");
+    dumped.push_str(&cert_dec);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_decimal_facet_rat_clash.decimal_facet_rat_clash\n\n",
+    );
+
+    // 4. Concrete `xsd:decimal` strict boundary contradiction: `>= 1.5 ∧ < 1.5`.
+    let mut ont_dec_strict = Ontology::new();
+    let p_a = ont_dec_strict
+        .interner_mut()
+        .intern_concept("http://ex.org/AtLeastHalf");
+    let p_b = ont_dec_strict
+        .interner_mut()
+        .intern_concept("http://ex.org/BelowHalf");
+    let rate = ont_dec_strict
+        .interner_mut()
+        .intern_data_property("http://ex.org/rate");
+    let item = ont_dec_strict
+        .interner_mut()
+        .intern_individual("http://ex.org/item");
+    ont_dec_strict.add_axiom(Axiom::SubClassOf(
+        Concept::named(p_a),
+        Concept::data_exists(
+            rate,
+            DataRange::restriction(
+                Datatype::Decimal,
+                [(Facet::MinInclusive, Literal::typed("1.5", Datatype::Decimal))],
+            ),
+        ),
+    ));
+    ont_dec_strict.add_axiom(Axiom::SubClassOf(
+        Concept::named(p_b),
+        Concept::data_forall(
+            rate,
+            DataRange::restriction(
+                Datatype::Decimal,
+                [(Facet::MaxExclusive, Literal::typed("1.50", Datatype::Decimal))],
+            ),
+        ),
+    ));
+    ont_dec_strict.add_axiom(Axiom::ClassAssertion(Concept::named(p_a), item));
+    ont_dec_strict.add_axiom(Axiom::ClassAssertion(Concept::named(p_b), item));
+    let cert_dec_strict = export_verified_inconsistency_lean4(
+        &ont_dec_strict,
+        None,
+        "decimal_strict_boundary_clash",
+    )
+    .expect("decimal strict boundary clash must replay");
+    assert_clean_kernel_lean(&cert_dec_strict, "decimal_strict_boundary_clash");
+    dumped.push_str(&cert_dec_strict);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_decimal_strict_boundary_clash.decimal_strict_boundary_clash\n\n",
+    );
+
+    // 4b. Dense-order soundness check: `> 1.5 ∧ < 1.6` IS satisfiable over `xsd:decimal` (e.g. `1.55`)!
+    let mut ont_dec_sat = Ontology::new();
+    let d_s1 = ont_dec_sat
+        .interner_mut()
+        .intern_concept("http://ex.org/Gt15");
+    let d_s2 = ont_dec_sat
+        .interner_mut()
+        .intern_concept("http://ex.org/Lt16");
+    let d_p = ont_dec_sat
+        .interner_mut()
+        .intern_data_property("http://ex.org/val");
+    let d_i = ont_dec_sat
+        .interner_mut()
+        .intern_individual("http://ex.org/x");
+    ont_dec_sat.add_axiom(Axiom::SubClassOf(
+        Concept::named(d_s1),
+        Concept::data_exists(
+            d_p,
+            DataRange::restriction(
+                Datatype::Decimal,
+                [(Facet::MinExclusive, Literal::typed("1.5", Datatype::Decimal))],
+            ),
+        ),
+    ));
+    ont_dec_sat.add_axiom(Axiom::SubClassOf(
+        Concept::named(d_s2),
+        Concept::data_forall(
+            d_p,
+            DataRange::restriction(
+                Datatype::Decimal,
+                [(Facet::MaxExclusive, Literal::typed("1.6", Datatype::Decimal))],
+            ),
+        ),
+    ));
+    ont_dec_sat.add_axiom(Axiom::ClassAssertion(Concept::named(d_s1), d_i));
+    ont_dec_sat.add_axiom(Axiom::ClassAssertion(Concept::named(d_s2), d_i));
+    assert!(
+        export_verified_inconsistency_lean4(&ont_dec_sat, None, "must_not_refute_dense_gap")
+            .is_none(),
+        "dense decimal interval (1.5, 1.6) is satisfiable and must not refute"
+    );
+
+    // 5. Concrete `xsd:decimal` `FunctionalDataProperty` clash (`1.25 = 1.50`).
+    let mut ont_dec_fn = Ontology::new();
+    let w_dp = ont_dec_fn
+        .interner_mut()
+        .intern_data_property("http://ex.org/weight");
+    let pkg = ont_dec_fn
+        .interner_mut()
+        .intern_individual("http://ex.org/pkg");
+    ont_dec_fn.add_axiom(Axiom::FunctionalDataProperty(w_dp));
+    ont_dec_fn.add_axiom(Axiom::DataPropertyAssertion(
+        w_dp,
+        pkg,
+        Literal::typed("1.25", Datatype::Decimal),
+    ));
+    ont_dec_fn.add_axiom(Axiom::DataPropertyAssertion(
+        w_dp,
+        pkg,
+        Literal::typed("1.50", Datatype::Decimal),
+    ));
+    let cert_dec_fn =
+        export_verified_inconsistency_lean4(&ont_dec_fn, None, "func_data_decimal_clash")
+            .expect("decimal functional clash must replay");
+    assert_clean_kernel_lean(&cert_dec_fn, "func_data_decimal_clash");
+    dumped.push_str(&cert_dec_fn);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_func_data_decimal_clash.func_data_decimal_clash\n\n",
+    );
+
+    // 6. Concrete `xsd:boolean` complement/exhaustiveness clash + functional clash.
+    let mut ont_bool = Ontology::new();
+    let enabled = ont_bool
+        .interner_mut()
+        .intern_concept("http://ex.org/Enabled");
+    let disabled = ont_bool
+        .interner_mut()
+        .intern_concept("http://ex.org/Disabled");
+    let flag = ont_bool
+        .interner_mut()
+        .intern_data_property("http://ex.org/active");
+    let dev = ont_bool
+        .interner_mut()
+        .intern_individual("http://ex.org/dev1");
+    let only_true = DataRange::OneOf(vec![Literal::typed("true", Datatype::Boolean)]);
+    let not_true = DataRange::Complement(Box::new(only_true.clone()));
+    ont_bool.add_axiom(Axiom::SubClassOf(
+        Concept::named(enabled),
+        Concept::data_exists(flag, only_true),
+    ));
+    ont_bool.add_axiom(Axiom::SubClassOf(
+        Concept::named(disabled),
+        Concept::data_forall(flag, not_true),
+    ));
+    ont_bool.add_axiom(Axiom::ClassAssertion(Concept::named(enabled), dev));
+    ont_bool.add_axiom(Axiom::ClassAssertion(Concept::named(disabled), dev));
+    let cert_bool = export_verified_inconsistency_lean4(&ont_bool, None, "boolean_complement_clash")
+        .expect("boolean complement clash must replay");
+    assert_clean_kernel_lean(&cert_bool, "boolean_complement_clash");
+    assert!(cert_bool.contains("Bool"), "expected Bool-typed theorem");
+    dumped.push_str(&cert_bool);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_boolean_complement_clash.boolean_complement_clash\n\n",
+    );
+
+    // 7. Concrete `xsd:string` length-facet clash (`minLength(5) ∧ maxLength(3)` via `omega`).
+    let mut ont_str_len = Ontology::new();
+    let long_c = ont_str_len
+        .interner_mut()
+        .intern_concept("http://ex.org/LongCode");
+    let short_c = ont_str_len
+        .interner_mut()
+        .intern_concept("http://ex.org/ShortCode");
+    let code_dp = ont_str_len
+        .interner_mut()
+        .intern_data_property("http://ex.org/code");
+    let rec = ont_str_len
+        .interner_mut()
+        .intern_individual("http://ex.org/rec1");
+    let min5 = DataRange::restriction(
+        Datatype::String,
+        [(Facet::MinLength, Literal::int_literal("5"))],
+    );
+    let max3 = DataRange::restriction(
+        Datatype::String,
+        [(Facet::MaxLength, Literal::int_literal("3"))],
+    );
+    ont_str_len.add_axiom(Axiom::SubClassOf(
+        Concept::named(long_c),
+        Concept::data_exists(code_dp, min5.clone()),
+    ));
+    ont_str_len.add_axiom(Axiom::SubClassOf(
+        Concept::named(short_c),
+        Concept::data_forall(code_dp, max3),
+    ));
+    ont_str_len.add_axiom(Axiom::ClassAssertion(Concept::named(long_c), rec));
+    ont_str_len.add_axiom(Axiom::ClassAssertion(Concept::named(short_c), rec));
+    let cert_str_len =
+        export_verified_inconsistency_lean4(&ont_str_len, None, "string_length_omega_clash")
+            .expect("string length facet clash must replay");
+    assert_clean_kernel_lean(&cert_str_len, "string_length_omega_clash");
+    assert!(cert_str_len.contains("String"), "expected String-typed theorem");
+    dumped.push_str(&cert_str_len);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_string_length_omega_clash.string_length_omega_clash\n\n",
+    );
+
+    // 8. Concrete `xsd:string` `OneOf` + `minLength` (`rcases` + `rw` + `decide`) & functional clash.
+    let mut ont_str_oneof = Ontology::new();
+    let tag_dp = ont_str_oneof
+        .interner_mut()
+        .intern_data_property("http://ex.org/tag");
+    let doc = ont_str_oneof
+        .interner_mut()
+        .intern_individual("http://ex.org/doc1");
+    let short_tags = DataRange::OneOf(vec![
+        Literal::typed("ok", Datatype::String),
+        Literal::typed("no", Datatype::String),
+    ]);
+    ont_str_oneof.add_axiom(Axiom::ClassAssertion(
+        Concept::data_exists(tag_dp, short_tags),
+        doc,
+    ));
+    ont_str_oneof.add_axiom(Axiom::ClassAssertion(
+        Concept::data_forall(tag_dp, min5),
+        doc,
+    ));
+    let cert_str_oneof =
+        export_verified_inconsistency_lean4(&ont_str_oneof, None, "string_oneof_length_clash")
+            .expect("string OneOf + minLength clash must replay");
+    assert_clean_kernel_lean(&cert_str_oneof, "string_oneof_length_clash");
+    dumped.push_str(&cert_str_oneof);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_string_oneof_length_clash.string_oneof_length_clash\n\n",
+    );
+
+    let mut ont_str_fn = Ontology::new();
+    let id_dp = ont_str_fn
+        .interner_mut()
+        .intern_data_property("http://ex.org/sku");
+    let e1 = ont_str_fn
+        .interner_mut()
+        .intern_individual("http://ex.org/e1");
+    ont_str_fn.add_axiom(Axiom::FunctionalDataProperty(id_dp));
+    ont_str_fn.add_axiom(Axiom::DataPropertyAssertion(
+        id_dp,
+        e1,
+        Literal::typed("alpha", Datatype::String),
+    ));
+    ont_str_fn.add_axiom(Axiom::DataPropertyAssertion(
+        id_dp,
+        e1,
+        Literal::typed("beta", Datatype::String),
+    ));
+    let cert_str_fn =
+        export_verified_inconsistency_lean4(&ont_str_fn, None, "func_data_string_clash")
+            .expect("string functional clash must replay");
+    assert_clean_kernel_lean(&cert_str_fn, "func_data_string_clash");
+    dumped.push_str(&cert_str_fn);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_func_data_string_clash.func_data_string_clash\n",
+    );
+
+    if let Ok(path) = std::env::var("SROIQ_DUMP_TRACK6_LEAN_CERTS") {
+        std::fs::write(path, dumped).expect("write dumped Track 6 Lean 4 certificates");
+    }
+}

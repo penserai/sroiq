@@ -56,6 +56,7 @@
 
 use crate::engine::Tableau;
 use slotmap::Key;
+use smallvec::SmallVec;
 use sroiq_syntax::{ConceptName, FxMap, IndividualName, NodeId, Polarity, Role};
 use std::collections::BTreeSet;
 
@@ -278,6 +279,25 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
         .filter(|&m| m != canonical && m.data().as_ffi() < n_order)
         .collect();
 
+    // Precompute the back-flow role sets ONCE for `n` instead of rebuilding
+    // two `BTreeSet<Role>`s for every candidate `m` in the loop below.
+    let backflow = &t.blocking_backflow;
+    let backflow_sets: Option<(BTreeSet<Role>, BTreeSet<Role>)> = if backflow.entries.is_empty() {
+        None
+    } else {
+        let direct: BTreeSet<Role> = n_edge
+            .direct
+            .iter()
+            .map(|&r| backflow.eq.representative(r))
+            .collect();
+        let back: BTreeSet<Role> = n_edge
+            .label
+            .iter()
+            .map(|&r| backflow.eq.representative(r.invert()))
+            .collect();
+        Some((direct, back))
+    };
+
     'cand: for m in candidates {
         let Some(m_node) = t.abox.get(m) else {
             continue;
@@ -291,6 +311,21 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
                 continue 'cand;
             }
         }
+        // Fast reject via `L⁺(pred n) ⊆ L⁺(pred m)` BEFORE scanning `m`'s
+        // incoming/outgoing edges whenever `m` has a recorded tree parent.
+        if !nominal_sensitive
+            && let Some(m_parent) = m_node.tree_parent
+        {
+            let m_pred = t.abox.canonical(m_parent);
+            if m_pred == m {
+                continue;
+            }
+            for &c in &n_pred_pos {
+                if !t.index.contains_concept(m_pred, c, Polarity::Pos) {
+                    continue 'cand;
+                }
+            }
+        }
         if nominal_sensitive && positive_concept_labels(t, m) != n_pos {
             continue;
         }
@@ -300,19 +335,15 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
         {
             continue;
         }
-        // 3. Identical predecessor-edge label.
+        // 3. Identical predecessor-edge label (zero-alloc stack SmallVec).
         let Some(m_edge) = unique_predecessor_of(t, m) else {
             continue;
         };
         if m_edge.label != n_edge.label {
             continue;
         }
-        // 2. L⁺(pred n) ⊆ L⁺(pred m). Once a nominal-sensitive node's
-        // exact local type and rooted nominal edges match, use single-node
-        // anywhere blocking: predecessor-side effects are discharged by the
-        // back-flow gate below, while requiring predecessor equality can make
-        // a harmless rooted cycle grow forever.
-        if !nominal_sensitive {
+        // 2. Fallback L⁺(pred n) ⊆ L⁺(pred m) when `m` had no recorded `tree_parent`.
+        if !nominal_sensitive && m_node.tree_parent.is_none() {
             for &c in &n_pred_pos {
                 if !t.index.contains_concept(m_edge.pred, c, Polarity::Pos) {
                     continue 'cand;
@@ -320,23 +351,12 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
             }
         }
         // 4. Back-flow gate over the diff L⁺(m) \ L⁺(n).
-        let backflow = &t.blocking_backflow;
-        if !backflow.entries.is_empty() {
-            let direct: BTreeSet<Role> = n_edge
-                .direct
-                .iter()
-                .map(|&r| backflow.eq.representative(r))
-                .collect();
-            let back: BTreeSet<Role> = n_edge
-                .semantic
-                .iter()
-                .map(|&r| backflow.eq.representative(r.invert()))
-                .collect();
+        if let Some((ref direct, ref back)) = backflow_sets {
             for c in positive_concept_labels(t, m) {
                 if n_pos.contains(&c) {
                     continue;
                 }
-                if !backflow_ok(t, backflow, c, &direct, &back, n_edge.pred) {
+                if !backflow_ok(t, backflow, c, direct, back, n_edge.pred) {
                     continue 'cand;
                 }
             }
@@ -584,19 +604,17 @@ pub enum Consequence {
     Refuse,
 }
 
-/// The blockee/blocker predecessor edge: the TREE parent plus the role
-/// sets on the connecting edges.
+/// The blockee/blocker predecessor edge: the TREE parent plus the sorted,
+/// deduplicated role sets on the connecting edges (stack-allocated for typical
+/// 1–4 role labels, zero heap allocations in the blocking hot loop).
 struct PredEdge {
     pred: NodeId,
-    /// Raw combined label (stored `pred→n` roles ∪ inverted stored
-    /// `n→pred` roles) — compared for equality between blockee and
-    /// blocker.
-    label: BTreeSet<Role>,
-    /// Stored `pred→n` roles only (role-absorption trigger geometry).
-    direct: BTreeSet<Role>,
-    /// Semantic `pred→n` label (== `label`; kept separate for the
-    /// back-symbol computation's clarity).
-    semantic: BTreeSet<Role>,
+    /// Sorted, deduplicated combined label (stored `pred→n` roles ∪ inverted
+    /// stored `n→pred` roles) — compared directly for equality between blockee
+    /// and blocker, and also used as the semantic `pred→n` label.
+    label: SmallVec<[Role; 4]>,
+    /// Sorted, deduplicated stored `pred→n` roles only.
+    direct: SmallVec<[Role; 4]>,
 }
 
 /// The TREE parent recorded at ∃/≥-rule creation, plus the edge label
@@ -626,25 +644,27 @@ fn unique_predecessor_of(t: &Tableau, node: NodeId) -> Option<PredEdge> {
     if pred == node {
         return None;
     }
-    let direct: BTreeSet<Role> = t
-        .abox
-        .edges()
-        .incoming(node)
-        .filter(|&(from, _)| from == pred)
-        .map(|(_, r)| r)
-        .collect();
+    let mut direct: SmallVec<[Role; 4]> = SmallVec::new();
+    for (from, r) in t.abox.edges().incoming(node) {
+        if from == pred {
+            direct.push(r);
+        }
+    }
+    direct.sort_unstable();
+    direct.dedup();
     let mut label = direct.clone();
     for (r, to) in t.abox.edges().outgoing(node) {
         if to == pred {
-            label.insert(r.invert());
+            label.push(r.invert());
         }
     }
     if label.is_empty() {
         return None;
     }
+    label.sort_unstable();
+    label.dedup();
     Some(PredEdge {
         pred,
-        semantic: label.clone(),
         label,
         direct,
     })

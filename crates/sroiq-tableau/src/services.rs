@@ -1203,6 +1203,13 @@ pub struct ReasonerSession {
     /// ontologies (prevents redundant per-worker full-ABox saturations and
     /// shares the branch-free deterministic pre-disjunction seed snapshot).
     shared_classify_template: Arc<std::sync::Mutex<Option<SharedClassifyTemplate>>>,
+    /// Latched once SHIF coupling declines on the current ontology snapshot so
+    /// warm repeated `classify()` calls skip redundant locality extraction.
+    shif_coupling_declined: Arc<std::sync::OnceLock<()>>,
+    /// Concepts whose `begin_concept_completion` already branched (returned
+    /// `None`) on any worker thread, preventing sibling workers from repeating
+    /// wasted completion-build saturations.
+    non_reusable_completions: Arc<DashMap<ConceptName, (), FxBuildHasher>>,
     finite_models: bool,
     countermodel_reuse: bool,
     countermodel_edit_proposals: bool,
@@ -1637,6 +1644,8 @@ impl ReasonerSession {
             cached_realization: Arc::new(std::sync::OnceLock::new()),
             cached_role_index: Arc::new(std::sync::OnceLock::new()),
             shared_classify_template: Arc::new(std::sync::Mutex::new(None)),
+            shif_coupling_declined: Arc::new(std::sync::OnceLock::new()),
+            non_reusable_completions: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             finite_models: policy.finite_models,
             countermodel_reuse: policy.countermodel_reuse,
             countermodel_edit_proposals: policy.countermodel_edit_proposals,
@@ -1891,6 +1900,8 @@ impl ReasonerSession {
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
+        self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
+        self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
         self.exact_contextual_row_attempts = Arc::new(AtomicU64::new(0));
         let sat_cache = Arc::new(SatCache::default());
         let sat_cache_control = Arc::new(SatCacheControl::default());
@@ -3505,7 +3516,10 @@ impl ReasonerSession {
     /// real tableau probe through
     /// [`Self::compute_named_subsumed_via_completion`], which resumes `sub`'s
     /// persisted branch-free completion instead of re-saturating from seed.
-    fn is_named_subsumed_by_reusing_completion(
+    /// Prechecked variant of [`Self::is_named_subsumed_by_reusing_completion`]
+    /// called by `SessionClassifier::subsumed_reusing_completion` after it has
+    /// already run the checked-subsumption, nonempty, and model-witness guards.
+    fn is_named_subsumed_by_reusing_completion_prechecked(
         &self,
         sub: ConceptName,
         sup: ConceptName,
@@ -3524,12 +3538,6 @@ impl ReasonerSession {
         if self.ensure_normalized().is_err() {
             return Ok(SubsumptionResult::Unknown);
         }
-        if self.checked_subsumption(sub, sup, token)?.is_some() {
-            return Ok(SubsumptionResult::Subsumed);
-        }
-        if self.checked_singleton_carrier_subsumption(sub, sup, token)? {
-            return Ok(SubsumptionResult::Subsumed);
-        }
         if self.checked_incompatible_cardinality_non_subsumption(sub, sup, token)? {
             self.admit_subsumption_verdict((sub, sup), SubsumptionResult::NotSubsumed);
             return Ok(SubsumptionResult::NotSubsumed);
@@ -3538,25 +3546,6 @@ impl ReasonerSession {
             .checked_symmetric_non_subsumption(sub, sup, token)?
             .is_some()
         {
-            return Ok(SubsumptionResult::NotSubsumed);
-        }
-        if self.checked_anchored_extension_non_subsumption(sub, sup, token)? {
-            return Ok(SubsumptionResult::NotSubsumed);
-        }
-        if self.checked_relocated_nominal_non_subsumption(sub, sup, token)? {
-            return Ok(SubsumptionResult::NotSubsumed);
-        }
-        if self.checked_coordinated_nominal_relocation_non_subsumption(sub, sup, token)? {
-            return Ok(SubsumptionResult::NotSubsumed);
-        }
-        if self.checked_asserted_role_minimized_non_subsumption(sub, sup, token)? {
-            self.admit_subsumption_verdict((sub, sup), SubsumptionResult::NotSubsumed);
-            return Ok(SubsumptionResult::NotSubsumed);
-        }
-        if self.checked_replayed_nominal_non_subsumption(sub, sup, token)? {
-            return Ok(SubsumptionResult::NotSubsumed);
-        }
-        if self.checked_extension_non_subsumption(sub, sup, token)? {
             return Ok(SubsumptionResult::NotSubsumed);
         }
         self.cached_subsumption(sub, sup, || {
@@ -3673,13 +3662,23 @@ impl ReasonerSession {
             slot.reasoner
                 .set_process_admission(Arc::clone(&self.process_admission));
 
-            // (Re)build the completion when the pinned concept changes.
+            // (Re)build the completion when the pinned concept changes, unless
+            // another worker already observed that `sub`'s completion branches.
             let need_rebuild = slot.current.map(|(c, _)| c != sub).unwrap_or(true);
             if need_rebuild {
-                self.countermodels.completion_build();
-                match slot.reasoner.begin_concept_completion(sub, token) {
-                    Ok(handle) => slot.current = Some((sub, handle)),
-                    Err(_) => return Err(ReasonerError::Cancelled),
+                if self.non_reusable_completions.contains_key(&sub) {
+                    slot.current = Some((sub, None));
+                } else {
+                    self.countermodels.completion_build();
+                    match slot.reasoner.begin_concept_completion(sub, token) {
+                        Ok(handle) => {
+                            if handle.is_none() {
+                                self.non_reusable_completions.insert(sub, ());
+                            }
+                            slot.current = Some((sub, handle));
+                        }
+                        Err(_) => return Err(ReasonerError::Cancelled),
+                    }
                 }
             }
 
@@ -4877,6 +4876,7 @@ impl ReasonerSession {
                 && in_frag > 0
                 && in_frag < total
                 && std::env::var("SROIQ_NO_SHIF_COUPLE").is_err()
+                && self.shif_coupling_declined.get().is_none()
             {
                 if token.is_cancelled() {
                     return Err(ReasonerError::Cancelled);
@@ -4913,19 +4913,24 @@ impl ReasonerSession {
                     return Ok(h);
                 }
                 // Source-owned witnesses belong to the complete source, not a
-                // re-interned SHIF residue module's different snapshot.
+                // re-interned SHIF residue module's different snapshot. Skip
+                // re-running checked-projection / exact-local-rows since we
+                // already ran both above.
                 if !(self.conditioned_models
                     && self.countermodel_reuse
                     && self.finite_model_selected())
-                    && let Some(h) = crate::shif::classify_coupled_validated_opt_with_cancel(
-                        &self.compiled().source_ontology,
-                        Some(token),
-                    )
-                    .map_err(|_| ReasonerError::Cancelled)?
+                    && let Some(h) =
+                        crate::shif::classify_coupled_after_prechecks_validated_opt_with_cancel(
+                            &self.compiled().source_ontology,
+                            Some(token),
+                        )
+                        .map_err(|_| ReasonerError::Cancelled)?
                 {
                     return Ok(h);
                 }
-                // Declined (residue not localized) → standard path below.
+                // Declined (residue not localized) → latch so warm calls skip
+                // redundant locality extraction and proceed straight to ET.
+                let _ = self.shif_coupling_declined.set(());
             }
         }
         // Phase 11 chunk 3: OWL 2 RL fast path. Tried after EL —
@@ -5564,6 +5569,8 @@ impl ReasonerSession {
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
+        self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
+        self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
         self.countermodels = Arc::new(self.countermodels.fresh());
         self.implications = Arc::new(implications::ImplicationStore::default());
         self.extensions = Arc::new(extensions::ExtensionStore::default());
@@ -5671,6 +5678,8 @@ impl ReasonerSession {
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
+        self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
+        self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
         // Normalization may grow either compiled concept pool independently.
         // Reserve the longer pool in both snapshots before assigning user IDs.
         let live_interner = &self.compiled.clausifier_state.interner;
@@ -5737,6 +5746,8 @@ impl ReasonerSession {
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
+        self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
+        self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
         self.countermodels = Arc::new(self.countermodels.fresh());
         self.implications = Arc::new(implications::ImplicationStore::default());
         self.extensions = Arc::new(extensions::ExtensionStore::default());
@@ -5780,6 +5791,8 @@ impl ReasonerSession {
         self.cached_realization = Arc::new(std::sync::OnceLock::new());
         self.cached_role_index = Arc::new(std::sync::OnceLock::new());
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
+        self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
+        self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
         let (extended, names) = self.compiled.with_extended_data_properties(iris);
         let extended = Arc::new(extended);
         let base = if Arc::ptr_eq(&self.compiled, &self.base_compiled) {
@@ -9802,7 +9815,11 @@ impl<'a> SessionClassifier<'a> {
         let Some(pm_sub) = self.session.pseudo_model(sub, false, token)? else {
             return Ok(None);
         };
-        if !pm_sub.branch_free || pm_sub.unmergeable || !pm_sub.pos.contains(&sup) {
+        if !pm_sub.branch_free {
+            self.session.non_reusable_completions.insert(sub, ());
+            return Ok(None);
+        }
+        if pm_sub.unmergeable || !pm_sub.pos.contains(&sup) {
             return Ok(None);
         }
         let verdict = SubsumptionResult::Subsumed;
@@ -10029,7 +10046,7 @@ impl<'a> SessionClassifier<'a> {
         };
         let verdict = self
             .session
-            .is_named_subsumed_by_reusing_completion(c, n, token)?;
+            .is_named_subsumed_by_reusing_completion_prechecked(c, n, token)?;
         if exact_declined && verdict == SubsumptionResult::Unknown {
             return Err(ReasonerError::IncompleteReasoning);
         }

@@ -8673,16 +8673,26 @@ pub(crate) fn classify_checked_projection_opt_with_cancel(
     // named witness exists. The ordinary interactive allowance is deliberately
     // short; this exact classification certificate gets a bounded per-query SAT
     // slice capped by an overall wall-clock budget so hard sources decline
-    // promptly to the tableau instead of burning minutes in repeated timeouts.
+    // promptly to the tableau instead of burning seconds in repeated timeouts.
+    let total_budget = if cfg!(not(debug_assertions)) && axiom_count <= 1_024 {
+        std::time::Duration::from_millis(300)
+    } else {
+        CHECKED_PROJECTION_TOTAL_TIME
+    };
+    let per_query_time = if cfg!(not(debug_assertions)) && axiom_count <= 1_024 {
+        std::time::Duration::from_millis(250)
+    } else {
+        std::time::Duration::from_secs(2)
+    };
     let limits = crate::finite_model::CandidateLimits {
         operations: 500_000_000,
         rust_bytes: 2 * 1024 * 1024 * 1024,
         propagations: 500_000_000,
-        time: std::time::Duration::from_secs(2),
+        time: per_query_time,
         ..crate::finite_model::CandidateLimits::default()
     };
     let query_model = |query: crate::finite_model::ModelQuery<'_>| {
-        let remaining_time = CHECKED_PROJECTION_TOTAL_TIME.saturating_sub(started.elapsed());
+        let remaining_time = total_budget.saturating_sub(started.elapsed());
         if remaining_time.is_zero() {
             return Err(crate::finite_model::CandidateMiss::Budget);
         }
@@ -8798,7 +8808,8 @@ pub(crate) fn classify_checked_projection_opt_with_cancel(
                         "checked projection query miss; trying another non-edge"
                     );
                     missed.insert(candidate);
-                    if started.elapsed() >= CHECKED_PROJECTION_TOTAL_TIME
+                    if matches!(miss, crate::finite_model::CandidateMiss::Budget)
+                        || started.elapsed() >= total_budget
                         || missed.len() == CHECKED_PROJECTION_MAX_QUERY_MISSES_PER_ROOT
                     {
                         tracing::debug!(
@@ -8879,6 +8890,21 @@ fn classify_exact_local_rows_opt_with_cancel(
         grouped.entry(module.axioms).or_default().push(concept);
     }
     if grouped.len() > EXACT_LOCAL_ROW_FINGERPRINT_CAP {
+        return Ok(None);
+    }
+    // Decline when locality decomposition does not meaningfully shrink the
+    // average module: compiling dozens of overlapping large (>33%-size) copies
+    // of a medium/large ontology is strictly slower than classifying the single
+    // complete source ontology once. Keep star-shaped ontologies (1 large root
+    // module + many tiny leaf modules) admitted so independent axes stay fast.
+    let total_axioms = ontology.axioms().count();
+    let total_group_axioms: usize = grouped.keys().map(BTreeSet::len).sum();
+    if total_axioms >= 200
+        && grouped.len() > 8
+        && total_group_axioms.saturating_mul(3)
+            > total_axioms.saturating_mul(grouped.len())
+        && total_group_axioms > total_axioms.saturating_mul(6)
+    {
         return Ok(None);
     }
 
@@ -9003,10 +9029,27 @@ pub(crate) fn classify_coupled_validated_opt_with_cancel(
     ontology: &Ontology,
     cancel: Option<&crate::cancel::CancellationToken>,
 ) -> Result<Option<ClassHierarchy>, crate::cancel::Cancelled> {
-    classify_coupled_opt_capped_with_cancel(
+    classify_coupled_opt_capped_impl(
         ontology,
         module_axiom_cap(ontology.axioms().count()),
         cancel,
+        false,
+    )
+}
+
+/// Same as [`classify_coupled_validated_opt_with_cancel`], except it skips
+/// re-running `classify_checked_projection_opt_with_cancel` and
+/// `classify_exact_local_rows_opt_with_cancel` when the caller (`classify_inner`)
+/// already tried them and received `None`.
+pub(crate) fn classify_coupled_after_prechecks_validated_opt_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Option<ClassHierarchy>, crate::cancel::Cancelled> {
+    classify_coupled_opt_capped_impl(
+        ontology,
+        module_axiom_cap(ontology.axioms().count()),
+        cancel,
+        true,
     )
 }
 
@@ -9232,10 +9275,20 @@ fn classify_unsafe_horn_corrected_opt_with_cancel(
     )))
 }
 
+#[cfg(test)]
 fn classify_coupled_opt_capped_with_cancel(
     ontology: &Ontology,
     module_cap: usize,
     cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Option<ClassHierarchy>, crate::cancel::Cancelled> {
+    classify_coupled_opt_capped_impl(ontology, module_cap, cancel, false)
+}
+
+fn classify_coupled_opt_capped_impl(
+    ontology: &Ontology,
+    module_cap: usize,
+    cancel: Option<&crate::cancel::CancellationToken>,
+    skip_prechecks: bool,
 ) -> Result<Option<ClassHierarchy>, crate::cancel::Cancelled> {
     check_cancel(cancel)?;
     if crate::builtins::blocks_horn_shif(ontology) {
@@ -9371,13 +9424,15 @@ fn classify_coupled_opt_capped_with_cancel(
         }
         return Ok(None);
     }
-    if let Some(hierarchy) = classify_checked_projection_opt_with_cancel(ontology, cancel)? {
-        return Ok(Some(hierarchy));
-    }
-    if let Some(hierarchy) =
-        classify_exact_local_rows_opt_with_cancel(ontology, module_cap, cancel)?
-    {
-        return Ok(Some(hierarchy));
+    if !skip_prechecks {
+        if let Some(hierarchy) = classify_checked_projection_opt_with_cancel(ontology, cancel)? {
+            return Ok(Some(hierarchy));
+        }
+        if let Some(hierarchy) =
+            classify_exact_local_rows_opt_with_cancel(ontology, module_cap, cancel)?
+        {
+            return Ok(Some(hierarchy));
+        }
     }
     if !horn_completion_safe(ontology) {
         return Ok(None);

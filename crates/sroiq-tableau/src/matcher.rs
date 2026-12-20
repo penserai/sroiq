@@ -162,6 +162,10 @@ impl Default for Substitution {
 pub struct Trigger {
     pub firing: u8,
     pub eval_order: SmallVec<[u8; 3]>,
+    /// Whether any atom in the clause body mentions a named individual (`Term::Ind`).
+    /// Skipping the per-firing named-term premise scan when `false` removes an
+    /// inner loop over `clause.body` on every pure-TBox match.
+    pub has_body_ind: bool,
 }
 
 /// Pre-computed join plan for a clause: one [`Trigger`] per body atom.
@@ -176,6 +180,14 @@ pub struct ClausePlan {
 /// the fewest unbound variables, ties broken by source-order index.
 pub fn build_plan(clause: &DlClause) -> ClausePlan {
     let n = clause.body.len();
+    let has_body_ind = clause.body.iter().any(|atom| match atom {
+        Atom::Concept { x, .. } | Atom::SelfRole { x, .. } | Atom::Nominal { x, .. } => {
+            matches!(x, Term::Ind(_))
+        }
+        Atom::Role { x, y, .. } | Atom::Equal { x, y } | Atom::DataProperty { x, y, .. } => {
+            matches!(x, Term::Ind(_)) || matches!(y, Term::Ind(_))
+        }
+    });
     let mut triggers: SmallVec<[Trigger; 4]> = SmallVec::with_capacity(n);
 
     for firing in 0..n {
@@ -204,6 +216,7 @@ pub fn build_plan(clause: &DlClause) -> ClausePlan {
         triggers.push(Trigger {
             firing: firing as u8,
             eval_order: order,
+            has_body_ind,
         });
     }
 
@@ -695,23 +708,25 @@ impl<'a> Matcher<'a> {
             // of the grounded firing, even when its matched fact already
             // existed on the survivor. Retain that identity proof so a clash
             // blames the merge and queued work becomes stale after rollback.
-            for atom in &clause.body {
-                let (first, second) = match atom {
-                    Atom::Concept { x, .. }
-                    | Atom::SelfRole { x, .. }
-                    | Atom::Nominal { x, .. } => (*x, None),
-                    Atom::Role { x, y, .. }
-                    | Atom::Equal { x, y }
-                    | Atom::DataProperty { x, y, .. } => (*x, Some(*y)),
-                };
-                for term in std::iter::once(first).chain(second) {
-                    if let Term::Ind(individual) = term
-                        && let Some(node) = self.abox.node_for_individual(individual)
-                        && let Some(proof) =
-                            self.index.nominal_proof(node, individual, Polarity::Pos)
-                        && !premises.contains(&proof)
-                    {
-                        premises.push(proof);
+            if trigger.has_body_ind {
+                for atom in &clause.body {
+                    let (first, second) = match atom {
+                        Atom::Concept { x, .. }
+                        | Atom::SelfRole { x, .. }
+                        | Atom::Nominal { x, .. } => (*x, None),
+                        Atom::Role { x, y, .. }
+                        | Atom::Equal { x, y }
+                        | Atom::DataProperty { x, y, .. } => (*x, Some(*y)),
+                    };
+                    for term in std::iter::once(first).chain(second) {
+                        if let Term::Ind(individual) = term
+                            && let Some(node) = self.abox.node_for_individual(individual)
+                            && let Some(proof) =
+                                self.index.nominal_proof(node, individual, Polarity::Pos)
+                            && !premises.contains(&proof)
+                        {
+                            premises.push(proof);
+                        }
                     }
                 }
             }
@@ -724,14 +739,15 @@ impl<'a> Matcher<'a> {
         let atom_idx = trigger.eval_order[step] as usize;
         let atom = &clause.body[atom_idx];
 
-        // Two-phase: enumerate first, then recurse. Avoids overlapping
-        // mutable borrows that closures-with-self would produce.
-        // SmallVec<[_; 2]> inlines the typical 1-2-result fanout per
-        // join step — eliminates the per-`complete_match` heap Vec
-        // allocation that flamegraphed at the matcher hot path.
         let mut next: SmallVec<[(Substitution, ProofNodeId); 2]> = SmallVec::new();
         self.enumerate_atom(atom, sigma, |s, p| next.push((s, p)));
 
+        if next.len() == 1 {
+            let (sigma_ext, proof_ext) = next.pop().expect("len == 1");
+            let mut new_premises = premises;
+            new_premises.push(proof_ext);
+            return self.complete_match(clause, trigger, step + 1, sigma_ext, new_premises, emit);
+        }
         for (sigma_ext, proof_ext) in next {
             let mut new_premises = premises.clone();
             new_premises.push(proof_ext);

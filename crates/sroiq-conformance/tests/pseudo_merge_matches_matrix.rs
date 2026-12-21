@@ -61,9 +61,11 @@ fn pseudo_merge_matches_matrix_on_corpus() {
                             .unwrap(),
                     ))
                     .with_forall_mode(forall)
-                    // This is a route-coverage gate: checked finite models can
-                    // correctly answer every candidate before merging runs.
+                    // This is a route-coverage gate: checked finite models and
+                    // harvested countermodels can correctly answer every
+                    // candidate before merging runs.
                     .with_finite_models(false)
+                    .with_countermodel_reuse(false)
                     .classify_with_algo_and_merge(algo, merge)
                 };
                 // Ground truth: matrix, merge OFF.

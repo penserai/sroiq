@@ -117,6 +117,20 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.inert_type_filter_preserves_consequences
 #print axioms SroiqProofs.cr2_closed_seed_skips_internal_pairs
 
+-- Theorem 11: Canonical-Model Harvesting & Realization Denial, Vacuous Data-
+-- Property Removal, ABox-Free TBox Taxonomy Reduction, Necessary Locality
+-- Activators, Disjunctive Equivalence Splitting, Horn-Strengthening Sandwich
+-- Completeness, & Redundant Edge-Local Filler Skip Exactness
+#print axioms SroiqProofs.canonical_model_non_subsumption_harvest_sound
+#print axioms SroiqProofs.canonical_model_realization_denial_sound
+#print axioms SroiqProofs.vacuous_property_domain_range_conservative
+#print axioms SroiqProofs.abox_free_tbox_taxonomy_reduction
+#print axioms SroiqProofs.necessary_locality_activator_sound
+#print axioms SroiqProofs.disjunctive_equivalence_splitting_equiv
+#print axioms SroiqProofs.branch_strengthening_models_disjunction
+#print axioms SroiqProofs.horn_strengthening_sandwich_exact
+#print axioms SroiqProofs.redundant_local_filler_skip_exact
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)

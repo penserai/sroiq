@@ -3868,6 +3868,9 @@ pub struct AlchReasoner {
     /// with disjunctions so each probe clones the already-propagated ABox
     /// instead of re-seeding all individuals and re-running Horn propagation.
     det_seed_prefix: Option<Arc<AlchReasoner>>,
+    /// Positive public non-eliminated concept label sets harvested from the
+    /// most recent consistent, clash-free, fully saturated tableau completion.
+    last_consistent_label_sets: Vec<sroiq_syntax::FxSet<ConceptName>>,
     /// Branch metadata for a successor batch is committed, but selection of
     /// its first alternative was rolled back to the branch mark. A later
     /// request must resume this selection before ordinary agenda work.
@@ -4777,6 +4780,7 @@ impl AlchReasoner {
             abox_saturated_branch_free: false,
             base_abox_known_consistent: false,
             det_seed_prefix: None,
+            last_consistent_label_sets: Vec::new(),
             pending_alternative_publication: None,
             universal_unit_clauses: Arc::new(universal_unit_clauses),
             transitive_disjunct_priorities,
@@ -6101,11 +6105,114 @@ impl AlchReasoner {
         }
     }
 
+    /// Extract positive public non-eliminated concept label sets from canonical,
+    /// non-blocked nodes of a clash-free, fully saturated tableau completion.
+    ///
+    /// Soundness (Motik–Shearer–Horrocks canonical hypertableau model):
+    /// Every canonical non-blocked node `u` in a clash-free, error-free,
+    /// saturated tableau maps to itself in the unraveled canonical model `I_T`,
+    /// satisfying `u ∈ C^{I_T} ⇔ C ∈ L⁺(u)` for every non-eliminated concept `C`.
+    /// Each returned label set `P(u)` therefore witnesses `O ⊭ A ⊑ ⊥` for every
+    /// `A ∈ P(u)` and `O ⊭ A ⊑ B` for every `A ∈ P(u)` and non-eliminated `B ∉ P(u)`.
+    pub(crate) fn extract_non_blocked_positive_label_sets(
+        &self,
+        full_abox_seeded: bool,
+    ) -> Vec<sroiq_syntax::FxSet<ConceptName>> {
+        const MAX_SETS: usize = 64;
+        const MAX_BLOCKABLE_SCANNED: usize = 64;
+        if self.tableau.had_checker_error
+            || self.tableau.had_incomplete_datatype_refutation
+            || self.tableau.had_incomplete_role_provenance
+            || self.tableau.had_datatype_choice
+        {
+            return Vec::new();
+        }
+        if !full_abox_seeded
+            && self.seed_mark == 0
+            && self.compiled.individual_count > 0
+            && (!self.base_abox_known_consistent
+                || !self.compiled.disjoint_union_nominal_safe()
+                || self
+                    .tableau
+                    .abox
+                    .has_source_nominal(self.compiled.individual_count)
+                || self
+                    .tableau
+                    .index
+                    .has_source_nominal(self.compiled.individual_count)
+                || self.tableau.ni_state.name_count() > 0)
+        {
+            return Vec::new();
+        }
+        let interner = &self.compiled.clausifier_state.interner;
+        let concept_count = interner.concept_count();
+        let def_plan = &self.compiled.definition_plan;
+        let mut out: Vec<sroiq_syntax::FxSet<ConceptName>> = Vec::new();
+        {
+            let mut seen: Vec<Vec<u32>> = Vec::new();
+            let mut collect_node = |node: NodeId| -> bool {
+                if out.len() >= MAX_SETS {
+                    return false;
+                }
+                let mut set = sroiq_syntax::FxSet::default();
+                for (c, pol, _) in self.tableau.index.concept_labels_for(node) {
+                    if pol == Polarity::Pos
+                        && (c.as_u32() as usize) < concept_count
+                        && interner.is_public_concept(c)
+                        && !def_plan.eliminates_concept(c)
+                    {
+                        set.insert(c);
+                    }
+                }
+                if set.is_empty() {
+                    return true;
+                }
+                let mut sig: Vec<u32> = set.iter().map(|c| c.as_u32()).collect();
+                sig.sort_unstable();
+                if !seen.contains(&sig) {
+                    seen.push(sig);
+                    out.push(set);
+                }
+                out.len() < MAX_SETS
+            };
+            // Non-blockable (named & probe root) nodes first — never blocked.
+            let mut has_room = true;
+            for (node, data) in self.tableau.abox.nodes() {
+                if !has_room {
+                    break;
+                }
+                if !data.is_blockable() && self.tableau.abox.canonical(node) == node {
+                    has_room = collect_node(node);
+                }
+            }
+            // Bounded scan of canonical non-blocked blockable nodes.
+            let mut scanned_blockable = 0usize;
+            for (node, data) in self.tableau.abox.nodes() {
+                if !has_room || scanned_blockable >= MAX_BLOCKABLE_SCANNED {
+                    break;
+                }
+                if data.is_blockable() && self.tableau.abox.canonical(node) == node {
+                    scanned_blockable += 1;
+                    if crate::blocking::blocked_by(&self.tableau, node).is_none() {
+                        has_room = collect_node(node);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn take_last_consistent_label_sets(
+        &mut self,
+    ) -> Vec<sroiq_syntax::FxSet<ConceptName>> {
+        std::mem::take(&mut self.last_consistent_label_sets)
+    }
+
     /// Run a one-shot full-ABox-seeded named probe without cloning
     /// `CompiledOntology` or re-clausifying. Sound when `definition_plan` is
     /// empty (named concepts are already in the compiled clause set).
     fn check_fresh_seeded_named_probe(
-        &self,
+        &mut self,
         pos: ConceptName,
         neg: Option<ConceptName>,
         token: Option<&crate::cancel::CancellationToken>,
@@ -6157,7 +6264,12 @@ impl AlchReasoner {
                 );
             }
             let verdict = reasoner.run_to_saturation(token)?;
-            Ok(reasoner.downgrade_incomplete_verdict(verdict))
+            let verdict = reasoner.downgrade_incomplete_verdict(verdict);
+            if verdict == Consistency::Consistent {
+                self.last_consistent_label_sets =
+                    reasoner.extract_non_blocked_positive_label_sets(true);
+            }
+            Ok(verdict)
         })();
         reasoner.active_cancel_token = None;
         reasoner.bulk_rule_cancelled = false;
@@ -6268,6 +6380,7 @@ impl AlchReasoner {
         c: ConceptName,
         token: Option<&crate::cancel::CancellationToken>,
     ) -> Result<(Consistency, Option<PseudoModel>), crate::cancel::Cancelled> {
+        self.last_consistent_label_sets.clear();
         if self.compiled.definition_plan.eliminates_concept(c) {
             return self
                 .check_source_probe(Concept::named(c), None, token)
@@ -6277,6 +6390,10 @@ impl AlchReasoner {
             && !self.abox_saturated_branch_free
         {
             if let Some(verdict) = self.try_disjoint_union_empty_named_probe(c, None, token)? {
+                if verdict == Consistency::Consistent {
+                    self.last_consistent_label_sets =
+                        self.extract_non_blocked_positive_label_sets(false);
+                }
                 return Ok((verdict, None));
             }
             return self
@@ -6295,6 +6412,9 @@ impl AlchReasoner {
         self.assert_named_concept_on_node(probe_node, c);
         let verdict = self.run_to_saturation(token)?;
         let verdict = self.downgrade_incomplete_verdict(verdict);
+        if verdict == Consistency::Consistent {
+            self.last_consistent_label_sets = self.extract_non_blocked_positive_label_sets(false);
+        }
         let pm = if verdict == Consistency::Consistent
             && !self.tableau.had_checker_error
             && !self.requires_local_model_disabled_for(c)
@@ -6433,6 +6553,7 @@ impl AlchReasoner {
         sup: ConceptName,
         token: Option<&crate::cancel::CancellationToken>,
     ) -> Result<Consistency, crate::cancel::Cancelled> {
+        self.last_consistent_label_sets.clear();
         if self.compiled.definition_plan.eliminates_concept(sub)
             || self.compiled.definition_plan.eliminates_concept(sup)
         {
@@ -6448,6 +6569,10 @@ impl AlchReasoner {
             if let Some(verdict) =
                 self.try_disjoint_union_empty_named_probe(sub, Some(sup), token)?
             {
+                if verdict == Consistency::Consistent {
+                    self.last_consistent_label_sets =
+                        self.extract_non_blocked_positive_label_sets(false);
+                }
                 return Ok(verdict);
             }
             return self.check_fresh_seeded_named_probe(sub, Some(sup), token);
@@ -6479,7 +6604,11 @@ impl AlchReasoner {
         );
 
         let verdict = self.run_to_saturation(token)?;
-        Ok(self.downgrade_incomplete_verdict(verdict))
+        let verdict = self.downgrade_incomplete_verdict(verdict);
+        if verdict == Consistency::Consistent {
+            self.last_consistent_label_sets = self.extract_non_blocked_positive_label_sets(false);
+        }
+        Ok(verdict)
     }
 
     /// Completion-reuse phase 1 (see docs/design/sroiq-reasoner): build a
@@ -6567,10 +6696,18 @@ impl AlchReasoner {
             DependencySet::empty(),
             Justification::Asserted { axiom: synth_axiom },
         );
+        self.last_consistent_label_sets.clear();
         let verdict = self.run_to_saturation(token);
         // Always restore c's completion, even on cancellation.
         let result = match verdict {
-            Ok(v) => Ok(self.downgrade_incomplete_verdict(v)),
+            Ok(v) => {
+                let v = self.downgrade_incomplete_verdict(v);
+                if v == Consistency::Consistent {
+                    self.last_consistent_label_sets =
+                        self.extract_non_blocked_positive_label_sets(false);
+                }
+                Ok(v)
+            }
             Err(e) => Err(e),
         };
         self.reset_to_mark(

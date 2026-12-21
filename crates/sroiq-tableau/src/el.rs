@@ -3005,6 +3005,23 @@ impl ElClassifier {
         skip_functional: Option<RoleName>,
         pending: &mut VecDeque<(ConceptName, ConceptName)>,
     ) {
+        // Fast skip: if `local_type` is already in `S(target)`, every witness
+        // of `target` already carries `local_type` and all its CR1/CR2/CR4 and
+        // local-closure consequences are already covered by `S(target)` +
+        // `r_by_target[target]`. Avoiding redundant edge-local registration
+        // eliminates hundreds of thousands of no-op range replays on
+        // biomedical taxonomies like NCI Thesaurus (`ore_ont_6682.owl`).
+        if skip_functional.is_none()
+            && !self.contextual_enabled_for(source)
+            && !self.func_supers.contains_key(&role)
+            && self.inverse_of.is_empty()
+            && self
+                .s
+                .get(target.as_u32() as usize)
+                .is_some_and(|row| row.contains(&local_type))
+        {
+            return;
+        }
         let fi = local_type.as_u32() as usize;
         if self.active_forall_by_filler.len() <= fi {
             self.active_forall_by_filler
@@ -3051,6 +3068,11 @@ impl ElClassifier {
         target: ConceptName,
         pending: &mut VecDeque<(ConceptName, ConceptName)>,
     ) {
+        let target_is_cr2_closed = pending.is_empty();
+        let can_skip_redundant_filler = target_is_cr2_closed
+            && !self.func_supers.contains_key(&role)
+            && self.inverse_of.is_empty();
+        let target_row = self.s.get(target.as_u32() as usize);
         let mut groups: FxMap<SmallVec<[ConceptName; 4]>, SmallVec<[ConceptName; 4]>> =
             FxMap::default();
         for &source in sources {
@@ -3059,10 +3081,24 @@ impl ElClassifier {
                 .get(&(role, source, target))
                 .into_iter()
                 .flat_map(|fillers| fillers.iter().copied())
+                .filter(|f| {
+                    !(can_skip_redundant_filler
+                        && !self.contextual_enabled_for(source)
+                        && target_row.is_some_and(|row| row.contains(f)))
+                })
                 .collect();
+            if fillers.is_empty()
+                && can_skip_redundant_filler
+                && !self.contextual_enabled_for(source)
+            {
+                continue;
+            }
             fillers.sort_unstable();
             fillers.dedup();
             groups.entry(fillers).or_default().push(source);
+        }
+        if groups.is_empty() {
+            return;
         }
         let super_roles: SmallVec<[RoleName; 8]> = self
             .role_super_closure
@@ -3071,7 +3107,6 @@ impl ElClassifier {
             .flat_map(|roles| roles.iter().copied().skip(1))
             .filter(|sr| self.cr4_by_role.contains_key(sr))
             .collect();
-        let target_is_cr2_closed = pending.is_empty();
         for (fillers, sources) in groups {
             let (local_types, generation, dependencies) =
                 self.local_filler_closure_many_impl(target, &fillers, target_is_cr2_closed);

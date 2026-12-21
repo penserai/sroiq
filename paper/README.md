@@ -30,14 +30,15 @@ and raw empirical benchmark datasets accompanying:
 | `lean/SroiqProofs/Track6Frontiers.lean` | **Theorem 8a–8d**: Generalized qualified `AtMost(k)` pigeonhole unsatisfiability, native dense `Rat` (`mkRat`) interval refutation soundness + open-interval witness, `O(1)` `NonemptyFastIndex` early-exit soundness, & immutable-snapshot SHIF coupling decline latching exactness |
 | `lean/SroiqProofs/Track7Frontiers.lean` | **Theorem 9a–9e**: Individual-model non-subsumption pruning, component-local automorphism soundness, arbitrary-$k$ `List.Nodup` cardinality refutation, gap-free IEEE 754 order-rank soundness, & product-DFA disjointness induction |
 | `lean/SroiqProofs/Track8Frontiers.lean` | **Theorem 10a–10d**: Separating empty-closure refutation soundness & necessity counterexample, monotonic snapshot IDs preventing ABA cache aliasing, inert-type pre-filtering completeness, & CR2-closed seeding completeness |
+| `lean/SroiqProofs/Track9Frontiers.lean` | **Theorem 11a–11h**: Canonical-model non-subsumption & realization-denial harvesting soundness, vacuous property domain/range conservative removal, ABox-free TBox taxonomy reduction, necessary $\bot$-locality activator soundness, disjunctive equivalence splitting, Horn-strengthening sandwich completeness, & redundant edge-local filler skip exactness |
 | `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates` / `kernel_cert` (22 kernel-replayed proofs), verified via `by decide`, constructive modus ponens, `rcases`/Skolem, `AtMost(k)` pigeonhole & arbitrary-$k$ `List.Nodup`, `Eq.subst`, `Int`/temporal/IEEE-rank/`String.length` `omega`, native dense `Rat`, `Bool` `cases`, & inline-DFA regex induction |
-| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 105 exported theorems & certificates |
+| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 114 exported theorems & certificates |
 | `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
 | `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
 | `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
-| `data/ore2015_6track_summary.json` | Post-Track-8 per-track ORE 2015 summary (`73/73` SROIQ completions, `0` mismatches, `0` SROIQ timeouts, `69–3` / `95.8%` wins vs. Konclude, `3.15×` aggregate / `8.05×` geomean / `9.66×` median, all 6/6 tracks aggregate faster, 5/6 100% sweeps) |
+| `data/ore2015_6track_summary.json` | Post-Track-9 per-track ORE 2015 summary (`73/73` SROIQ completions, `0` mismatches, `0` SROIQ timeouts, **`72–0` / `100.0%` clean sweep across all 6/6 tracks** vs. Konclude, `3.77×` aggregate / `10.30×` geomean / `11.06×` median) |
 | `data/ore2015_expanded_180_per_ontology.csv` | Expanded 180-ontology ORE 2015 external-validity panel (6 tracks × 30 ranks, 160 MiB guard, 30 s timeout, up to 132.5 MiB / 891k axioms) |
-| `data/ore2015_expanded_180_summary.json` | Expanded 180-ontology ORE 2015 summary (`178/180` non-skipped incl. 31 $>20$ MiB ontologies, `156–13` / `92.3%` wins vs. Konclude, `3.91×` aggregate / `7.50×` geomean / `9.81×` median, `0` true SROIQ mismatches) |
+| `data/ore2015_expanded_180_summary.json` | Post-Track-9 expanded 180-ontology ORE 2015 summary (`178/180` non-skipped incl. 31 $>20$ MiB ontologies, **`0/30` SROIQ `dl_classification` timeouts** incl. NCI Thesaurus `ore_ont_6682.owl` winning in `6.18 s` vs. Konclude's `8.08 s`, `160–8` / `95.2%` wins vs. Konclude, `3.32×` aggregate / `7.77×` geomean / `9.52×` median, `0` true SROIQ mismatches) |
 | `data/head_to_head_reasoners.csv` | Cold-process 3-run median comparison vs. Konclude v0.7.0 and HermiT 1.4.5 |
 | `data/docker_triple_stores_uobm.csv` | Live Dockerized GraphDB Free 10.8.1 & Virtuoso 7 (`rdfs_rule_set` + default) vs. SROIQ on `UOBM-DL-1` |
 | `data/scale_stress_lubm.csv` | Linear $O(N)$ scaling & Leapfrog Triejoin WCOJ (`LUBM-1`–`LUBM-200`, up to 90,200 individuals / 282,232 axioms) |
@@ -65,7 +66,7 @@ cd paper/lean
 
 Expected final line:
 ```text
-==> PASS: 105 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 114 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
 ```
 
 ## 2. Verify Cryptographic Checksums

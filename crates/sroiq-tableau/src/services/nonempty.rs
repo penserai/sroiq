@@ -8794,7 +8794,13 @@ mod tests {
     fn direct_disjoint_denial_nested_scans_respect_the_query_work_limit() {
         let mut source = Ontology::new();
         let target = source.interner_mut().intern_concept("Target");
+        let unrelated = source.interner_mut().intern_concept("Unrelated");
+        let no_disjoint = source.interner_mut().intern_concept("NoDisjoint");
         let individual = source.interner_mut().intern_individual("x");
+        source.add_axiom(Axiom::DisjointClasses(vec![
+            Concept::Named(target),
+            Concept::Named(unrelated),
+        ]));
         for index in 0..300 {
             let class = source
                 .interner_mut()
@@ -8806,6 +8812,15 @@ mod tests {
         }
         let session = ReasonerSession::from_ontology(source).unwrap();
         assert_eq!(session.check_consistency(), Consistency::Consistent);
+        // Concepts absent from every DisjointClasses axiom short-circuit in O(1)
+        // without consuming symmetry-query budget.
+        assert!(
+            session
+                .checked_disjoint_instance_denial(individual, no_disjoint, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(session.symmetry_query_stats().queries, 0);
         assert!(
             session
                 .checked_disjoint_instance_denial(individual, target, None)

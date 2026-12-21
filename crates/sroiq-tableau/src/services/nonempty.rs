@@ -51,6 +51,10 @@ pub(crate) struct NonemptyFastIndex {
     has_singleton_nominal_carrier: bool,
     /// Whether any binary `EquivalentClasses` defines a finite nominal enumeration.
     has_finite_nominal_def: bool,
+    /// Concepts appearing as named members of any `DisjointClasses` axiom.
+    has_disjoint_class: Vec<bool>,
+    /// Concepts appearing in any `SubClassOf(_, Or([Named(_), Named(_)]))` axiom.
+    has_binary_or_super: Vec<bool>,
 }
 
 impl NonemptyFastIndex {
@@ -60,6 +64,8 @@ impl NonemptyFastIndex {
         let concept_count = source.interner().concept_count();
         let mut binary_named_def_count = vec![0u8; concept_count];
         let mut has_forall_subclass = vec![false; concept_count];
+        let mut has_disjoint_class = vec![false; concept_count];
+        let mut has_binary_or_super = vec![false; concept_count];
         let mut has_singleton_nominal_carrier = false;
         let mut has_finite_nominal_def = false;
 
@@ -136,6 +142,30 @@ impl NonemptyFastIndex {
                     }
                     has_forall_subclass[idx] = true;
                 }
+                Axiom::SubClassOf(_, Concept::Or(options)) if options.len() == 2 => {
+                    if let (Concept::Named(left), Concept::Named(right)) =
+                        (&options[0], &options[1])
+                    {
+                        for &c in &[left, right] {
+                            let idx = c.as_u32() as usize;
+                            if idx >= has_binary_or_super.len() {
+                                has_binary_or_super.resize(idx + 1, false);
+                            }
+                            has_binary_or_super[idx] = true;
+                        }
+                    }
+                }
+                Axiom::DisjointClasses(classes) => {
+                    for expr in classes {
+                        if let Some(c) = expr.as_named() {
+                            let idx = c.as_u32() as usize;
+                            if idx >= has_disjoint_class.len() {
+                                has_disjoint_class.resize(idx + 1, false);
+                            }
+                            has_disjoint_class[idx] = true;
+                        }
+                    }
+                }
                 Axiom::ClassAssertion(Concept::Named(c), _) => {
                     can_be_empty.insert(*c, false);
                 }
@@ -172,6 +202,8 @@ impl NonemptyFastIndex {
             has_forall_subclass,
             has_singleton_nominal_carrier,
             has_finite_nominal_def,
+            has_disjoint_class,
+            has_binary_or_super,
         }
     }
 
@@ -186,6 +218,22 @@ impl NonemptyFastIndex {
     #[inline]
     fn has_forall_subclass(&self, class: ConceptName) -> bool {
         self.has_forall_subclass
+            .get(class.as_u32() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn has_disjoint_class(&self, class: ConceptName) -> bool {
+        self.has_disjoint_class
+            .get(class.as_u32() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn has_binary_or_super(&self, class: ConceptName) -> bool {
+        self.has_binary_or_super
             .get(class.as_u32() as usize)
             .copied()
             .unwrap_or(false)
@@ -6438,6 +6486,11 @@ impl ReasonerSession {
         if !authority.is_for(source)
             || source.len() > MAX_SYMMETRY_AXIOMS
             || !source.interner().is_public_concept(class)
+            || !self
+                .compiled()
+                .nonempty_fast_index
+                .get_or_init(|| NonemptyFastIndex::build(source))
+                .has_disjoint_class(class)
         {
             return Ok(None);
         }
@@ -6495,6 +6548,14 @@ impl ReasonerSession {
                 _consistency: authority,
                 _class: class,
             }));
+        }
+        if !self
+            .compiled()
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source))
+            .has_binary_or_super(class)
+        {
+            return Ok(None);
         }
         authority.run_symmetry_query(token, |budget| {
             for (_, axiom) in source.axioms() {

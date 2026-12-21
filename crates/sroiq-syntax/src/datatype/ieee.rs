@@ -348,3 +348,34 @@ impl IeeeDomain {
         Self::from_intervals(self.kind, gaps)
     }
 }
+
+/// Parse a non-NaN `xsd:float` or `xsd:double` literal into its gap-free,
+/// strictly order-preserving integer rank over `[-∞, +∞]` (canonicalizing
+/// `-0.0` to `+0.0` so numeric equality and ordered facets match IEEE 754 and
+/// OWL 2 §4.3 identically, including adjacent discrete floats differing by 1).
+#[must_use]
+pub fn parse_ieee_order_rank(datatype: &Datatype, lexical: &str) -> Option<i128> {
+    match datatype {
+        Datatype::Float => {
+            let v = FloatChecker::parse_value(lexical).ok()?;
+            if v.is_nan() {
+                return None;
+            }
+            let canonical_bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+            let raw = Kind::Float.rank(u64::from(canonical_bits));
+            let rank = if v < 0.0 { raw + 1 } else { raw };
+            Some(i128::from(rank))
+        }
+        Datatype::Double => {
+            let v = DoubleChecker::parse_value(lexical).ok()?;
+            if v.is_nan() {
+                return None;
+            }
+            let canonical_bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+            let raw = Kind::Double.rank(canonical_bits);
+            let rank = if v < 0.0 { raw + 1 } else { raw };
+            Some(i128::from(rank))
+        }
+        _ => None,
+    }
+}

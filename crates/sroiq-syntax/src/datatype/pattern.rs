@@ -1162,6 +1162,139 @@ fn canonical_block_name(name: &str) -> String {
         .collect()
 }
 
+/// Complete, minimal-boundary deterministic finite automaton compiled from an
+/// XSD 1.1 regular expression (`Facet::Pattern`) for kernel-replayed Lean 4
+/// proof export.
+///
+/// States are indexed `0..num_states`. Every state's `transitions` list holds
+/// sorted, disjoint inclusive Unicode scalar value intervals `(lo, hi, next)`
+/// covering all non-sink edges; any code point not matched transitions to
+/// `sink_state` (which is always non-accepting and self-looping).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompiledPatternDfa {
+    pub num_states: usize,
+    pub start: usize,
+    pub sink: usize,
+    pub accept: Vec<bool>,
+    pub transitions: Vec<Vec<(u32, u32, usize)>>,
+}
+
+impl CompiledPatternDfa {
+    /// Evaluate whether `value` is accepted by this DFA.
+    #[must_use]
+    pub fn is_match(&self, value: &str) -> bool {
+        let mut q = self.start;
+        for ch in value.chars() {
+            q = self.step(q, ch as u32);
+        }
+        self.accept.get(q).copied().unwrap_or(false)
+    }
+
+    /// Execute one deterministic transition on Unicode scalar `code`.
+    #[must_use]
+    pub fn step(&self, state: usize, code: u32) -> usize {
+        if let Some(edges) = self.transitions.get(state) {
+            for &(lo, hi, next) in edges {
+                if code >= lo && code <= hi {
+                    return next;
+                }
+            }
+        }
+        self.sink
+    }
+}
+
+/// Determinize an XSD 1.1 regex pattern into a bounded [`CompiledPatternDfa`].
+///
+/// Fails closed (`None`) if the pattern is invalid or determinization exceeds
+/// `max_states`.
+#[must_use]
+pub fn compile_xsd_pattern_dfa(source: &str, max_states: usize) -> Option<CompiledPatternDfa> {
+    if max_states < 2 {
+        return None;
+    }
+    let pat = XsdPattern::compile(source).ok()?;
+    let nfa = &pat.nfa;
+    let start_sub = nfa.start_subset();
+
+    let mut state_map: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+    let mut subsets: Vec<Vec<usize>> = Vec::new();
+    let mut accept: Vec<bool> = Vec::new();
+    let mut transitions: Vec<Vec<(u32, u32, usize)>> = Vec::new();
+
+    // State 0 is always the dedicated non-accepting sink state (empty NFA subset).
+    state_map.insert(Vec::new(), 0);
+    subsets.push(Vec::new());
+    accept.push(false);
+    transitions.push(Vec::new());
+
+    let start = if let Some(&id) = state_map.get(&start_sub) {
+        id
+    } else {
+        let id = subsets.len();
+        state_map.insert(start_sub.clone(), id);
+        subsets.push(start_sub);
+        accept.push(nfa.accepts(&subsets[id]));
+        transitions.push(Vec::new());
+        id
+    };
+
+    let mut cursor = 1usize;
+    while cursor < subsets.len() {
+        let sub = subsets[cursor].clone();
+        let mut boundaries = vec![0u32, 0x11_0000];
+        nfa.add_boundaries(&sub, &mut boundaries);
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut edges: Vec<(u32, u32, usize)> = Vec::new();
+        for win in boundaries.windows(2) {
+            let lo = win[0];
+            let hi_excl = win[1];
+            if lo >= hi_excl {
+                continue;
+            }
+            let hi = hi_excl - 1;
+            let next_sub = nfa.step(&sub, lo);
+            let next_id = if let Some(&id) = state_map.get(&next_sub) {
+                id
+            } else {
+                if subsets.len() >= max_states {
+                    return None;
+                }
+                let id = subsets.len();
+                let acc = nfa.accepts(&next_sub);
+                state_map.insert(next_sub.clone(), id);
+                subsets.push(next_sub);
+                accept.push(acc);
+                transitions.push(Vec::new());
+                id
+            };
+            if next_id == 0 {
+                continue;
+            }
+            if let Some(last) = edges.last_mut()
+                && last.2 == next_id
+                && last.1 + 1 == lo
+            {
+                last.1 = hi;
+            } else {
+                edges.push((lo, hi, next_id));
+            }
+        }
+        transitions[cursor] = edges;
+        cursor += 1;
+    }
+
+    Some(CompiledPatternDfa {
+        num_states: subsets.len(),
+        start,
+        sink: 0,
+        accept,
+        transitions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

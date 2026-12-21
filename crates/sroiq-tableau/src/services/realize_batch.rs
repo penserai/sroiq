@@ -129,6 +129,134 @@ impl ReasonerSession {
         };
 
         let mut total_attempts = 0usize;
+
+        // Pass 0 (Track 7A): cross-class chunked mega-batch over all unresolved
+        // pairs absent from `model_pos_labels`. On ontologies with hundreds or
+        // thousands of classes (e.g. ORE 2015 SHOIN benchmarks), refuting
+        // non-entailed denials across all classes in 1–4 tableau calls avoids
+        // exhausting `MAX_TOTAL_ATTEMPTS` after the first 64 classes.
+        if by_class.len() > 8 {
+            let mut mega_pairs: Vec<(IndividualName, ConceptName)> = Vec::new();
+            for &class in probe_order {
+                let Some(inds) = by_class.get(&class) else {
+                    continue;
+                };
+                for &ind in inds {
+                    if !witnessed.contains(&(ind, class))
+                        && !model_pos_labels.contains(&(ind, class))
+                    {
+                        mega_pairs.push((ind, class));
+                    }
+                }
+            }
+            const MAX_MEGA_ATTEMPTS: usize = 16;
+            const MAX_MEGA_CHUNK_ATTEMPTS: usize = 4;
+            for chunk in mega_pairs.chunks(CHUNK_SIZE) {
+                if total_attempts >= MAX_MEGA_ATTEMPTS {
+                    break;
+                }
+                let mut pending = vec![(0usize, chunk.len())];
+                let mut chunk_attempts = 0usize;
+                while let Some((start, end)) = pending.pop() {
+                    if chunk_attempts >= MAX_MEGA_CHUNK_ATTEMPTS
+                        || total_attempts >= MAX_MEGA_ATTEMPTS
+                    {
+                        break;
+                    }
+                    if token.is_cancelled() {
+                        return Err(ReasonerError::Cancelled);
+                    }
+                    let active_denials: Vec<_> = chunk[start..end]
+                        .iter()
+                        .copied()
+                        .filter(|pair| !witnessed.contains(pair))
+                        .collect();
+                    if active_denials.is_empty() {
+                        continue;
+                    }
+                    chunk_attempts += 1;
+                    total_attempts += 1;
+                    REALIZE_BATCH_DENIAL_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+
+                    let verdict = if let Some(base) = reusable_base.as_mut() {
+                        base.reset_to_seed_state();
+                        match base
+                            .probe_named_class_assertions_batch_reusable(
+                                &active_denials,
+                                Some(token),
+                            )
+                            .map_err(|_| ReasonerError::Cancelled)?
+                        {
+                            Some(v) => {
+                                if matches!(v, Consistency::Consistent) {
+                                    witnessed.extend(active_denials.iter().copied());
+                                    harvest_neg_witnesses(base, &mut witnessed);
+                                }
+                                v
+                            }
+                            None => {
+                                reusable_base = None;
+                                let augmentations: Vec<_> = active_denials
+                                    .iter()
+                                    .map(|&(individual, c)| {
+                                        Axiom::ClassAssertion(
+                                            Concept::not(Concept::named(c)),
+                                            individual,
+                                        )
+                                    })
+                                    .collect();
+                                let extended = batch_base
+                                    .extend_with_batch_augmentation_with_source_sync(
+                                        &augmentations,
+                                    );
+                                let mut reasoner = AlchReasoner::for_compiled(Arc::new(extended))
+                                    .with_forall_mode(self.forall_mode)
+                                    .with_population_reasoning(self.population_reasoning)
+                                    .with_reasoning_limits(self.reasoning_limits)
+                                    .with_process_admission(Arc::clone(&self.process_admission));
+                                let v = reasoner.check_consistency_with_cancel(token)?;
+                                if matches!(v, Consistency::Consistent) {
+                                    witnessed.extend(active_denials.iter().copied());
+                                    harvest_neg_witnesses(&reasoner, &mut witnessed);
+                                }
+                                v
+                            }
+                        }
+                    } else {
+                        let augmentations: Vec<_> = active_denials
+                            .iter()
+                            .map(|&(individual, c)| {
+                                Axiom::ClassAssertion(Concept::not(Concept::named(c)), individual)
+                            })
+                            .collect();
+                        let extended = batch_base
+                            .extend_with_batch_augmentation_with_source_sync(&augmentations);
+                        let mut reasoner = AlchReasoner::for_compiled(Arc::new(extended))
+                            .with_forall_mode(self.forall_mode)
+                            .with_population_reasoning(self.population_reasoning)
+                            .with_reasoning_limits(self.reasoning_limits)
+                            .with_process_admission(Arc::clone(&self.process_admission));
+                        let v = reasoner.check_consistency_with_cancel(token)?;
+                        if matches!(v, Consistency::Consistent) {
+                            witnessed.extend(active_denials.iter().copied());
+                            harvest_neg_witnesses(&reasoner, &mut witnessed);
+                        }
+                        v
+                    };
+
+                    match verdict {
+                        Consistency::Consistent => {}
+                        Consistency::Inconsistent | Consistency::Unknown if end - start > 1 => {
+                            let middle = start + (end - start) / 2;
+                            pending.push((middle, end));
+                            pending.push((start, middle));
+                        }
+                        Consistency::Inconsistent | Consistency::Unknown => {}
+                    }
+                }
+            }
+        }
+
         'classes: for &class in probe_order {
             if total_attempts >= MAX_TOTAL_ATTEMPTS {
                 break;

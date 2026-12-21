@@ -99,6 +99,15 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.nonempty_fast_index_sound
 #print axioms SroiqProofs.shif_coupling_decline_latch_sound
 
+-- Theorem 9: Individual-Model Non-Subsumption Pruning, Incident-Only Component
+-- Automorphism, Arbitrary-`k` `List.Nodup` Cardinality, Discrete IEEE-754 Order
+-- Rank, & Product-DFA Regex Disjointness
+#print axioms SroiqProofs.individual_witness_refutes_subsumption
+#print axioms SroiqProofs.component_local_automorphism_sound
+#print axioms SroiqProofs.list_nodup_atmost_atleast_unsat
+#print axioms SroiqProofs.ieee_rank_order_iso_unsat
+#print axioms SroiqProofs.dfa_product_invariant_disjoint
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)
@@ -123,3 +132,11 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqKernel_string_length_omega_clash.string_length_omega_clash
 #print axioms SroiqKernel_string_oneof_length_clash.string_oneof_length_clash
 #print axioms SroiqKernel_func_data_string_clash.func_data_string_clash
+#print axioms SroiqKernel_at_most_10_list_nodup.at_most_10_list_nodup
+#print axioms SroiqKernel_at_most_8_lifted_nodup.at_most_8_lifted_nodup
+#print axioms SroiqKernel_at_most_7_explicit_clique.at_most_7_explicit_clique
+#print axioms SroiqKernel_datetime_tz_omega_clash.datetime_tz_omega_clash
+#print axioms SroiqKernel_double_discrete_gap_clash.double_discrete_gap_clash
+#print axioms SroiqKernel_string_pattern_oneof_clash.string_pattern_oneof_clash
+#print axioms SroiqKernel_string_pattern_disjoint_clash.string_pattern_disjoint_clash
+#print axioms SroiqKernel_string_pattern_minlen_clash.string_pattern_minlen_clash

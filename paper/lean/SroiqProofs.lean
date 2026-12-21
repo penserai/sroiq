@@ -8,5 +8,6 @@ import SroiqProofs.StratifiedDatalog
 import SroiqProofs.Track4Frontiers
 import SroiqProofs.Track5Frontiers
 import SroiqProofs.Track6Frontiers
+import SroiqProofs.Track7Frontiers
 import SroiqProofs.WcojSoundness
 import SroiqProofs.ExportedCertificates

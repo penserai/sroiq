@@ -9,13 +9,13 @@
     "sroiq_timeouts_20s": 0,
     "reference_timeouts_20s": 2,
     "both_timed_vs_konclude": 13,
-    "sroiq_wins": 12,
-    "konclude_wins": 1,
-    "sroiq_total_s": 10.726,
-    "konclude_total_s": 10.544,
-    "aggregate_speedup": 0.98,
-    "geomean_speedup": 5.19,
-    "median_speedup": 8.22
+    "sroiq_wins": 13,
+    "konclude_wins": 0,
+    "sroiq_total_s": 5.995,
+    "konclude_total_s": 10.28,
+    "aggregate_speedup": 1.71,
+    "geomean_speedup": 5.53,
+    "median_speedup": 7.52
   },
   {
     "track": "dl_consistency",
@@ -29,11 +29,11 @@
     "both_timed_vs_konclude": 12,
     "sroiq_wins": 12,
     "konclude_wins": 0,
-    "sroiq_total_s": 0.284,
-    "konclude_total_s": 2.28,
-    "aggregate_speedup": 8.02,
-    "geomean_speedup": 9.65,
-    "median_speedup": 9.47
+    "sroiq_total_s": 0.235,
+    "konclude_total_s": 1.996,
+    "aggregate_speedup": 8.49,
+    "geomean_speedup": 10.01,
+    "median_speedup": 10.78
   },
   {
     "track": "dl_instantiation",
@@ -47,10 +47,10 @@
     "both_timed_vs_konclude": 11,
     "sroiq_wins": 8,
     "konclude_wins": 3,
-    "sroiq_total_s": 3.89,
-    "konclude_total_s": 9.57,
-    "aggregate_speedup": 2.46,
-    "geomean_speedup": 4.39,
+    "sroiq_total_s": 3.82,
+    "konclude_total_s": 10.18,
+    "aggregate_speedup": 2.66,
+    "geomean_speedup": 4.69,
     "median_speedup": 10.33
   },
   {
@@ -65,11 +65,11 @@
     "both_timed_vs_konclude": 13,
     "sroiq_wins": 13,
     "konclude_wins": 0,
-    "sroiq_total_s": 0.621,
-    "konclude_total_s": 4.337,
-    "aggregate_speedup": 6.98,
-    "geomean_speedup": 9.78,
-    "median_speedup": 11.09
+    "sroiq_total_s": 0.577,
+    "konclude_total_s": 4.425,
+    "aggregate_speedup": 7.67,
+    "geomean_speedup": 9.31,
+    "median_speedup": 9.64
   },
   {
     "track": "el_consistency",
@@ -83,11 +83,11 @@
     "both_timed_vs_konclude": 12,
     "sroiq_wins": 12,
     "konclude_wins": 0,
-    "sroiq_total_s": 0.158,
-    "konclude_total_s": 1.573,
-    "aggregate_speedup": 9.96,
-    "geomean_speedup": 10.85,
-    "median_speedup": 11.33
+    "sroiq_total_s": 0.21,
+    "konclude_total_s": 1.517,
+    "aggregate_speedup": 7.23,
+    "geomean_speedup": 7.92,
+    "median_speedup": 9.0
   },
   {
     "track": "el_instantiation",
@@ -101,10 +101,10 @@
     "both_timed_vs_konclude": 11,
     "sroiq_wins": 11,
     "konclude_wins": 0,
-    "sroiq_total_s": 1.1,
-    "konclude_total_s": 10.54,
-    "aggregate_speedup": 9.58,
-    "geomean_speedup": 16.88,
-    "median_speedup": 25.0
+    "sroiq_total_s": 0.74,
+    "konclude_total_s": 8.02,
+    "aggregate_speedup": 10.84,
+    "geomean_speedup": 14.54,
+    "median_speedup": 20.0
   }
 ]

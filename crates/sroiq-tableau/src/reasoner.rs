@@ -34,7 +34,6 @@
 //! that gets the end-to-end pipeline lit up.
 
 use crate::agenda::{Agenda, AgendaCheckpoint, AgendaMetrics, AgendaSelection};
-use sroiq_syntax::FxSet;
 use crate::engine::{NiMintError, NiRuleCheckpoint, Tableau};
 use crate::ground::GroundAtom;
 use crate::matcher::{ClausePlan, Firing, InterestIndex, Matcher, Substitution, build_plan};
@@ -57,6 +56,7 @@ use sroiq_normalize::definitions::{DefinitionLimits, DefinitionPlan, SourceOrigi
 use sroiq_normalize::structural::Definition;
 use sroiq_normalize::{Clausifier, ClausifierState};
 use sroiq_rbox::{CompiledRBox, RegularityError, compile_rbox};
+use sroiq_syntax::FxSet;
 use sroiq_syntax::datatype::Literal;
 use sroiq_syntax::datatype::{
     DataVarId, SymbolicDataNetwork, SymbolicDataOutcome, SymbolicReasonId,
@@ -2308,8 +2308,17 @@ fn retained_maximum_record_count(maxima: &[DataWitnessMaximum]) -> usize {
 /// augmentation identity (and resolve any digest collision by full equality).
 /// Pointer identity is useful only while its owning snapshot remains alive;
 /// a pointer or a preferred private label is not a cross-session semantic key.
+fn next_compiled_ontology_id() -> u64 {
+    static NEXT_COMPILED_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_COMPILED_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledOntology {
+    /// Monotonically unique compile snapshot identity used to key thread-local
+    /// reasoner caches without ABA pointer-reuse aliasing when an earlier
+    /// `Arc<CompiledOntology>` is dropped and its heap address recycled.
+    pub(crate) compiled_id: u64,
     pub absorbed: Vec<DlClause>,
     pub plans: Vec<ClausePlan>,
     pub interest: InterestIndex,
@@ -2353,7 +2362,8 @@ pub struct CompiledOntology {
     /// A guarded fallback must replay these, not only the public source snapshot.
     unrewritten_augmentations: Arc<Vec<Axiom>>,
     pub(crate) builtin_roles: crate::builtins::BuiltinRoles,
-    pub(crate) nonempty_fast_index: Arc<std::sync::OnceLock<crate::services::nonempty::NonemptyFastIndex>>,
+    pub(crate) nonempty_fast_index:
+        Arc<std::sync::OnceLock<crate::services::nonempty::NonemptyFastIndex>>,
     /// Cached result of `crate::rl::realize_supported_validated(&self.source_ontology)`
     /// so repeated `object_property_values` / `is_related` / WCOJ calls check
     /// RL-exact eligibility in O(1) instead of rescanning all source axioms.
@@ -2907,6 +2917,7 @@ impl CompiledOntology {
         let merge_interactions = Arc::new(compute_merge_interactions(&definitions, &absorbed));
 
         Ok(Self {
+            compiled_id: next_compiled_ontology_id(),
             absorbed,
             plans,
             interest,
@@ -3282,6 +3293,7 @@ impl CompiledOntology {
             ))
         };
         Self {
+            compiled_id: next_compiled_ontology_id(),
             absorbed,
             plans,
             interest,
@@ -3419,6 +3431,7 @@ impl CompiledOntology {
         );
 
         let extended = Self {
+            compiled_id: next_compiled_ontology_id(),
             absorbed: self.absorbed.clone(),
             plans: self.plans.clone(),
             interest: self.interest.clone(),
@@ -3563,6 +3576,7 @@ impl CompiledOntology {
         );
 
         let extended = Self {
+            compiled_id: next_compiled_ontology_id(),
             absorbed: self.absorbed.clone(),
             plans: self.plans.clone(),
             interest: self.interest.clone(),
@@ -3681,6 +3695,7 @@ impl CompiledOntology {
         );
 
         let extended = Self {
+            compiled_id: next_compiled_ontology_id(),
             absorbed: self.absorbed.clone(),
             plans: self.plans.clone(),
             interest: self.interest.clone(),
@@ -5910,10 +5925,7 @@ impl AlchReasoner {
                     ..
                 } => matches!(
                     compiled.definitions.get(c),
-                    Some(
-                        Definition::Forall(..)
-                            | Definition::Exists(_, Concept::Nominal(_))
-                    )
+                    Some(Definition::Forall(..) | Definition::Exists(_, Concept::Nominal(_)))
                 ),
                 Firing::RuleExpansion { .. } => false,
             }
@@ -5958,12 +5970,10 @@ impl AlchReasoner {
             } else {
                 let mut preparation =
                     joint_datatypes::PreparationBudget::new(self.active_cancel_token.clone());
-                let selected = self
-                    .tableau
-                    .work_queue
-                    .select_by_stable_priority(|f| u8::from(!is_det(&compiled, f)), || {
-                        preparation.charge()
-                    });
+                let selected = self.tableau.work_queue.select_by_stable_priority(
+                    |f| u8::from(!is_det(&compiled, f)),
+                    || preparation.charge(),
+                );
                 if preparation.was_cancelled() {
                     self.bulk_rule_cancelled = true;
                     return Err(crate::cancel::Cancelled);
@@ -6113,7 +6123,11 @@ impl AlchReasoner {
         reasoner.population_reasoning = self.population_reasoning;
         reasoner.reasoning_limits = self.reasoning_limits;
         reasoner.disjunct_order = self.disjunct_order;
-        reasoner.agenda_order = if reasoner.compiled.blocking_backflow.has_nominal_sensitivity() {
+        reasoner.agenda_order = if reasoner
+            .compiled
+            .blocking_backflow
+            .has_nominal_sensitivity()
+        {
             AgendaOrder::DeterministicFirst
         } else {
             self.agenda_order
@@ -9190,7 +9204,11 @@ impl AlchReasoner {
                         self.bulk_rule_cancelled = true;
                         return;
                     }
-                    for successor in self.tableau.abox.successors(canonical_to, Role::Atomic(*r2)) {
+                    for successor in self
+                        .tableau
+                        .abox
+                        .successors(canonical_to, Role::Atomic(*r2))
+                    {
                         if !preparation.charge() {
                             self.bulk_rule_cancelled = true;
                             return;
@@ -9211,8 +9229,8 @@ impl AlchReasoner {
                             ) {
                                 continue;
                             }
-                            let dr_only =
-                                root_level && !self.compiled.observed_edge_roles.full.contains(&sup);
+                            let dr_only = root_level
+                                && !self.compiled.observed_edge_roles.full.contains(&sup);
                             if dr_only {
                                 let has_out = pending_dr_out.contains(&(canonical_from, sup))
                                     || self
@@ -9232,7 +9250,8 @@ impl AlchReasoner {
                                     continue;
                                 }
                             }
-                            let projected = retained.saturating_add(actions.len()).saturating_add(1);
+                            let projected =
+                                retained.saturating_add(actions.len()).saturating_add(1);
                             if projected > limit {
                                 rejected = Some(projected);
                                 break 'chains;
@@ -9267,11 +9286,7 @@ impl AlchReasoner {
                     let Role::Atomic(r1) = edge_role else {
                         continue;
                     };
-                    let Some(supers) = self
-                        .compiled
-                        .absorption
-                        .chain_role_supers
-                        .get(&(r1, role))
+                    let Some(supers) = self.compiled.absorption.chain_role_supers.get(&(r1, role))
                     else {
                         continue;
                     };
@@ -10492,10 +10507,8 @@ impl AlchReasoner {
             .retained_branch_alternatives
             .checked_sub(dropped_alts)
             .expect("retained_branch_alternatives underflow on parallel split");
-        self.search_profile.parallel_branch_splits = self
-            .search_profile
-            .parallel_branch_splits
-            .saturating_add(1);
+        self.search_profile.parallel_branch_splits =
+            self.search_profile.parallel_branch_splits.saturating_add(1);
 
         let num_siblings = total_disjuncts - start_disjunct;
         let mut sibling_workers: Vec<AlchReasoner> = Vec::with_capacity(num_siblings);
@@ -10651,9 +10664,11 @@ impl AlchReasoner {
             || sibling_outcomes
                 .iter()
                 .any(|(w, _)| w.tableau.had_incomplete_role_provenance);
-        let first_halt = self
-            .last_resource_halt
-            .or_else(|| sibling_outcomes.iter().find_map(|(w, _)| w.last_resource_halt));
+        let first_halt = self.last_resource_halt.or_else(|| {
+            sibling_outcomes
+                .iter()
+                .find_map(|(w, _)| w.last_resource_halt)
+        });
 
         self.parallel_branch_depth = orig_depth;
         self.shared_iteration_budget = orig_budget;
@@ -11244,8 +11259,8 @@ impl AlchReasoner {
             // per-edge growth or oscillation: grow in 256 KiB quanta (falling
             // back to exact `needed` near a tight ceiling) and only shrink when
             // at least one quantum can be released.
-            let should_resize = needed > current
-                || current.saturating_sub(needed) >= ADMISSION_RESIZE_QUANTUM;
+            let should_resize =
+                needed > current || current.saturating_sub(needed) >= ADMISSION_RESIZE_QUANTUM;
             if should_resize {
                 let token = self.active_cancel_token.clone();
                 let mut reservation = self
@@ -12150,7 +12165,8 @@ impl AlchReasoner {
                     candidates.push((n, proof));
                 }
             }
-            if preparation.was_cancelled() || (!candidates.is_empty() && !preparation.checkpoint()) {
+            if preparation.was_cancelled() || (!candidates.is_empty() && !preparation.checkpoint())
+            {
                 return self.cancelled_object_completion();
             }
             for &(n, proof) in &candidates {
@@ -32733,11 +32749,7 @@ mod tests {
                 whole,
                 g,
             ));
-            ontology.add_axiom(Axiom::ObjectPropertyAssertion(
-                Role::Atomic(in_taxon),
-                g,
-                t,
-            ));
+            ontology.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(in_taxon), g, t));
         }
 
         let compiled = Arc::new(CompiledOntology::compile(ontology).unwrap());
@@ -32868,9 +32880,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(base_verdict, Consistency::Consistent);
-        let (verdict, _) = seeded
-            .probe_named_satisfiable_extracting(a, None)
-            .unwrap();
+        let (verdict, _) = seeded.probe_named_satisfiable_extracting(a, None).unwrap();
         assert_eq!(
             verdict,
             Consistency::Consistent,
@@ -37328,9 +37338,10 @@ mod definition_fallback_tests {
         let tax = session.classify().unwrap();
         assert!(tax.direct_subsumptions.contains(&(c, d)));
         assert!(!tax.direct_subsumptions.contains(&(d, c)));
-        assert!(tax
-            .direct_subsumptions
-            .contains(&(unrelated_sub, unrelated_sup)));
+        assert!(
+            tax.direct_subsumptions
+                .contains(&(unrelated_sub, unrelated_sup))
+        );
     }
 
     #[test]
@@ -37375,9 +37386,10 @@ mod definition_fallback_tests {
         let tax = session.classify().unwrap();
         assert!(tax.direct_subsumptions.contains(&(c, d)));
         assert!(!tax.direct_subsumptions.contains(&(d, c)));
-        assert!(tax
-            .direct_subsumptions
-            .contains(&(unrelated_sub, unrelated_sup)));
+        assert!(
+            tax.direct_subsumptions
+                .contains(&(unrelated_sub, unrelated_sup))
+        );
 
         // Adding HasKey must disable the disjoint-union fast path.
         let mut with_key = o;

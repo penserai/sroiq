@@ -40,7 +40,11 @@ struct ExactNamedCardinalityDefinition {
 pub(crate) struct NonemptyFastIndex {
     exact_cardinalities: sroiq_syntax::FxMap<ConceptName, ExactNamedCardinalityDefinition>,
     named_supers: sroiq_syntax::FxMap<ConceptName, Vec<ConceptName>>,
-    can_be_empty: dashmap::DashMap<ConceptName, bool, rustc_hash::FxBuildHasher>,
+    empty_closure: dashmap::DashMap<
+        ConceptName,
+        Option<Arc<BTreeSet<ConceptName>>>,
+        rustc_hash::FxBuildHasher,
+    >,
     /// Per-concept count (saturated at 2) of binary `EquivalentClasses([c, _])`
     /// axioms, eliminating repeated `O(|O|)` `binary_named_definition_count`
     /// scans across all `checked_*` prechecks.
@@ -60,7 +64,7 @@ pub(crate) struct NonemptyFastIndex {
 impl NonemptyFastIndex {
     pub(crate) fn build(source: &Ontology) -> Self {
         let mut exact_cardinalities = sroiq_syntax::FxMap::default();
-        let can_be_empty = dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher);
+        let empty_closure = dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher);
         let concept_count = source.interner().concept_count();
         let mut binary_named_def_count = vec![0u8; concept_count];
         let mut has_forall_subclass = vec![false; concept_count];
@@ -77,10 +81,8 @@ impl NonemptyFastIndex {
             binary_named_def_count[idx] = binary_named_def_count[idx].saturating_add(1).min(2);
         };
 
-        let check_nominal_rhs = |expr: &Concept,
-                                 has_singleton: &mut bool,
-                                 has_finite: &mut bool| {
-            match expr {
+        let check_nominal_rhs =
+            |expr: &Concept, has_singleton: &mut bool, has_finite: &mut bool| match expr {
                 Concept::Nominal(_) => {
                     *has_singleton = true;
                     *has_finite = true;
@@ -94,14 +96,16 @@ impl NonemptyFastIndex {
                             Concept::Nominal(i) => Some(*i),
                             _ => None,
                         };
-                        if options.iter().all(|o| matches!(o, Concept::Nominal(i) if Some(*i) == first)) {
+                        if options
+                            .iter()
+                            .all(|o| matches!(o, Concept::Nominal(i) if Some(*i) == first))
+                        {
                             *has_singleton = true;
                         }
                     }
                 }
                 _ => {}
-            }
-        };
+            };
 
         for (_, axiom) in source.axioms() {
             match axiom {
@@ -125,17 +129,13 @@ impl NonemptyFastIndex {
                                 &mut has_finite_nominal_def,
                             );
                         }
-                        if let Some((target, def)) =
-                            parse_exact_named_cardinality_pair(left, right)
+                        if let Some((target, def)) = parse_exact_named_cardinality_pair(left, right)
                         {
                             exact_cardinalities.entry(target).or_insert(def);
                         }
                     }
                 }
-                Axiom::SubClassOf(
-                    Concept::Named(target),
-                    Concept::Forall(Role::Atomic(_), _),
-                ) => {
+                Axiom::SubClassOf(Concept::Named(target), Concept::Forall(Role::Atomic(_), _)) => {
                     let idx = target.as_u32() as usize;
                     if idx >= has_forall_subclass.len() {
                         has_forall_subclass.resize(idx + 1, false);
@@ -167,7 +167,7 @@ impl NonemptyFastIndex {
                     }
                 }
                 Axiom::ClassAssertion(Concept::Named(c), _) => {
-                    can_be_empty.insert(*c, false);
+                    empty_closure.insert(*c, None);
                 }
                 _ => {}
             }
@@ -197,7 +197,7 @@ impl NonemptyFastIndex {
         Self {
             exact_cardinalities,
             named_supers,
-            can_be_empty,
+            empty_closure,
             binary_named_def_count,
             has_forall_subclass,
             has_singleton_nominal_carrier,
@@ -266,13 +266,32 @@ impl NonemptyFastIndex {
         found
     }
 
-    fn class_can_be_empty(&self, source: &Ontology, class: ConceptName) -> bool {
-        if let Some(cached) = self.can_be_empty.get(&class) {
-            return *cached;
+    fn class_empty_closure(
+        &self,
+        source: &Ontology,
+        class: ConceptName,
+    ) -> Option<Arc<BTreeSet<ConceptName>>> {
+        if let Some(cached) = self.empty_closure.get(&class) {
+            return cached.clone();
         }
-        let result = named_class_can_be_empty(source, class);
-        self.can_be_empty.insert(class, result);
+        let result = named_empty_class_closure(source, class).map(Arc::new);
+        self.empty_closure.insert(class, result.clone());
         result
+    }
+
+    #[cfg(test)]
+    fn class_can_be_empty(&self, source: &Ontology, class: ConceptName) -> bool {
+        self.class_empty_closure(source, class).is_some()
+    }
+
+    fn class_can_be_empty_separating(
+        &self,
+        source: &Ontology,
+        sub: ConceptName,
+        sup: ConceptName,
+    ) -> bool {
+        self.class_empty_closure(source, sup)
+            .is_some_and(|empty| !empty.contains(&sub))
     }
 }
 
@@ -1357,6 +1376,7 @@ fn named_empty_class_closure(
     named_empty_class_closure_from(source, BTreeSet::from([target]))
 }
 
+#[cfg(test)]
 fn named_class_can_be_empty(source: &Ontology, target: ConceptName) -> bool {
     named_empty_class_closure(source, target).is_some()
 }
@@ -4930,6 +4950,7 @@ impl ReasonerSession {
     /// left-hand-side declarations (plus direct disjointness): all positive
     /// obligations, definitions, assertions, rules, and nested occurrences
     /// are rejected.
+    #[cfg(test)]
     pub(super) fn checked_named_class_can_be_empty(&self, class: ConceptName) -> bool {
         let compiled = self.compiled();
         let source = &compiled.source_ontology;
@@ -4940,6 +4961,26 @@ impl ReasonerSession {
             .nonempty_fast_index
             .get_or_init(|| NonemptyFastIndex::build(source));
         index.class_can_be_empty(source, class)
+    }
+
+    /// Sound non-subsumption witness: `sup` can be interpreted as empty in a
+    /// model obtained by zeroing its closed empty set `E`, while leaving `sub`
+    /// untouched (`sub ∉ E`). Whenever `sub` is satisfiable, zeroing `E` in a
+    /// witness model of `sub` refutes `sub ⊑ sup`.
+    pub(super) fn checked_named_class_can_be_empty_separating(
+        &self,
+        sub: ConceptName,
+        sup: ConceptName,
+    ) -> bool {
+        let compiled = self.compiled();
+        let source = &compiled.source_ontology;
+        if !source.interner().is_public_concept(sup) {
+            return false;
+        }
+        let index = compiled
+            .nonempty_fast_index
+            .get_or_init(|| NonemptyFastIndex::build(source));
+        index.class_can_be_empty_separating(source, sub, sup)
     }
 
     /// Exact qualified cardinalities with the same role and filler but
@@ -9120,5 +9161,32 @@ mod tests {
         assert!(!session.checked_incompatible_cardinality_classes(a, filler));
         assert!(!session.checked_named_class_can_be_empty(a));
         assert!(session.checked_named_class_can_be_empty(b));
+
+        // Separating empty-closure soundness: on `X ⊑ Y ⊔ Z, Y ⊑ W, Z ⊑ W`,
+        // `W` can be empty only by also emptying `{Y, Z, X}`. Therefore `W`'s
+        // empty closure separates an unrelated class `U`, but MUST NOT separate
+        // `X` from `W`.
+        let mut disj = Ontology::new();
+        let x = disj.interner_mut().intern_concept("X");
+        let y = disj.interner_mut().intern_concept("Y");
+        let z = disj.interner_mut().intern_concept("Z");
+        let w = disj.interner_mut().intern_concept("W");
+        let u = disj.interner_mut().intern_concept("U");
+        disj.add_axiom(Axiom::SubClassOf(
+            Concept::named(x),
+            Concept::or([Concept::named(y), Concept::named(z)]),
+        ));
+        disj.add_axiom(Axiom::SubClassOf(Concept::named(y), Concept::named(w)));
+        disj.add_axiom(Axiom::SubClassOf(Concept::named(z), Concept::named(w)));
+        disj.add_axiom(Axiom::SubClassOf(Concept::named(u), Concept::Top));
+        let disj_session = ReasonerSession::from_ontology(disj)
+            .unwrap()
+            .with_positive_implications(false);
+        assert!(!disj_session.checked_named_class_can_be_empty_separating(x, w));
+        assert!(disj_session.checked_named_class_can_be_empty_separating(u, w));
+        assert_eq!(
+            disj_session.is_named_subsumed_by(x, w).unwrap(),
+            SubsumptionResult::Subsumed
+        );
     }
 }

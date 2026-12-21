@@ -8901,8 +8901,7 @@ fn classify_exact_local_rows_opt_with_cancel(
     let total_group_axioms: usize = grouped.keys().map(BTreeSet::len).sum();
     if total_axioms >= 200
         && grouped.len() > 8
-        && total_group_axioms.saturating_mul(3)
-            > total_axioms.saturating_mul(grouped.len())
+        && total_group_axioms.saturating_mul(3) > total_axioms.saturating_mul(grouped.len())
         && total_group_axioms > total_axioms.saturating_mul(6)
     {
         return Ok(None);
@@ -8933,12 +8932,20 @@ fn classify_exact_local_rows_opt_with_cancel(
     );
     let mut supers = vec![FxSet::default(); public_count];
     let mut unsat = FxSet::default();
-    for (axioms, roots) in grouped {
+    let grouped_vec: Vec<(std::collections::BTreeSet<AxiomId>, Vec<ConceptName>)> =
+        grouped.into_iter().collect();
+    type MappedLocalRow = (ConceptName, FxSet<ConceptName>, bool);
+    type LocalModuleRowsResult = Result<Option<Vec<MappedLocalRow>>, crate::cancel::Cancelled>;
+    // Classify each distinct bottom-locality module in parallel when multiple
+    // modules exist, collecting results in deterministic source order.
+    let classify_one_module = |axioms: &std::collections::BTreeSet<AxiomId>,
+                               roots: &Vec<ConceptName>|
+     -> LocalModuleRowsResult {
         check_cancel(cancel)?;
         let mut local = reinterned_module(
             ontology,
             &Module {
-                axioms,
+                axioms: axioms.clone(),
                 signature: Signature::new(),
             },
         );
@@ -8956,7 +8963,7 @@ fn classify_exact_local_rows_opt_with_cancel(
             .collect();
         let local_roots: Vec<ConceptName> = mapped_roots.iter().map(|(_, local)| *local).collect();
         if local_roots.is_empty() {
-            continue;
+            return Ok(Some(Vec::new()));
         }
         let owned_token = crate::cancel::CancellationToken::new();
         let token = cancel.unwrap_or(&owned_token);
@@ -8987,10 +8994,10 @@ fn classify_exact_local_rows_opt_with_cancel(
             .iter()
             .map(|(source, local)| (*local, *source))
             .collect();
+        let mut out = Vec::with_capacity(rows.len());
         for (local_root, local_supers, is_unsat) in rows {
             let source_root = source_by_local[&local_root];
-            let index = source_root.as_u32() as usize;
-            supers[index] = local_supers
+            let mapped_supers: FxSet<ConceptName> = local_supers
                 .into_iter()
                 .filter_map(|local_sup| {
                     let iri = local.interner().resolve_concept(local_sup)?;
@@ -8998,6 +9005,28 @@ fn classify_exact_local_rows_opt_with_cancel(
                     (source_sup != source_root).then_some(source_sup)
                 })
                 .collect();
+            out.push((source_root, mapped_supers, is_unsat));
+        }
+        Ok(Some(out))
+    };
+    let module_results: Vec<LocalModuleRowsResult> = if grouped_vec.len() >= 2 {
+        grouped_vec
+            .par_iter()
+            .map(|(axioms, roots)| classify_one_module(axioms, roots))
+            .collect()
+    } else {
+        grouped_vec
+            .iter()
+            .map(|(axioms, roots)| classify_one_module(axioms, roots))
+            .collect()
+    };
+    for result in module_results {
+        let Some(rows) = result? else {
+            return Ok(None);
+        };
+        for (source_root, mapped_supers, is_unsat) in rows {
+            let index = source_root.as_u32() as usize;
+            supers[index] = mapped_supers;
             if is_unsat {
                 unsat.insert(source_root);
             }

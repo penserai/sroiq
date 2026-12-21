@@ -1,11 +1,3 @@
-==> Lean toolchain:
-Lean (version 4.36.0, aarch64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
-==> Checking source files for forbidden sorry/axiom declarations...
-==> Building SroiqProofs library (pure core Init, zero external deps)...
-✔ [26/30] Built SroiqProofs.Track7Frontiers (143ms)
-✔ [28/30] Built SroiqProofs (103ms)
-Build completed successfully (30 jobs).
-==> Running #print axioms kernel audit on all paper theorems...
 'SroiqProofs.countermodel_certifies_consistency' depends on axioms: [propext]
 'SroiqProofs.countermodel_refutes_subsumption' depends on axioms: [propext]
 'SroiqProofs.countermodel_refutes_class_assertion' depends on axioms: [propext]
@@ -77,6 +69,11 @@ Build completed successfully (30 jobs).
 'SroiqProofs.list_nodup_atmost_atleast_unsat' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.ieee_rank_order_iso_unsat' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.dfa_product_invariant_disjoint' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.empty_closure_separating_refutes_subsumption' depends on axioms: [propext]
+'SroiqProofs.empty_closure_without_separation_unsound' depends on axioms: [propext]
+'SroiqProofs.monotonic_snapshot_id_prevents_aba_aliasing' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.inert_type_filter_preserves_consequences' depends on axioms: [propext]
+'SroiqProofs.cr2_closed_seed_skips_internal_pairs' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -91,20 +88,12 @@ Build completed successfully (30 jobs).
 'SroiqKernel_func_data_int_clash.func_data_int_clash' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_at_most_2_pigeonhole.at_most_2_pigeonhole' does not depend on any axioms
 'SroiqKernel_at_most_2_forced_merge_z.at_most_2_forced_merge_z' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
 'SroiqKernel_decimal_facet_rat_clash.decimal_facet_rat_clash' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqKernel_decimal_strict_boundary_clash.decimal_strict_boundary_clash' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
 'SroiqKernel_func_data_decimal_clash.func_data_decimal_clash' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqKernel_boolean_complement_clash.boolean_complement_clash' does not depend on any axioms
 'SroiqKernel_string_length_omega_clash.string_length_omega_clash' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
 'SroiqKernel_string_oneof_length_clash.string_oneof_length_clash' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
 'SroiqKernel_func_data_string_clash.func_data_string_clash' does not depend on any axioms
 'SroiqKernel_at_most_10_list_nodup.at_most_10_list_nodup' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_at_most_8_lifted_nodup.at_most_8_lifted_nodup' depends on axioms: [propext, Quot.sound]
@@ -112,12 +101,6 @@ Build completed successfully (30 jobs).
 'SroiqKernel_datetime_tz_omega_clash.datetime_tz_omega_clash' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_double_discrete_gap_clash.double_discrete_gap_clash' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_string_pattern_oneof_clash.string_pattern_oneof_clash' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
 'SroiqKernel_string_pattern_disjoint_clash.string_pattern_disjoint_clash' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
 'SroiqKernel_string_pattern_minlen_clash.string_pattern_minlen_clash' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
-==> PASS: 100 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 105 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).

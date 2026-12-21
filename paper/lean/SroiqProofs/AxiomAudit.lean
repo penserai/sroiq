@@ -108,6 +108,15 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.ieee_rank_order_iso_unsat
 #print axioms SroiqProofs.dfa_product_invariant_disjoint
 
+-- Theorem 10: Separating Empty-Closure Soundness (+ Counterexample),
+-- Monotonic Compiled-Snapshot ID ABA Freedom, Inert-Type Pre-Filtering
+-- Exactness, & CR2-Closed Canonical Seed Exactness
+#print axioms SroiqProofs.empty_closure_separating_refutes_subsumption
+#print axioms SroiqProofs.empty_closure_without_separation_unsound
+#print axioms SroiqProofs.monotonic_snapshot_id_prevents_aba_aliasing
+#print axioms SroiqProofs.inert_type_filter_preserves_consequences
+#print axioms SroiqProofs.cr2_closed_seed_skips_internal_pairs
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)

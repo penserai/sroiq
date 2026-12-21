@@ -480,8 +480,8 @@ impl ThreadPolicy {
 #[cfg(test)]
 mod session_policy_tests;
 
-pub(crate) mod nonempty;
 pub mod cq;
+pub(crate) mod nonempty;
 pub use cq::{
     ConjunctiveQuery, ConstructObject, ConstructTerm, ConstructTriple, ConstructTripleTemplate,
     DataTerm, FilterExpr, GraphPattern, GraphTerm, IndividualTerm, OrderBy, QueryAtom, QueryFilter,
@@ -1038,7 +1038,7 @@ impl ClassifyAlgo {
 /// deterministic pre-disjunction seed snapshot for fast probe cloning.
 #[derive(Debug)]
 struct SharedClassifyTemplate {
-    compiled_addr: usize,
+    compiled_id: u64,
     forall_mode: ForallMode,
     population_reasoning: bool,
     reasoning_limits: ReasoningLimits,
@@ -1592,8 +1592,8 @@ impl ReasonerSession {
         let taxonomy_abox = TaxonomyAboxState::from_ontology(&compiled.source_ontology);
         let base_rl_supported_all =
             crate::rl::realize_supported_validated(&compiled.source_ontology);
-        let base_rl_supported = base_rl_supported_all
-            && !crate::rl::ontology_has_value_rhs(&compiled.source_ontology);
+        let base_rl_supported =
+            base_rl_supported_all && !crate::rl::ontology_has_value_rhs(&compiled.source_ontology);
         let base_fast_path_supported =
             base_rl_supported_all || is_fast_path_supported(&compiled.source_ontology);
         let component_isolated_base =
@@ -2787,7 +2787,7 @@ impl ReasonerSession {
         // slow augment+clausify path was paying ~30ms per concept,
         // ~4s of wall on OWL2Bench-1univ-DL with its 132 classes.
         struct SatTemplateSlot {
-            compiled_addr: usize,
+            compiled_id: u64,
             forall_mode: ForallMode,
             population_reasoning: bool,
             reasoning_limits: ReasoningLimits,
@@ -2800,7 +2800,7 @@ impl ReasonerSession {
                 const { std::cell::RefCell::new(None) };
         }
 
-        let compiled_addr = Arc::as_ptr(self.compiled()) as usize;
+        let compiled_id = self.compiled().compiled_id;
         let admission_id = self.process_admission.id();
         let consistency = SAT_TEMPLATE.with(
             |cell| -> Result<(Consistency, Option<PseudoModel>), ReasonerError> {
@@ -2808,7 +2808,7 @@ impl ReasonerSession {
                 let stale = slot
                     .as_ref()
                     .map(|s| {
-                        s.compiled_addr != compiled_addr
+                        s.compiled_id != compiled_id
                             || s.forall_mode != self.forall_mode
                             || s.population_reasoning != self.population_reasoning
                             || s.reasoning_limits != self.reasoning_limits
@@ -2817,10 +2817,9 @@ impl ReasonerSession {
                     })
                     .unwrap_or(true);
                 if stale {
-                    let (reasoner, base_verdict) =
-                        self.build_classify_template_reasoner(token)?;
+                    let (reasoner, base_verdict) = self.build_classify_template_reasoner(token)?;
                     *slot = Some(SatTemplateSlot {
-                        compiled_addr,
+                        compiled_id,
                         forall_mode: self.forall_mode,
                         population_reasoning: self.population_reasoning,
                         reasoning_limits: self.reasoning_limits,
@@ -2893,19 +2892,19 @@ impl ReasonerSession {
         }
         self.countermodels.pseudo_model_build();
         thread_local! {
-            static PM_TEMPLATE: std::cell::RefCell<Option<(usize, AlchReasoner)>> =
+            static PM_TEMPLATE: std::cell::RefCell<Option<(u64, AlchReasoner)>> =
                 const { std::cell::RefCell::new(None) };
         }
-        let compiled_addr = Arc::as_ptr(self.compiled()) as usize;
+        let compiled_id = self.compiled().compiled_id;
         let computed = PM_TEMPLATE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot
                 .as_ref()
-                .map(|(addr, _)| *addr != compiled_addr)
+                .map(|(id, _)| *id != compiled_id)
                 .unwrap_or(true)
             {
                 *slot = Some((
-                    compiled_addr,
+                    compiled_id,
                     AlchReasoner::empty_seeded(Arc::clone(self.compiled())),
                 ));
             }
@@ -3601,8 +3600,8 @@ impl ReasonerSession {
         )>;
         /// Per-worker reasoner + the completion currently loaded onto it.
         struct EtCompletionSlot {
-            /// `Arc<CompiledOntology>` pointer the reasoner was seeded for.
-            compiled_addr: usize,
+            /// Unique `CompiledOntology` snapshot ID the reasoner was seeded for.
+            compiled_id: u64,
             forall_mode: ForallMode,
             population_reasoning: bool,
             reasoning_limits: ReasoningLimits,
@@ -3620,7 +3619,7 @@ impl ReasonerSession {
                 const { std::cell::RefCell::new(None) };
         }
 
-        let compiled_addr = Arc::as_ptr(self.compiled()) as usize;
+        let compiled_id = self.compiled().compiled_id;
         let forall_mode = self.forall_mode;
         let consistency = ET_COMPLETION.with(|cell| -> Result<Consistency, ReasonerError> {
             let mut guard = cell.borrow_mut();
@@ -3629,7 +3628,7 @@ impl ReasonerSession {
             let stale = guard
                 .as_ref()
                 .map(|s| {
-                    s.compiled_addr != compiled_addr
+                    s.compiled_id != compiled_id
                         || s.forall_mode != forall_mode
                         || s.population_reasoning != self.population_reasoning
                         || s.reasoning_limits != self.reasoning_limits
@@ -3642,7 +3641,7 @@ impl ReasonerSession {
                 TEST_ET_TEMPLATE_BUILDS.with(|count| count.set(count.get() + 1));
                 let (reasoner, base_verdict) = self.build_classify_template_reasoner(token)?;
                 *guard = Some(EtCompletionSlot {
-                    compiled_addr,
+                    compiled_id,
                     forall_mode,
                     population_reasoning: self.population_reasoning,
                     reasoning_limits: self.reasoning_limits,
@@ -3731,7 +3730,7 @@ impl ReasonerSession {
             if token.is_some_and(CancellationToken::is_cancelled) {
                 return Err(ReasonerError::Cancelled);
             }
-            let compiled_addr = Arc::as_ptr(compiled) as usize;
+            let compiled_id = compiled.compiled_id;
             let admission_id = self.process_admission.id();
             let mut cache = self
                 .shared_classify_template
@@ -3741,7 +3740,7 @@ impl ReasonerSession {
                 return Err(ReasonerError::Cancelled);
             }
             if let Some(entry) = cache.as_ref()
-                && entry.compiled_addr == compiled_addr
+                && entry.compiled_id == compiled_id
                 && entry.forall_mode == self.forall_mode
                 && entry.population_reasoning == self.population_reasoning
                 && entry.reasoning_limits == self.reasoning_limits
@@ -3776,7 +3775,7 @@ impl ReasonerSession {
             if verdict != Consistency::Unknown {
                 let cached_template = Arc::new(template.clone());
                 *cache = Some(SharedClassifyTemplate {
-                    compiled_addr,
+                    compiled_id,
                     forall_mode: self.forall_mode,
                     population_reasoning: self.population_reasoning,
                     reasoning_limits: self.reasoning_limits,
@@ -3825,7 +3824,7 @@ impl ReasonerSession {
         }
         self.countermodels.sub_fallback();
         struct SeededTemplateSlot {
-            compiled_addr: usize,
+            compiled_id: u64,
             forall_mode: ForallMode,
             population_reasoning: bool,
             reasoning_limits: ReasoningLimits,
@@ -3838,14 +3837,14 @@ impl ReasonerSession {
                 const { std::cell::RefCell::new(None) };
         }
 
-        let compiled_addr = Arc::as_ptr(self.compiled()) as usize;
+        let compiled_id = self.compiled().compiled_id;
         let admission_id = self.process_admission.id();
         let consistency = SEEDED_TEMPLATE.with(|cell| -> Result<Consistency, ReasonerError> {
             let mut slot = cell.borrow_mut();
             let stale = slot
                 .as_ref()
                 .map(|s| {
-                    s.compiled_addr != compiled_addr
+                    s.compiled_id != compiled_id
                         || s.forall_mode != self.forall_mode
                         || s.population_reasoning != self.population_reasoning
                         || s.reasoning_limits != self.reasoning_limits
@@ -3856,7 +3855,7 @@ impl ReasonerSession {
             if stale {
                 let (reasoner, base_verdict) = self.build_classify_template_reasoner(token)?;
                 *slot = Some(SeededTemplateSlot {
-                    compiled_addr,
+                    compiled_id,
                     forall_mode: self.forall_mode,
                     population_reasoning: self.population_reasoning,
                     reasoning_limits: self.reasoning_limits,
@@ -4015,7 +4014,11 @@ impl ReasonerSession {
         if token.is_some_and(CancellationToken::is_cancelled) {
             return Err(ReasonerError::Cancelled);
         }
-        let individual_count = self.compiled().source_ontology.interner().individual_count();
+        let individual_count = self
+            .compiled()
+            .source_ontology
+            .interner()
+            .individual_count();
         if individual_count == 0 {
             return Ok(BTreeSet::new());
         }
@@ -4313,7 +4316,7 @@ impl ReasonerSession {
         // the per-pair fast path doesn't re-derive it from
         // post-saturation tableau state.
         struct RealizeTemplateSlot {
-            compiled_addr: usize,
+            compiled_id: u64,
             forall_mode: ForallMode,
             population_reasoning: bool,
             reasoning_limits: ReasoningLimits,
@@ -4327,7 +4330,7 @@ impl ReasonerSession {
                 const { std::cell::RefCell::new(None) };
         }
 
-        let compiled_addr = Arc::as_ptr(self.compiled()) as usize;
+        let compiled_id = self.compiled().compiled_id;
         let admission_id = self.process_admission.id();
         let outcome: Option<bool> =
             REALIZE_TEMPLATE.with(|cell| -> Result<Option<bool>, ReasonerError> {
@@ -4335,7 +4338,7 @@ impl ReasonerSession {
                 if slot
                     .as_ref()
                     .map(|cached| {
-                        cached.compiled_addr != compiled_addr
+                        cached.compiled_id != compiled_id
                             || cached.forall_mode != self.forall_mode
                             || cached.population_reasoning != self.population_reasoning
                             || cached.reasoning_limits != self.reasoning_limits
@@ -4368,7 +4371,7 @@ impl ReasonerSession {
                     };
                     let reusable = !reasoner.has_model_choices();
                     *slot = Some(RealizeTemplateSlot {
-                        compiled_addr,
+                        compiled_id,
                         forall_mode: self.forall_mode,
                         population_reasoning: self.population_reasoning,
                         reasoning_limits: self.reasoning_limits,
@@ -6112,12 +6115,8 @@ impl ReasonerSession {
             if candidate.saturate_with_cancel(Some(token)).is_err() {
                 return Some(Err(ReasonerError::Cancelled));
             }
-            let plan = plan_rl_overlay_delta(
-                &self.abox_overlay,
-                &candidate,
-                &delta_adds,
-                &delta_removes,
-            );
+            let plan =
+                plan_rl_overlay_delta(&self.abox_overlay, &candidate, &delta_adds, &delta_removes);
             let outcome = if !delta_adds.is_empty() || !plan.effective_removes.is_empty() {
                 match candidate.apply_delta_with_cancel(
                     &delta_adds,
@@ -6277,17 +6276,16 @@ impl ReasonerSession {
         // Lazily initialize the ABox component index once per session.
         if self.abox_component_index.is_none() {
             let rebuilt_live;
-            let live_ontology: &Ontology = if self.abox_overlay.adds.is_empty()
-                && self.abox_overlay.removes.is_empty()
-            {
-                &self.base_compiled.source_ontology
-            } else {
-                rebuilt_live = rebuild_ontology_with_overlay(
-                    &self.base_compiled.source_ontology,
-                    &self.abox_overlay,
-                );
-                &rebuilt_live
-            };
+            let live_ontology: &Ontology =
+                if self.abox_overlay.adds.is_empty() && self.abox_overlay.removes.is_empty() {
+                    &self.base_compiled.source_ontology
+                } else {
+                    rebuilt_live = rebuild_ontology_with_overlay(
+                        &self.base_compiled.source_ontology,
+                        &self.abox_overlay,
+                    );
+                    &rebuilt_live
+                };
             self.abox_component_index = Some(Arc::new(localized_abox::AboxComponentIndex::build(
                 &self.base_compiled.source_ontology,
                 live_ontology,
@@ -6357,7 +6355,11 @@ impl ReasonerSession {
             Ok(c) => Arc::new(c),
             Err(err) => return Some(Err(err)),
         };
-        if local_compiled.clausifier_state.normalization_error.is_some() {
+        if local_compiled
+            .clausifier_state
+            .normalization_error
+            .is_some()
+        {
             return Some(Err(ReasonerError::IncompleteReasoning));
         }
         if let Err(err) = crate::builtins::validate_top_data(&local_compiled.source_ontology) {
@@ -6916,19 +6918,20 @@ impl ReasonerSession {
                 }
                 let interner = &self.compiled().clausifier_state.interner;
                 let concept_count = interner.concept_count();
-                let harvest_ind = |ind: IndividualName,
-                                   witnessed: &mut FxSet<(IndividualName, ConceptName)>| {
-                    if let Some(node) = reasoner.tableau.abox.node_for_individual(ind) {
-                        for (c, polarity, _) in reasoner.tableau.index.concept_labels_for(node) {
-                            if polarity == Polarity::Neg
-                                && (c.as_u32() as usize) < concept_count
-                                && interner.is_public_concept(c)
+                let harvest_ind =
+                    |ind: IndividualName, witnessed: &mut FxSet<(IndividualName, ConceptName)>| {
+                        if let Some(node) = reasoner.tableau.abox.node_for_individual(ind) {
+                            for (c, polarity, _) in reasoner.tableau.index.concept_labels_for(node)
                             {
-                                witnessed.insert((ind, c));
+                                if polarity == Polarity::Neg
+                                    && (c.as_u32() as usize) < concept_count
+                                    && interner.is_public_concept(c)
+                                {
+                                    witnessed.insert((ind, c));
+                                }
                             }
                         }
-                    }
-                };
+                    };
                 if has_quotient {
                     for &ind in &required_individuals {
                         harvest_ind(ind, witnessed);
@@ -7261,29 +7264,30 @@ impl ReasonerSession {
                     right.axiom_indices.len(),
                     right.structural_signature,
                 );
-                let representative = orbit_buckets
-                    .get(&bucket_key)
-                    .and_then(|candidates| {
-                        candidates.iter().copied().find(|candidate| {
-                            let Some(Some(left)) = components.get(candidate) else {
-                                return false;
-                            };
-                            verifies_private_component_automorphism(
-                                &self.compiled().source_ontology,
-                                *candidate,
-                                left,
-                                individual,
-                                right,
-                            )
-                        })
-                    });
+                let representative = orbit_buckets.get(&bucket_key).and_then(|candidates| {
+                    candidates.iter().copied().find(|candidate| {
+                        let Some(Some(left)) = components.get(candidate) else {
+                            return false;
+                        };
+                        verifies_private_component_automorphism(
+                            &self.compiled().source_ontology,
+                            *candidate,
+                            left,
+                            individual,
+                            right,
+                        )
+                    })
+                });
                 if let Some(representative) = representative {
                     component_representatives.insert(individual, representative);
                     REALIZE_COMPONENT_ORBIT_REUSES.fetch_add(1, Ordering::Relaxed);
                 } else {
                     component_representatives.insert(individual, individual);
                     type_subjects.push(individual);
-                    orbit_buckets.entry(bucket_key).or_default().push(individual);
+                    orbit_buckets
+                        .entry(bucket_key)
+                        .or_default()
+                        .push(individual);
                 }
             }
         } else {
@@ -7636,167 +7640,160 @@ impl ReasonerSession {
         // tableau queries.
         phase_started = std::time::Instant::now();
         let type_query_session = quotient_view.as_ref().unwrap_or(self);
-        let sub_matrix: BTreeSet<(ConceptName, ConceptName)> =
-            if let Some(cached) = self.cached_hierarchy.get() {
-                let interesting: Vec<ConceptName> = types
-                    .iter()
-                    .flat_map(|(_, ts)| ts.iter().copied())
-                    .collect::<BTreeSet<ConceptName>>()
-                    .into_iter()
-                    .collect();
-                sub_matrix_from_hierarchy(cached, &interesting)
-            } else {
-                // Deduplicate identical per-individual type sets so co-occurrence
-                // and owner-subset checks scale with unique type profiles rather
-                // than |I| × |C|².
-                let mut unique_type_sets: Vec<&BTreeSet<ConceptName>> = Vec::new();
-                let mut seen_sets: FxSet<&BTreeSet<ConceptName>> = FxSet::default();
-                for (_, ts) in &types {
-                    if ts.len() >= 2 && seen_sets.insert(ts) {
-                        unique_type_sets.push(ts);
-                    }
+        let sub_matrix: BTreeSet<(ConceptName, ConceptName)> = if let Some(cached) =
+            self.cached_hierarchy.get()
+        {
+            let interesting: Vec<ConceptName> = types
+                .iter()
+                .flat_map(|(_, ts)| ts.iter().copied())
+                .collect::<BTreeSet<ConceptName>>()
+                .into_iter()
+                .collect();
+            sub_matrix_from_hierarchy(cached, &interesting)
+        } else {
+            // Deduplicate identical per-individual type sets so co-occurrence
+            // and owner-subset checks scale with unique type profiles rather
+            // than |I| × |C|².
+            let mut unique_type_sets: Vec<&BTreeSet<ConceptName>> = Vec::new();
+            let mut seen_sets: FxSet<&BTreeSet<ConceptName>> = FxSet::default();
+            for (_, ts) in &types {
+                if ts.len() >= 2 && seen_sets.insert(ts) {
+                    unique_type_sets.push(ts);
                 }
-                // Include singleton type sets in `owners` too: an individual
-                // with `types[a] = {c}` still witnesses `O ⊭ c ⊑ d` for every
-                // `d != c`!
-                let mut all_unique_sets: Vec<&BTreeSet<ConceptName>> =
-                    Vec::with_capacity(unique_type_sets.len());
-                let mut seen_all: FxSet<&BTreeSet<ConceptName>> = FxSet::default();
-                for (_, ts) in &types {
-                    if !ts.is_empty() && seen_all.insert(ts) {
-                        all_unique_sets.push(ts);
-                    }
+            }
+            // Include singleton type sets in `owners` too: an individual
+            // with `types[a] = {c}` still witnesses `O ⊭ c ⊑ d` for every
+            // `d != c`!
+            let mut all_unique_sets: Vec<&BTreeSet<ConceptName>> =
+                Vec::with_capacity(unique_type_sets.len());
+            let mut seen_all: FxSet<&BTreeSet<ConceptName>> = FxSet::default();
+            for (_, ts) in &types {
+                if !ts.is_empty() && seen_all.insert(ts) {
+                    all_unique_sets.push(ts);
                 }
-                let mut owners: FxMap<ConceptName, Vec<usize>> = FxMap::default();
-                for (set_idx, ts) in all_unique_sets.iter().enumerate() {
-                    for &c in *ts {
-                        owners.entry(c).or_default().push(set_idx);
-                    }
+            }
+            let mut owners: FxMap<ConceptName, Vec<usize>> = FxMap::default();
+            for (set_idx, ts) in all_unique_sets.iter().enumerate() {
+                for &c in *ts {
+                    owners.entry(c).or_default().push(set_idx);
                 }
-                let is_sorted_subset = |sub: &[usize], sup: &[usize]| -> bool {
-                    if sub.len() > sup.len() {
-                        return false;
-                    }
-                    let mut j = 0usize;
-                    for &x in sub {
-                        while j < sup.len() && sup[j] < x {
-                            j += 1;
-                        }
-                        if j >= sup.len() || sup[j] != x {
-                            return false;
-                        }
+            }
+            let is_sorted_subset = |sub: &[usize], sup: &[usize]| -> bool {
+                if sub.len() > sup.len() {
+                    return false;
+                }
+                let mut j = 0usize;
+                for &x in sub {
+                    while j < sup.len() && sup[j] < x {
                         j += 1;
                     }
-                    true
-                };
+                    if j >= sup.len() || sup[j] != x {
+                        return false;
+                    }
+                    j += 1;
+                }
+                true
+            };
 
-                let mut out: BTreeSet<(ConceptName, ConceptName)> = BTreeSet::new();
-                let mut candidate_set: FxSet<(ConceptName, ConceptName)> = FxSet::default();
-                for ts in &unique_type_sets {
-                    for &c in *ts {
-                        let c_owners = &owners[&c];
-                        for &d in *ts {
-                            if c == d {
-                                continue;
-                            }
-                            if told.is_told_subsumed(c, d) {
-                                out.insert((c, d));
-                            } else if is_sorted_subset(c_owners, &owners[&d]) {
-                                candidate_set.insert((c, d));
-                            }
+            let mut out: BTreeSet<(ConceptName, ConceptName)> = BTreeSet::new();
+            let mut candidate_set: FxSet<(ConceptName, ConceptName)> = FxSet::default();
+            for ts in &unique_type_sets {
+                for &c in *ts {
+                    let c_owners = &owners[&c];
+                    for &d in *ts {
+                        if c == d {
+                            continue;
+                        }
+                        if told.is_told_subsumed(c, d) {
+                            out.insert((c, d));
+                        } else if is_sorted_subset(c_owners, &owners[&d]) {
+                            candidate_set.insert((c, d));
                         }
                     }
                 }
-                let candidate_pairs: Vec<(ConceptName, ConceptName)> =
-                    candidate_set.into_iter().collect();
+            }
+            let candidate_pairs: Vec<(ConceptName, ConceptName)> =
+                candidate_set.into_iter().collect();
 
-                if !candidate_pairs.is_empty() {
-                    let shif_hierarchy = if candidate_pairs.len() >= 16
-                        && std::env::var("SROIQ_NO_SHIF").is_err()
-                        && !crate::builtins::blocks_horn_shif(&self.compiled().source_ontology)
-                    {
-                        let source = &self.compiled().source_ontology;
-                        let (in_frag, total) = crate::shif::shif_horn_fraction(source);
-                        if total > 0 && in_frag == total && crate::shif::horn_completion_safe(source)
-                        {
-                            if token.is_cancelled() {
-                                return Err(ReasonerError::Cancelled);
-                            }
-                            Some(
-                                crate::shif::classify_validated_with_cancel(source, Some(token))
-                                    .map_err(|_| ReasonerError::Cancelled)?,
-                            )
-                        } else if total > 0
-                            && in_frag == total
-                            && std::env::var("SROIQ_NO_SHIF_COUPLE").is_err()
-                        {
-                            crate::shif::classify_coupled_validated_opt_with_cancel(
-                                source,
-                                Some(token),
-                            )
-                            .map_err(|_| ReasonerError::Cancelled)?
-                        } else {
-                            None
+            if !candidate_pairs.is_empty() {
+                let shif_hierarchy = if candidate_pairs.len() >= 16
+                    && std::env::var("SROIQ_NO_SHIF").is_err()
+                    && !crate::builtins::blocks_horn_shif(&self.compiled().source_ontology)
+                {
+                    let source = &self.compiled().source_ontology;
+                    let (in_frag, total) = crate::shif::shif_horn_fraction(source);
+                    if total > 0 && in_frag == total && crate::shif::horn_completion_safe(source) {
+                        if token.is_cancelled() {
+                            return Err(ReasonerError::Cancelled);
                         }
+                        Some(
+                            crate::shif::classify_validated_with_cancel(source, Some(token))
+                                .map_err(|_| ReasonerError::Cancelled)?,
+                        )
+                    } else if total > 0
+                        && in_frag == total
+                        && std::env::var("SROIQ_NO_SHIF_COUPLE").is_err()
+                    {
+                        crate::shif::classify_coupled_validated_opt_with_cancel(source, Some(token))
+                            .map_err(|_| ReasonerError::Cancelled)?
                     } else {
                         None
-                    };
-
-                    if let Some(ref hierarchy) = shif_hierarchy {
-                        let interesting: Vec<ConceptName> = candidate_pairs
-                            .iter()
-                            .flat_map(|&(c, d)| [c, d])
-                            .collect::<BTreeSet<ConceptName>>()
-                            .into_iter()
-                            .collect();
-                        out.extend(sub_matrix_from_hierarchy(hierarchy, &interesting));
-                    } else if policy.worker_count() <= 1 || candidate_pairs.len() < 2 {
-                        let _seq_cpu =
-                            admit_cpu_or_incomplete(&self.process_admission, Some(token))?;
-                        for &(c, d) in &candidate_pairs {
-                            if token.is_cancelled() {
-                                return Err(ReasonerError::Cancelled);
-                            }
-                            if type_query_session.is_named_subsumed_by(c, d)?.try_holds()? {
-                                out.insert((c, d));
-                            }
-                        }
-                    } else {
-                        let resolved = self.run_in_pool(policy, || {
-                            candidate_pairs
-                                .par_iter()
-                                .try_fold(
-                                    BTreeSet::new,
-                                    |mut acc, &(c, d)| -> Result<_, ReasonerError> {
-                                        if token.is_cancelled() {
-                                            return Err(ReasonerError::Cancelled);
-                                        }
-                                        let _worker_cpu = admit_cpu_or_incomplete(
-                                            &self.process_admission,
-                                            Some(token),
-                                        )?;
-                                        if type_query_session
-                                            .is_named_subsumed_by(c, d)?
-                                            .try_holds()?
-                                        {
-                                            acc.insert((c, d));
-                                        }
-                                        Ok(acc)
-                                    },
-                                )
-                                .try_reduce(BTreeSet::new, |mut a, mut b| {
-                                    if a.len() < b.len() {
-                                        std::mem::swap(&mut a, &mut b);
-                                    }
-                                    a.extend(b);
-                                    Ok(a)
-                                })
-                        })?;
-                        out.extend(resolved);
                     }
+                } else {
+                    None
+                };
+
+                if let Some(ref hierarchy) = shif_hierarchy {
+                    let interesting: Vec<ConceptName> = candidate_pairs
+                        .iter()
+                        .flat_map(|&(c, d)| [c, d])
+                        .collect::<BTreeSet<ConceptName>>()
+                        .into_iter()
+                        .collect();
+                    out.extend(sub_matrix_from_hierarchy(hierarchy, &interesting));
+                } else if policy.worker_count() <= 1 || candidate_pairs.len() < 2 {
+                    let _seq_cpu = admit_cpu_or_incomplete(&self.process_admission, Some(token))?;
+                    for &(c, d) in &candidate_pairs {
+                        if token.is_cancelled() {
+                            return Err(ReasonerError::Cancelled);
+                        }
+                        if type_query_session.is_named_subsumed_by(c, d)?.try_holds()? {
+                            out.insert((c, d));
+                        }
+                    }
+                } else {
+                    let resolved = self.run_in_pool(policy, || {
+                        candidate_pairs
+                            .par_iter()
+                            .try_fold(
+                                BTreeSet::new,
+                                |mut acc, &(c, d)| -> Result<_, ReasonerError> {
+                                    if token.is_cancelled() {
+                                        return Err(ReasonerError::Cancelled);
+                                    }
+                                    let _worker_cpu = admit_cpu_or_incomplete(
+                                        &self.process_admission,
+                                        Some(token),
+                                    )?;
+                                    if type_query_session.is_named_subsumed_by(c, d)?.try_holds()? {
+                                        acc.insert((c, d));
+                                    }
+                                    Ok(acc)
+                                },
+                            )
+                            .try_reduce(BTreeSet::new, |mut a, mut b| {
+                                if a.len() < b.len() {
+                                    std::mem::swap(&mut a, &mut b);
+                                }
+                                a.extend(b);
+                                Ok(a)
+                            })
+                    })?;
+                    out.extend(resolved);
                 }
-                out
-            };
+            }
+            out
+        };
 
         if token.is_cancelled() {
             return Err(ReasonerError::Cancelled);
@@ -8955,7 +8952,13 @@ pub(crate) fn classify_named_rows_with_cancel(
     if token.is_cancelled() {
         return Err(ReasonerError::Cancelled);
     }
-    let session = ReasonerSession::from_ontology(ontology.clone())?;
+    let mut session = ReasonerSession::from_ontology(ontology.clone())?;
+    // Building a full `CheckedProgram` from scratch for a small 1-4 root
+    // bottom-locality module amortizes poorly compared to reusing `root`'s
+    // single tableau completion across all candidate superclasses.
+    if roots.len() <= 4 {
+        session = session.with_positive_implications(false);
+    }
     let told = extract_told_for_classify_with_cancel(ontology, Some(token))
         .map_err(|_| ReasonerError::Cancelled)?;
     let classifier = SessionClassifier::new(&session, told).with_algo(ClassifyAlgo::Matrix);
@@ -8980,7 +8983,7 @@ pub(crate) fn classify_named_rows_with_cancel(
                     if sup == root {
                         continue;
                     }
-                    match classifier.subsumed_with_cancel_opt(root, sup, Some(token))? {
+                    match classifier.subsumed_reusing_completion(root, sup, Some(token), false)? {
                         SubsumptionResult::Subsumed => supers.push(sup),
                         SubsumptionResult::NotSubsumed => {}
                         SubsumptionResult::Unknown => {
@@ -9714,7 +9717,9 @@ impl<'a> SessionClassifier<'a> {
         // Disjoint, or a class that may be interpreted as empty, plus a
         // satisfiable sub-class gives a constructive counterexample.
         if (self.told.is_told_disjoint_via_supers(sub, sup)
-            || self.session.checked_named_class_can_be_empty(sup)
+            || self
+                .session
+                .checked_named_class_can_be_empty_separating(sub, sup)
             || self
                 .session
                 .checked_incompatible_cardinality_classes(sub, sup))
@@ -10042,7 +10047,9 @@ impl<'a> SessionClassifier<'a> {
         // Disjoint, or a class that may be interpreted as empty, plus a
         // satisfiable sub-class gives a constructive counterexample.
         if (self.told.is_told_disjoint_via_supers(c, n)
-            || self.session.checked_named_class_can_be_empty(n)
+            || self
+                .session
+                .checked_named_class_can_be_empty_separating(c, n)
             || self.session.checked_incompatible_cardinality_classes(c, n))
             && self.satisfiable_with_cancel_opt(c, token)? == SatisfiabilityResult::Satisfiable
         {
@@ -10703,7 +10710,7 @@ impl<'a> SessionClassifier<'a> {
                             return Ok(acc);
                         }
                         if told.is_told_disjoint_via_supers(sub, sup)
-                            || session.checked_named_class_can_be_empty(sup)
+                            || session.checked_named_class_can_be_empty_separating(sub, sup)
                             || session.checked_incompatible_cardinality_classes(sub, sup)
                         {
                             // Disjoint + satisfiable ⇒ not subsumed.
@@ -11967,8 +11974,10 @@ fn verifies_private_component_automorphism(
     // zero entities from `individual_mapping ∪ property_mapping` and is
     // strictly invariant under the swap.
     let axioms = ontology.axioms_slice();
-    let mut original: FxMap<Axiom, usize> =
-        FxMap::with_capacity_and_hasher(left.axiom_indices.len() + right.axiom_indices.len(), Default::default());
+    let mut original: FxMap<Axiom, usize> = FxMap::with_capacity_and_hasher(
+        left.axiom_indices.len() + right.axiom_indices.len(),
+        Default::default(),
+    );
     for &idx in left.axiom_indices.iter().chain(right.axiom_indices.iter()) {
         *original.entry(axioms[idx].clone()).or_default() += 1;
     }
@@ -12048,7 +12057,10 @@ fn private_component_orbit_quotient(
     let component_map = private_entity_components_for_ontology(ontology);
     let mut components = Vec::<PrivateEntityComponent>::new();
     for individual in source_mentioned_individuals(ontology) {
-        let component = component_map.get(&individual).and_then(Option::as_ref)?.clone();
+        let component = component_map
+            .get(&individual)
+            .and_then(Option::as_ref)?
+            .clone();
         if !components.contains(&component) {
             components.push(component);
         }
@@ -22547,7 +22559,12 @@ mod delta_cancellation_tests {
         // Top / Bottom / Unsat
         assert_eq!(session.instances_of(&Concept::Top).unwrap(), all_inds);
         assert!(session.instances_of(&Concept::Bottom).unwrap().is_empty());
-        assert!(session.instances_of(&Concept::named(unsat)).unwrap().is_empty());
+        assert!(
+            session
+                .instances_of(&Concept::named(unsat))
+                .unwrap()
+                .is_empty()
+        );
 
         // Named concepts (including equivalence class and transitive superclasses)
         assert_eq!(
@@ -22574,10 +22591,7 @@ mod delta_cancellation_tests {
             BTreeSet::from([alice])
         );
         let animal_or_owner = Concept::or(vec![Concept::named(animal), dog_owner]);
-        assert_eq!(
-            session.instances_of(&animal_or_owner).unwrap(),
-            all_inds
-        );
+        assert_eq!(session.instances_of(&animal_or_owner).unwrap(), all_inds);
         let nominal_alice = Concept::nominal(alice);
         assert_eq!(
             session.instances_of(&nominal_alice).unwrap(),
@@ -22706,10 +22720,12 @@ mod delta_cancellation_tests {
             .unwrap();
         expected_ont.extend_axioms(add1.clone());
         assert_matches_fresh(&session, &expected_ont);
-        assert!(session
-            .instances_of(&Concept::named(grandparent))
-            .unwrap()
-            .contains(&alice));
+        assert!(
+            session
+                .instances_of(&Concept::named(grandparent))
+                .unwrap()
+                .contains(&alice)
+        );
 
         // Step 2: add alice -hasChild-> carol => alice becomes MultiParent (>=2 hasChild.Person)
         let add2 = vec![Axiom::ObjectPropertyAssertion(
@@ -22725,10 +22741,12 @@ mod delta_cancellation_tests {
             .unwrap();
         expected_ont.extend_axioms(add2.clone());
         assert_matches_fresh(&session, &expected_ont);
-        assert!(session
-            .instances_of(&Concept::named(multi_parent))
-            .unwrap()
-            .contains(&alice));
+        assert!(
+            session
+                .instances_of(&Concept::named(multi_parent))
+                .unwrap()
+                .contains(&alice)
+        );
 
         // Step 3: retract bob -hasChild-> dave => alice is no longer Grandparent, still MultiParent
         let rem3 = vec![Axiom::ObjectPropertyAssertion(
@@ -22756,14 +22774,18 @@ mod delta_cancellation_tests {
         ));
         expected_ont = rebuilt;
         assert_matches_fresh(&session, &expected_ont);
-        assert!(!session
-            .instances_of(&Concept::named(grandparent))
-            .unwrap()
-            .contains(&alice));
-        assert!(session
-            .instances_of(&Concept::named(multi_parent))
-            .unwrap()
-            .contains(&alice));
+        assert!(
+            !session
+                .instances_of(&Concept::named(grandparent))
+                .unwrap()
+                .contains(&alice)
+        );
+        assert!(
+            session
+                .instances_of(&Concept::named(multi_parent))
+                .unwrap()
+                .contains(&alice)
+        );
 
         // Step 4: add Robot(alice) => inconsistency (alice is Person via Parent, disjoint from Robot)
         let conflict = Axiom::ClassAssertion(Concept::named(robot), alice);

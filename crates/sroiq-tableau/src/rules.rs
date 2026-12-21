@@ -853,6 +853,44 @@ fn semantic_successors_with_budget(
     Ok(successors)
 }
 
+fn has_semantic_successor_with_literal(
+    t: &Tableau,
+    node: NodeId,
+    role: Role,
+    target: &Concept,
+    budget: &mut RuleCancellationBudget<'_>,
+) -> Result<bool, crate::cancel::Cancelled> {
+    if role == Role::Top {
+        for (candidate, _) in t.abox.nodes() {
+            if !budget.charge() {
+                return Err(crate::cancel::Cancelled);
+            }
+            if t.abox.canonical(candidate) == candidate && node_holds_literal(t, candidate, target)
+            {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    for successor in t.abox.successors(node, role) {
+        if !budget.charge() {
+            return Err(crate::cancel::Cancelled);
+        }
+        if node_holds_literal(t, successor, target) {
+            return Ok(true);
+        }
+    }
+    for predecessor in t.abox.predecessors(node, role.invert()) {
+        if !budget.charge() {
+            return Err(crate::cancel::Cancelled);
+        }
+        if node_holds_literal(t, predecessor, target) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// ∃-rule: when `Q(on_node)` holds and `Q ≡ ∃R.A`, ensure `on_node` has an
 /// `R`-successor labelled `A`. Reuse check skips if any existing
 /// `R`-successor of `on_node` already carries `A`.
@@ -875,26 +913,23 @@ pub fn fire_existential(
     }
     let on_node = t.abox.canonical(on_node);
 
-    // Blocking: if `on_node` is blocked by an earlier blockable node,
-    // suppress the expansion. The block witness already represents what
-    // a fresh successor would inherit; creating one would just loop.
-    let blocked = blocked_by_cached(t, on_node).is_some();
-    if !budget.checkpoint() {
-        return Err(crate::cancel::Cancelled);
-    }
-    if blocked {
-        return Ok(None);
+    // Blocking: only blockable nodes can ever be blocked (named individuals
+    // never block). Skip cache lookup / signature computation on nominals.
+    if t.abox.get(on_node).is_some_and(|n| n.is_blockable()) {
+        let blocked = blocked_by_cached(t, on_node).is_some();
+        if !budget.checkpoint() {
+            return Err(crate::cancel::Cancelled);
+        }
+        if blocked {
+            return Ok(None);
+        }
     }
 
     // Reuse: any existing R-successor already carrying the target literal?
-    let existing = semantic_successors_with_budget(t, on_node, role, &mut budget)?;
-    for succ in existing {
-        if !budget.charge() {
-            return Err(crate::cancel::Cancelled);
-        }
-        if node_holds_literal(t, succ, target) {
-            return Ok(None);
-        }
+    // Checked inline without allocating a Vec<NodeId>, short-circuiting on
+    // the first matching successor.
+    if has_semantic_successor_with_literal(t, on_node, role, target, &mut budget)? {
+        return Ok(None);
     }
 
     if !budget.checkpoint() {

@@ -1210,6 +1210,11 @@ pub struct ReasonerSession {
     /// `None`) on any worker thread, preventing sibling workers from repeating
     /// wasted completion-build saturations.
     non_reusable_completions: Arc<DashMap<ConceptName, (), FxBuildHasher>>,
+    /// Compact positive-label sets harvested from canonical, non-blocked nodes
+    /// of clash-free saturated tableau completions (Glimm et al. known
+    /// non-subsumption harvesting). Each witness set `P` for concept `sub`
+    /// refutes `sub ⊑ sup` for every non-eliminated `sup ∉ P`.
+    harvested_model_witnesses: Arc<HarvestedWitnessMap>,
     finite_models: bool,
     countermodel_reuse: bool,
     countermodel_edit_proposals: bool,
@@ -1228,6 +1233,8 @@ pub struct ReasonerSession {
     extensions: Arc<extensions::ExtensionStore>,
     countermodels: Arc<countermodels::CountermodelStore>,
 }
+
+type HarvestedWitnessMap = DashMap<ConceptName, Vec<Arc<FxSet<ConceptName>>>, FxBuildHasher>;
 
 /// Scalar execution choices copied into internal source views. Source-specific
 /// verdicts, implications, programs and models always start empty.
@@ -1646,6 +1653,7 @@ impl ReasonerSession {
             shared_classify_template: Arc::new(std::sync::Mutex::new(None)),
             shif_coupling_declined: Arc::new(std::sync::OnceLock::new()),
             non_reusable_completions: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            harvested_model_witnesses: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             finite_models: policy.finite_models,
             countermodel_reuse: policy.countermodel_reuse,
             countermodel_edit_proposals: policy.countermodel_edit_proposals,
@@ -1902,6 +1910,7 @@ impl ReasonerSession {
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
         self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
+        self.harvested_model_witnesses = Arc::new(DashMap::with_hasher(FxBuildHasher));
         self.exact_contextual_row_attempts = Arc::new(AtomicU64::new(0));
         let sat_cache = Arc::new(SatCache::default());
         let sat_cache_control = Arc::new(SatCacheControl::default());
@@ -2602,7 +2611,10 @@ impl ReasonerSession {
     /// thread arrives first computes the verdict and inserts. The
     /// inserted value is independent of writer identity (a sat verdict
     /// is total and decidable), so cross-process output is unchanged.
-    fn is_named_satisfiable(&self, c: ConceptName) -> Result<SatisfiabilityResult, ReasonerError> {
+    pub(crate) fn is_named_satisfiable(
+        &self,
+        c: ConceptName,
+    ) -> Result<SatisfiabilityResult, ReasonerError> {
         self.is_named_satisfiable_with_cancel_opt(c, None)
     }
 
@@ -2610,7 +2622,7 @@ impl ReasonerSession {
     /// (Phase 14 perf review #2). Threads `token` down into the
     /// SROIQ tableau's saturation loop so a long-running per-concept
     /// sat query aborts promptly when the token trips.
-    fn is_named_satisfiable_with_cancel(
+    pub(crate) fn is_named_satisfiable_with_cancel(
         &self,
         c: ConceptName,
         token: &CancellationToken,
@@ -2728,6 +2740,52 @@ impl ReasonerSession {
         )
     }
 
+    /// Record compact positive-label sets harvested from canonical, non-blocked
+    /// nodes of a clash-free saturated tableau completion.
+    fn admit_harvested_model_label_sets(&self, sets: Vec<FxSet<ConceptName>>) {
+        const MAX_WITNESSES_PER_CONCEPT: usize = 8;
+        if !self.countermodel_reuse || sets.is_empty() {
+            return;
+        }
+        for set in sets {
+            if set.is_empty() {
+                continue;
+            }
+            let shared = Arc::new(set);
+            for &c in shared.iter() {
+                let mut entry = self.harvested_model_witnesses.entry(c).or_default();
+                if entry.len() >= MAX_WITNESSES_PER_CONCEPT {
+                    continue;
+                }
+                // A witness `existing ⊆ shared` already refutes every `sup` that
+                // `shared` refutes (and possibly more), so skip redundant supersets.
+                if entry
+                    .iter()
+                    .any(|existing| existing.len() <= shared.len() && existing.is_subset(&shared))
+                {
+                    continue;
+                }
+                entry.push(Arc::clone(&shared));
+            }
+        }
+    }
+
+    /// True when a previously harvested clash-free canonical tableau model
+    /// contains a non-blocked node carrying `sub` positively and omitting `sup`.
+    /// Sound whenever neither `sub` nor `sup` was eliminated by `definition_plan`.
+    fn harvested_model_refutes_subsumption(&self, sub: ConceptName, sup: ConceptName) -> bool {
+        if !self.countermodel_reuse {
+            return false;
+        }
+        let def_plan = &self.compiled().definition_plan;
+        if def_plan.eliminates_concept(sub) || def_plan.eliminates_concept(sup) {
+            return false;
+        }
+        self.harvested_model_witnesses
+            .get(&sub)
+            .is_some_and(|witnesses| witnesses.iter().any(|w| !w.contains(&sup)))
+    }
+
     /// Run a fresh tableau sat query for `c` (no cache touched).
     /// Extracted so [`Self::is_named_satisfiable_with_cancel_opt`]
     /// can drive it from inside the [`OnceCell::get_or_try_init`]
@@ -2739,6 +2797,11 @@ impl ReasonerSession {
     ) -> Result<SatisfiabilityResult, ReasonerError> {
         if token.is_some_and(CancellationToken::is_cancelled) {
             return Err(ReasonerError::Cancelled);
+        }
+        if !self.compiled().definition_plan.eliminates_concept(c)
+            && self.harvested_model_witnesses.contains_key(&c)
+        {
+            return Ok(SatisfiabilityResult::Satisfiable);
         }
         if self.checked_asserted_nonempty(c).is_some() {
             tracing::debug!(target: "sroiq::query_progress", stage = "checked_asserted_nonempty", class = c.as_u32());
@@ -2844,7 +2907,7 @@ impl ReasonerSession {
                 entry
                     .reasoner
                     .set_process_admission(Arc::clone(&self.process_admission));
-                match token {
+                let res = match token {
                     Some(t) => entry
                         .reasoner
                         .probe_named_satisfiable_extracting(c, Some(t))
@@ -2853,7 +2916,12 @@ impl ReasonerSession {
                         .reasoner
                         .probe_named_satisfiable_extracting(c, None)
                         .expect("probe_named_satisfiable_extracting(None) is uncancellable")),
+                };
+                if let Ok((Consistency::Consistent, _)) = &res {
+                    let harvested = entry.reasoner.take_last_consistent_label_sets();
+                    self.admit_harvested_model_label_sets(harvested);
                 }
+                res
             },
         )?;
         let (consistency, pm) = consistency;
@@ -3583,6 +3651,9 @@ impl ReasonerSession {
         sup: ConceptName,
         token: Option<&CancellationToken>,
     ) -> Result<SubsumptionResult, ReasonerError> {
+        if self.harvested_model_refutes_subsumption(sub, sup) {
+            return Ok(SubsumptionResult::NotSubsumed);
+        }
         if self.model_witness(
             ModelQuery::NotSubsumed(&Concept::Named(sub), &Concept::Named(sup)),
             token,
@@ -3705,7 +3776,12 @@ impl ReasonerSession {
                         .probe_named_subsumed_by_reusable(sub, sup, token)
                 }
             };
-            verdict.map_err(|_| ReasonerError::Cancelled)
+            let verdict = verdict.map_err(|_| ReasonerError::Cancelled)?;
+            if verdict == Consistency::Consistent {
+                let harvested = slot.reasoner.take_last_consistent_label_sets();
+                self.admit_harvested_model_label_sets(harvested);
+            }
+            Ok(verdict)
         })?;
 
         Ok(match consistency {
@@ -3816,6 +3892,9 @@ impl ReasonerSession {
         sup: ConceptName,
         token: Option<&CancellationToken>,
     ) -> Result<SubsumptionResult, ReasonerError> {
+        if self.harvested_model_refutes_subsumption(sub, sup) {
+            return Ok(SubsumptionResult::NotSubsumed);
+        }
         if self.model_witness(
             ModelQuery::NotSubsumed(&Concept::Named(sub), &Concept::Named(sup)),
             token,
@@ -3891,6 +3970,10 @@ impl ReasonerSession {
                     .probe_named_subsumed_by_reusable(sub, sup, None)
                     .expect("probe_named_subsumed_by_reusable(None) is uncancellable")),
             };
+            if matches!(result, Ok(Consistency::Consistent)) {
+                let harvested = entry.reasoner.take_last_consistent_label_sets();
+                self.admit_harvested_model_label_sets(harvested);
+            }
             tracing::debug!(target: "sroiq::query_progress", stage = "tableau_finished",
                 profile = ?entry.reasoner.search_profile(), verdict = ?result);
             result
@@ -4889,6 +4972,18 @@ impl ReasonerSession {
                     &self.compiled().source_ontology,
                     Some(token),
                 )?;
+                // Try O(|O|) certified Horn-SHIF projection certificates FIRST
+                // (sound projection, positive/equality contextual projections)
+                // before spending SAT budget in `checked_projection` or compiling
+                // hundreds of exact bottom-locality modules (`ore_ont_12084`).
+                if let Some(h) = crate::shif::classify_sound_projection_validated_opt_with_cancel(
+                    &self.compiled().source_ontology,
+                    Some(token),
+                )
+                .map_err(|_| ReasonerError::Cancelled)?
+                {
+                    return Ok(h);
+                }
                 // A sound projection can be promoted without tableau row
                 // probes when independently validated complete-source models
                 // witness every absent named edge. Try that exact certificate
@@ -5574,6 +5669,7 @@ impl ReasonerSession {
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
         self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
+        self.harvested_model_witnesses = Arc::new(DashMap::with_hasher(FxBuildHasher));
         self.countermodels = Arc::new(self.countermodels.fresh());
         self.implications = Arc::new(implications::ImplicationStore::default());
         self.extensions = Arc::new(extensions::ExtensionStore::default());
@@ -5683,6 +5779,7 @@ impl ReasonerSession {
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
         self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
+        self.harvested_model_witnesses = Arc::new(DashMap::with_hasher(FxBuildHasher));
         // Normalization may grow either compiled concept pool independently.
         // Reserve the longer pool in both snapshots before assigning user IDs.
         let live_interner = &self.compiled.clausifier_state.interner;
@@ -5751,6 +5848,7 @@ impl ReasonerSession {
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
         self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
+        self.harvested_model_witnesses = Arc::new(DashMap::with_hasher(FxBuildHasher));
         self.countermodels = Arc::new(self.countermodels.fresh());
         self.implications = Arc::new(implications::ImplicationStore::default());
         self.extensions = Arc::new(extensions::ExtensionStore::default());
@@ -5796,6 +5894,7 @@ impl ReasonerSession {
         self.shared_classify_template = Arc::new(std::sync::Mutex::new(None));
         self.shif_coupling_declined = Arc::new(std::sync::OnceLock::new());
         self.non_reusable_completions = Arc::new(DashMap::with_hasher(FxBuildHasher));
+        self.harvested_model_witnesses = Arc::new(DashMap::with_hasher(FxBuildHasher));
         let (extended, names) = self.compiled.with_extended_data_properties(iris);
         let extended = Arc::new(extended);
         let base = if Arc::ptr_eq(&self.compiled, &self.base_compiled) {
@@ -7398,7 +7497,44 @@ impl ReasonerSession {
                 c.as_u32(),
             )
         });
-        let concept_set: FxSet<ConceptName> = concepts.iter().copied().collect();
+        let concept_count_u32 = self
+            .compiled()
+            .clausifier_state
+            .interner
+            .concept_count()
+            .max(self.compiled().source_ontology.interner().concept_count());
+        let mut probe_pos: Vec<u32> = vec![u32::MAX; concept_count_u32];
+        for (idx, &c) in probe_order.iter().enumerate() {
+            let raw = c.as_u32() as usize;
+            if raw < probe_pos.len() {
+                probe_pos[raw] = idx as u32;
+            }
+        }
+        // For each position `i` in `probe_order`, precompute the indices `j < i`
+        // of told superclasses already visited earlier. Because `probe_order` is
+        // sorted by `closure_supers.len()` ascending, every strict told superclass
+        // appears strictly before its subclasses, enabling O(indegree) flat-array
+        // top-down pruning with zero hash lookups.
+        let probe_parent_pos: Vec<Vec<u32>> = probe_order
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let Some(sups) = told.closure_supers.get(&c) else {
+                    return Vec::new();
+                };
+                let mut parents: Vec<u32> = sups
+                    .iter()
+                    .filter_map(|&s| {
+                        let p = *probe_pos.get(s.as_u32() as usize)?;
+                        (p < i as u32).then_some(p)
+                    })
+                    .collect();
+                parents.sort_unstable();
+                parents.dedup();
+                parents
+            })
+            .collect();
+        let probe_len = probe_order.len();
 
         // Build adjacency list over `told.told_disjoint` once so each individual's
         // provably entailed `lower_bound` classes can refute disjoint target classes
@@ -7409,6 +7545,58 @@ impl ReasonerSession {
             told_disjoint_adj.entry(a).or_default().push(b);
         }
 
+        // Early single-pass canonical-model denial filter: on larger ABoxes
+        // (> 128 candidate `(ind, class)` pairs), one full-source saturated
+        // tableau model `I_base ⊨ O` immediately refutes every non-eliminated
+        // pair `(ind, c)` with `c ∉ L⁺(node(ind))`, avoiding allocating and
+        // hashing millions of `unresolved` and `witnessed` tuples (e.g.
+        // `ore_ont_8359.owl`: 3.40M pairs → ~0 unresolved).
+        let mut canonical_base_pos: FxMap<IndividualName, FxSet<ConceptName>> = FxMap::default();
+        let def_plan_empty = self.compiled().definition_plan.is_empty();
+        if self.batched_countermodels
+            && type_subjects.len().saturating_mul(probe_len) > 128
+            && (self.compiled().is_syntactically_horn()
+                || !(self.conditioned_models && self.finite_model_selected()))
+        {
+            let (base_reasoner, base_verdict) = AlchReasoner::seeded_to_saturation_configured(
+                Arc::clone(self.compiled()),
+                self.forall_mode,
+                self.population_reasoning,
+                self.reasoning_limits,
+                Arc::clone(&self.process_admission),
+                Some(token),
+            )
+            .map_err(|_| ReasonerError::Cancelled)?;
+            if base_verdict == Consistency::Consistent
+                && !base_reasoner.tableau.had_datatype_choice
+                && !base_reasoner.tableau.had_checker_error
+                && !base_reasoner.tableau.had_incomplete_datatype_refutation
+                && !base_reasoner.tableau.had_incomplete_role_provenance
+            {
+                let interner = &self.compiled().clausifier_state.interner;
+                let concept_count = interner.concept_count();
+                for &ind in &type_subjects {
+                    if let Some(raw_node) = base_reasoner.tableau.abox.node_for_individual(ind) {
+                        let node = base_reasoner.tableau.abox.canonical(raw_node);
+                        let mut pos = FxSet::default();
+                        for (c, polarity, _) in base_reasoner.tableau.index.concept_labels_for(node)
+                        {
+                            if polarity == Polarity::Pos
+                                && (c.as_u32() as usize) < concept_count
+                                && interner.is_public_concept(c)
+                                && probe_pos
+                                    .get(c.as_u32() as usize)
+                                    .is_some_and(|&p| p != u32::MAX)
+                            {
+                                pos.insert(c);
+                            }
+                        }
+                        canonical_base_pos.insert(ind, pos);
+                    }
+                }
+            }
+        }
+
         // Run the same checked constant-time/linear-time portfolio used by an
         // ordinary instance query before forming a joint tableau conjunction.
         // Proven positives would make the conjunction inconsistent and hide
@@ -7417,10 +7605,33 @@ impl ReasonerSession {
         let mut predecided: FxMap<(IndividualName, ConceptName), bool> = FxMap::default();
         let mut unresolved = Vec::new();
         let mut ind_disjoint_roots: FxSet<ConceptName> = FxSet::default();
+        let mut ind_pre_false: Vec<bool> = vec![false; probe_len];
+        let def_plan = &self.compiled().definition_plan;
         for &individual in &type_subjects {
+            let lb_ind = lower_bound.get(&individual);
+            if let Some(base_pos) = canonical_base_pos.get(&individual)
+                && def_plan_empty
+            {
+                // Every `c ∉ base_pos` is already refuted by `I_base ⊨ O`; only
+                // classes in `base_pos \ lb_ind` can remain unresolved.
+                for &class in base_pos {
+                    if lb_ind.is_some_and(|set| set.contains(&class)) {
+                        continue;
+                    }
+                    if lb_ind.is_some() && exact_negation_inert_classes.contains(&class) {
+                        continue;
+                    }
+                    unresolved.push((individual, class));
+                }
+                continue;
+            }
             ind_disjoint_roots.clear();
+            ind_pre_false.fill(false);
+            let neg_ind = model_neg_labels
+                .as_ref()
+                .and_then(|neg| neg.get(&individual));
             if !told_disjoint_adj.is_empty() {
-                if let Some(entailed) = lower_bound.get(&individual) {
+                if let Some(entailed) = lb_ind {
                     for &a in entailed {
                         if let Some(partners) = told_disjoint_adj.get(&a) {
                             ind_disjoint_roots.extend(partners.iter().copied());
@@ -7435,33 +7646,37 @@ impl ReasonerSession {
                     }
                 }
             }
-            for &class in &probe_order {
-                if lower_bound
-                    .get(&individual)
-                    .is_some_and(|set| set.contains(&class))
-                {
+            let base_pos_ind = canonical_base_pos.get(&individual);
+            for (idx, &class) in probe_order.iter().enumerate() {
+                if lb_ind.is_some_and(|set| set.contains(&class)) {
                     continue;
                 }
-                if exact_negation_inert_classes.contains(&class)
-                    && lower_bound.contains_key(&individual)
+                if lb_ind.is_some() && exact_negation_inert_classes.contains(&class) {
+                    ind_pre_false[idx] = true;
+                    continue;
+                }
+                if base_pos_ind.is_some_and(|pos| !pos.contains(&class))
+                    && !def_plan.eliminates_concept(class)
                 {
+                    ind_pre_false[idx] = true;
+                    continue;
+                }
+                if probe_parent_pos[idx]
+                    .iter()
+                    .any(|&p| ind_pre_false[p as usize])
+                {
+                    ind_pre_false[idx] = true;
                     continue;
                 }
                 if told.told_unsatisfiable.contains(&class)
-                    || (!ind_disjoint_roots.is_empty()
-                        && (ind_disjoint_roots.contains(&class)
-                            || told.closure_supers.get(&class).is_some_and(|sups| {
-                                sups.iter().any(|s| ind_disjoint_roots.contains(s))
-                            })))
+                    || (!ind_disjoint_roots.is_empty() && ind_disjoint_roots.contains(&class))
                 {
+                    ind_pre_false[idx] = true;
                     predecided.insert((individual, class), false);
                     continue;
                 }
-                if model_neg_labels
-                    .as_ref()
-                    .and_then(|neg| neg.get(&individual))
-                    .is_some_and(|set| set.contains(&class))
-                {
+                if neg_ind.is_some_and(|set| set.contains(&class)) {
+                    ind_pre_false[idx] = true;
                     predecided.insert((individual, class), false);
                     continue;
                 }
@@ -7479,6 +7694,7 @@ impl ReasonerSession {
                             .checked_symmetric_instance_denial(individual, class, Some(token))?
                             .is_some())
                 {
+                    ind_pre_false[idx] = true;
                     predecided.insert((individual, class), false);
                 } else {
                     unresolved.push((individual, class));
@@ -7521,7 +7737,7 @@ impl ReasonerSession {
         // witnesses when its fragment supports the source. Otherwise ask the
         // complete tableau for models of the unresolved denials. A failed
         // conjunction is only an optimization miss.
-        let batch_denials = if finite_batch_available {
+        let batch_denials = if finite_batch_available || unresolved.is_empty() {
             FxSet::default()
         } else {
             self.batch_tableau_instance_denials_for_realize(unresolved, &probe_order, &told, token)?
@@ -7532,11 +7748,18 @@ impl ReasonerSession {
             denials = batch_denials.len());
 
         phase_started = std::time::Instant::now();
-        let realize_one =
-            |ind: IndividualName, parallel: bool| -> Result<BTreeSet<ConceptName>, ReasonerError> {
-                let lb = lower_bound.get(&ind);
-                let mut holds: FxMap<ConceptName, bool> = FxMap::default();
-                for &c in &probe_order {
+        let predecided_empty = predecided.is_empty();
+        let batch_denials_empty = batch_denials.is_empty();
+        let realize_one = |ind: IndividualName,
+                           parallel: bool|
+         -> Result<BTreeSet<ConceptName>, ReasonerError> {
+            let lb = lower_bound.get(&ind);
+            let base_pos_ind = canonical_base_pos.get(&ind);
+            if let Some(base_pos) = base_pos_ind
+                && def_plan_empty
+            {
+                let mut out: BTreeSet<ConceptName> = BTreeSet::new();
+                for &c in base_pos {
                     if token.is_cancelled() {
                         return Err(ReasonerError::Cancelled);
                     }
@@ -7544,15 +7767,9 @@ impl ReasonerSession {
                         true
                     } else if lb.is_some() && exact_negation_inert_classes.contains(&c) {
                         false
-                    } else if let Some(&verdict) = predecided.get(&(ind, c)) {
+                    } else if !predecided_empty && let Some(&verdict) = predecided.get(&(ind, c)) {
                         verdict
-                    } else if told.closure_supers.get(&c).is_some_and(|sups| {
-                        sups.iter()
-                            .any(|s| concept_set.contains(s) && holds.get(s) == Some(&false))
-                    }) {
-                        // Pruned: `a ∉ s` for a told super `s ⊒ c`.
-                        false
-                    } else if batch_denials.contains(&(ind, c)) {
+                    } else if !batch_denials_empty && batch_denials.contains(&(ind, c)) {
                         false
                     } else {
                         REALIZE_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -7565,13 +7782,48 @@ impl ReasonerSession {
                             self.is_instance_of_with_cancel(ind, &Concept::named(c), token)?
                         }
                     };
-                    holds.insert(c, verdict);
+                    if verdict {
+                        out.insert(c);
+                    }
                 }
-                Ok(holds
-                    .into_iter()
-                    .filter_map(|(c, v)| v.then_some(c))
-                    .collect())
-            };
+                return Ok(out);
+            }
+            let mut holds: Vec<bool> = vec![false; probe_len];
+            let mut out: BTreeSet<ConceptName> = BTreeSet::new();
+            for (idx, &c) in probe_order.iter().enumerate() {
+                if token.is_cancelled() {
+                    return Err(ReasonerError::Cancelled);
+                }
+                let verdict = if lb.is_some_and(|s| s.contains(&c)) {
+                    true
+                } else if (lb.is_some() && exact_negation_inert_classes.contains(&c))
+                    || (base_pos_ind.is_some_and(|pos| !pos.contains(&c))
+                        && !def_plan.eliminates_concept(c))
+                    || probe_parent_pos[idx].iter().any(|&p| !holds[p as usize])
+                {
+                    false
+                } else if !predecided_empty && let Some(&verdict) = predecided.get(&(ind, c)) {
+                    verdict
+                } else if !batch_denials_empty && batch_denials.contains(&(ind, c)) {
+                    false
+                } else {
+                    REALIZE_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+                    if parallel {
+                        PARALLEL_REALIZE_QUERIES_FIRED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if skip_sat_prewarm {
+                        self.is_instance_of_named_fast_path(ind, c, Some(token))?
+                    } else {
+                        self.is_instance_of_with_cancel(ind, &Concept::named(c), token)?
+                    }
+                };
+                holds[idx] = verdict;
+                if verdict {
+                    out.insert(c);
+                }
+            }
+            Ok(out)
+        };
 
         // Release the coordinator setup permit before entering parallel
         // fork-join pools so parked caller threads never starve Rayon workers.
@@ -8983,6 +9235,10 @@ pub(crate) fn classify_named_rows_with_cancel(
                     if sup == root {
                         continue;
                     }
+                    if classifier.told.is_told_subsumed(root, sup) {
+                        supers.push(sup);
+                        continue;
+                    }
                     match classifier.subsumed_reusing_completion(root, sup, Some(token), false)? {
                         SubsumptionResult::Subsumed => supers.push(sup),
                         SubsumptionResult::NotSubsumed => {}
@@ -9714,6 +9970,11 @@ impl<'a> SessionClassifier<'a> {
         if let Some(verdict) = self.session.ready_subsumption_verdict((sub, sup)) {
             return Ok(Some(verdict));
         }
+        if self.session.harvested_model_refutes_subsumption(sub, sup) {
+            self.session
+                .admit_subsumption_verdict((sub, sup), SubsumptionResult::NotSubsumed);
+            return Ok(Some(SubsumptionResult::NotSubsumed));
+        }
         // Disjoint, or a class that may be interpreted as empty, plus a
         // satisfiable sub-class gives a constructive counterexample.
         if (self.told.is_told_disjoint_via_supers(sub, sup)
@@ -10043,6 +10304,11 @@ impl<'a> SessionClassifier<'a> {
         }
         if let Some(verdict) = self.session.ready_subsumption_verdict((c, n)) {
             return Ok(verdict);
+        }
+        if self.session.harvested_model_refutes_subsumption(c, n) {
+            self.session
+                .admit_subsumption_verdict((c, n), SubsumptionResult::NotSubsumed);
+            return Ok(SubsumptionResult::NotSubsumed);
         }
         // Disjoint, or a class that may be interpreted as empty, plus a
         // satisfiable sub-class gives a constructive counterexample.

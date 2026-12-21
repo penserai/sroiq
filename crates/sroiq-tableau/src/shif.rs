@@ -2206,28 +2206,102 @@ fn refine_projected_named_definition_dominance(projection: &mut Ontology, source
     }
 
     let told = crate::told::ToldFacts::extract(projection);
-    for (source_name, source_conjuncts) in &definitions {
-        for (target_name, target_conjuncts) in &definitions {
-            if source_name == target_name {
+    // Partition each definition's conjuncts into named concepts (matched via
+    // exact equality or `told.is_told_subsumed`) and non-named concepts
+    // (matched strictly by structural equality), then build inverted posting
+    // lists so each target probes only sources containing its rarest conjunct
+    // (O(D * k) instead of O(D^2 * k^2) on NCI-scale ontologies with >13k defs).
+    struct DefInfo<'a> {
+        name: ConceptName,
+        named: Vec<ConceptName>,
+        non_named: Vec<&'a Concept>,
+        named_closure: FxSet<ConceptName>,
+        non_named_set: FxSet<&'a Concept>,
+    }
+
+    let mut infos: Vec<DefInfo<'_>> = Vec::with_capacity(definitions.len());
+    let mut by_non_named: FxMap<&Concept, Vec<usize>> = FxMap::default();
+    let mut by_named_super: FxMap<ConceptName, Vec<usize>> = FxMap::default();
+
+    for (idx, (name, conjuncts)) in definitions.iter().enumerate() {
+        let mut named = Vec::new();
+        let mut non_named = Vec::new();
+        let mut named_closure = FxSet::default();
+        let mut non_named_set = FxSet::default();
+        for c in conjuncts {
+            match c {
+                Concept::Named(cn) => {
+                    named.push(*cn);
+                    if named_closure.insert(*cn) {
+                        by_named_super.entry(*cn).or_default().push(idx);
+                    }
+                    if let Some(sups) = told.closure_supers.get(cn) {
+                        for &sup in sups {
+                            if named_closure.insert(sup) {
+                                by_named_super.entry(sup).or_default().push(idx);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    non_named.push(other);
+                    if non_named_set.insert(other) {
+                        by_non_named.entry(other).or_default().push(idx);
+                    }
+                }
+            }
+        }
+        infos.push(DefInfo {
+            name: *name,
+            named,
+            non_named,
+            named_closure,
+            non_named_set,
+        });
+    }
+
+    for (target_idx, target) in infos.iter().enumerate() {
+        let mut rarest: Option<&[usize]> = None;
+        for &c in &target.non_named {
+            let Some(list) = by_non_named.get(c) else {
+                rarest = Some(&[]);
+                break;
+            };
+            if rarest.is_none_or(|best| list.len() < best.len()) {
+                rarest = Some(list.as_slice());
+            }
+        }
+        if rarest.is_none_or(|best| !best.is_empty()) {
+            for &cn in &target.named {
+                let Some(list) = by_named_super.get(&cn) else {
+                    rarest = Some(&[]);
+                    break;
+                };
+                if rarest.is_none_or(|best| list.len() < best.len()) {
+                    rarest = Some(list.as_slice());
+                }
+            }
+        }
+        let Some(candidates) = rarest else {
+            continue;
+        };
+        for &source_idx in candidates {
+            if source_idx == target_idx {
                 continue;
             }
-            let covered = target_conjuncts.iter().all(|target| {
-                source_conjuncts.iter().any(|candidate| {
-                    if candidate == target {
-                        return true;
-                    }
-                    match (candidate, target) {
-                        (Concept::Named(candidate), Concept::Named(target)) => {
-                            told.is_told_subsumed(*candidate, *target)
-                        }
-                        _ => false,
-                    }
-                })
-            });
+            let src = &infos[source_idx];
+            if src.name == target.name {
+                continue;
+            }
+            let covered = target
+                .non_named
+                .iter()
+                .all(|c| src.non_named_set.contains(c))
+                && target.named.iter().all(|cn| src.named_closure.contains(cn));
             if covered {
                 projection.add_axiom(Axiom::SubClassOf(
-                    Concept::named(*source_name),
-                    Concept::named(*target_name),
+                    Concept::named(src.name),
+                    Concept::named(target.name),
                 ));
             }
         }
@@ -6991,19 +7065,249 @@ enum LocalityTriggers {
     Symbols(Vec<Sym>),
 }
 
-/// Minimal symbol activators for one syntactic bottom-locality axiom.
+fn trigger_set_cost(triggers: &[Sym], sym_freq: &FxMap<Sym, usize>) -> (usize, usize) {
+    let freq_sum = triggers
+        .iter()
+        .map(|s| sym_freq.get(s).copied().unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add);
+    (triggers.len(), freq_sum)
+}
+
+fn pick_cheaper_triggers(
+    a: Option<Vec<Sym>>,
+    b: Option<Vec<Sym>>,
+    sym_freq: &FxMap<Sym, usize>,
+) -> Option<Vec<Sym>> {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            if trigger_set_cost(&va, sym_freq) <= trigger_set_cost(&vb, sym_freq) {
+                Some(va)
+            } else {
+                Some(vb)
+            }
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
+}
+
+fn dedup_syms(syms: &mut Vec<Sym>) {
+    syms.sort_unstable_by_key(|sym| match sym {
+        Sym::C(raw) => (0, *raw),
+        Sym::R(raw) => (1, *raw),
+        Sym::P(raw) => (2, *raw),
+        Sym::I(raw) => (3, *raw),
+    });
+    syms.dedup();
+}
+
+/// Necessary trigger set for `!is_locally_bot(c, Σ)` (Theorem 11e).
 ///
-/// A module can pull an axiom only after its working signature contains one
-/// of these minimal non-local subsets. We retain the union of the subsets as
-/// individual triggers, which is deliberately over-approximate (a conjunction
-/// may require several symbols) but preserves every real activation direction.
-/// Large signatures fall back to every symbol rather than exponential search.
-fn locality_triggers(axiom: &Axiom, syms: &[Sym]) -> LocalityTriggers {
+/// Soundness invariant: if `Some(T)` is returned, then for every signature `Σ`,
+/// `Σ ∩ T = ∅` implies `is_locally_bot(c, Σ) == true`.
+/// When multiple conjuncts/disjunctive guards independently force `⊥`-locality
+/// (such as `And(P₁, …, Pₖ)` or `Exists(R, D)`), choosing the single lowest-
+/// frequency guard preserves soundness while avoiding hub-symbol fan-out.
+fn necessary_non_bot_triggers(c: &Concept, sym_freq: &FxMap<Sym, usize>) -> Option<Vec<Sym>> {
+    match c {
+        Concept::Bottom => Some(Vec::new()),
+        Concept::Top
+        | Concept::Nominal(_)
+        | Concept::Forall(..)
+        | Concept::AtMost(..)
+        | Concept::AtLeast(0, ..)
+        | Concept::DataMinCardinality(0, ..)
+        | Concept::DataAllValuesFrom(..)
+        | Concept::DataMaxCardinality(..) => None,
+        Concept::Named(n) => Some(vec![Sym::C(n.as_u32())]),
+        Concept::Not(inner) => necessary_non_top_triggers(inner, sym_freq),
+        Concept::And(parts) => {
+            let mut best: Option<Vec<Sym>> = None;
+            for p in parts {
+                if let Some(cand) = necessary_non_bot_triggers(p, sym_freq) {
+                    best = pick_cheaper_triggers(best, Some(cand), sym_freq);
+                    if best.as_ref().is_some_and(Vec::is_empty) {
+                        break;
+                    }
+                }
+            }
+            best
+        }
+        Concept::Or(parts) => {
+            let mut union = Vec::new();
+            for p in parts {
+                let sub = necessary_non_bot_triggers(p, sym_freq)?;
+                union.extend(sub);
+            }
+            dedup_syms(&mut union);
+            Some(union)
+        }
+        Concept::Exists(r, inner) | Concept::AtLeast(1.., r, inner) => {
+            let role_cand = r.name().map(|rn| vec![Sym::R(rn.as_u32())]);
+            let inner_cand = necessary_non_bot_triggers(inner, sym_freq);
+            pick_cheaper_triggers(role_cand, inner_cand, sym_freq)
+        }
+        Concept::HasSelf(r) => r.name().map(|rn| vec![Sym::R(rn.as_u32())]),
+        Concept::DataSomeValuesFrom(p, _)
+        | Concept::DataHasValue(p, _)
+        | Concept::DataMinCardinality(1.., p, _) => Some(vec![Sym::P(p.as_u32())]),
+    }
+}
+
+/// Dual necessary trigger set for `!is_locally_top(c, Σ)` (Theorem 11e).
+///
+/// Soundness invariant: if `Some(T)` is returned, then for every signature `Σ`,
+/// `Σ ∩ T = ∅` implies `is_locally_top(c, Σ) == true`.
+fn necessary_non_top_triggers(c: &Concept, sym_freq: &FxMap<Sym, usize>) -> Option<Vec<Sym>> {
+    match c {
+        Concept::Top | Concept::AtLeast(0, ..) => Some(Vec::new()),
+        Concept::Bottom
+        | Concept::Named(_)
+        | Concept::Nominal(_)
+        | Concept::Exists(..)
+        | Concept::AtLeast(1.., ..)
+        | Concept::HasSelf(_)
+        | Concept::DataSomeValuesFrom(..)
+        | Concept::DataHasValue(..)
+        | Concept::DataMinCardinality(..) => None,
+        Concept::Not(inner) => necessary_non_bot_triggers(inner, sym_freq),
+        Concept::And(parts) => {
+            let mut union = Vec::new();
+            for p in parts {
+                let sub = necessary_non_top_triggers(p, sym_freq)?;
+                union.extend(sub);
+            }
+            dedup_syms(&mut union);
+            Some(union)
+        }
+        Concept::Or(parts) => {
+            let mut best: Option<Vec<Sym>> = None;
+            for p in parts {
+                if let Some(cand) = necessary_non_top_triggers(p, sym_freq) {
+                    best = pick_cheaper_triggers(best, Some(cand), sym_freq);
+                    if best.as_ref().is_some_and(Vec::is_empty) {
+                        break;
+                    }
+                }
+            }
+            best
+        }
+        Concept::Forall(r, inner) => {
+            let role_cand = r.name().map(|rn| vec![Sym::R(rn.as_u32())]);
+            let inner_cand = necessary_non_top_triggers(inner, sym_freq);
+            pick_cheaper_triggers(role_cand, inner_cand, sym_freq)
+        }
+        Concept::AtMost(_, r, _) => r.name().map(|rn| vec![Sym::R(rn.as_u32())]),
+        Concept::DataAllValuesFrom(p, _) | Concept::DataMaxCardinality(_, p, _) => {
+            Some(vec![Sym::P(p.as_u32())])
+        }
+    }
+}
+
+/// Necessary symbol activators for one syntactic bottom-locality axiom.
+///
+/// Soundness invariant: whenever `LocalityTriggers::Symbols(T)` is returned,
+/// any signature `Σ` disjoint from `T` keeps `is_axiom_locally_bot(axiom, Σ)`
+/// true, so no bottom-module can pull `axiom` before its working signature
+/// contains at least one symbol in `T`.
+fn locality_triggers(
+    axiom: &Axiom,
+    syms: &[Sym],
+    sym_freq: &FxMap<Sym, usize>,
+) -> LocalityTriggers {
     if !crate::locality::is_axiom_locally_bot(axiom, &Signature::new()) {
         return LocalityTriggers::Global;
     }
     if syms.is_empty() {
         return LocalityTriggers::Symbols(Vec::new());
+    }
+    match axiom {
+        Axiom::SubClassOf(lhs, rhs) => {
+            let lhs_t = necessary_non_bot_triggers(lhs, sym_freq);
+            let rhs_t = necessary_non_top_triggers(rhs, sym_freq);
+            return match pick_cheaper_triggers(lhs_t, rhs_t, sym_freq) {
+                Some(t) => LocalityTriggers::Symbols(t),
+                None => LocalityTriggers::Global,
+            };
+        }
+        Axiom::EquivalentClasses(parts) => {
+            let bot_t: Vec<Option<Vec<Sym>>> = parts
+                .iter()
+                .map(|c| necessary_non_bot_triggers(c, sym_freq))
+                .collect();
+            let top_t: Vec<Option<Vec<Sym>>> = parts
+                .iter()
+                .map(|c| necessary_non_top_triggers(c, sym_freq))
+                .collect();
+            let mut union = Vec::new();
+            for (i, bi) in bot_t.iter().enumerate() {
+                for (j, tj) in top_t.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let Some(pair_t) = pick_cheaper_triggers(bi.clone(), tj.clone(), sym_freq)
+                    else {
+                        return LocalityTriggers::Global;
+                    };
+                    union.extend(pair_t);
+                }
+            }
+            dedup_syms(&mut union);
+            return LocalityTriggers::Symbols(union);
+        }
+        Axiom::DisjointClasses(parts) => {
+            let bot_t: Vec<Option<Vec<Sym>>> = parts
+                .iter()
+                .map(|c| necessary_non_bot_triggers(c, sym_freq))
+                .collect();
+            let none_positions: Vec<usize> = bot_t
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.is_none().then_some(i))
+                .collect();
+            if none_positions.len() > 1 {
+                return LocalityTriggers::Global;
+            }
+            let omit_idx = if let Some(&idx) = none_positions.first() {
+                Some(idx)
+            } else {
+                bot_t
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, t)| trigger_set_cost(t.as_deref().unwrap_or(&[]), sym_freq))
+                    .map(|(i, _)| i)
+            };
+            let mut union = Vec::new();
+            for (i, t) in bot_t.into_iter().enumerate() {
+                if Some(i) == omit_idx {
+                    continue;
+                }
+                if let Some(v) = t {
+                    union.extend(v);
+                }
+            }
+            dedup_syms(&mut union);
+            return LocalityTriggers::Symbols(union);
+        }
+        Axiom::SubObjectPropertyOf(SubRoleExpression::Role(r), _) => {
+            return match r.name() {
+                Some(rn) => LocalityTriggers::Symbols(vec![Sym::R(rn.as_u32())]),
+                None => LocalityTriggers::Global,
+            };
+        }
+        Axiom::SubObjectPropertyOf(SubRoleExpression::Chain(rs), _) => {
+            let mut best: Option<Vec<Sym>> = None;
+            for r in rs {
+                if let Some(rn) = r.name() {
+                    best = pick_cheaper_triggers(best, Some(vec![Sym::R(rn.as_u32())]), sym_freq);
+                }
+            }
+            return match best {
+                Some(t) => LocalityTriggers::Symbols(t),
+                None => LocalityTriggers::Global,
+            };
+        }
+        _ => {}
     }
     if syms.len() > 10 {
         return LocalityTriggers::Symbols(syms.to_vec());
@@ -7041,29 +7345,31 @@ fn locality_triggers(axiom: &Axiom, syms: &[Sym]) -> LocalityTriggers {
 ///
 /// The legacy co-occurrence component treats every axiom as bidirectional and
 /// therefore expands to nearly every class in merged biomedical ontologies.
-/// Here an edge runs only from a minimal locality activator to symbols learned
-/// when that axiom is pulled. Reverse reachability from residue activators then
-/// contains every seed whose bottom-module can reach residue, while avoiding
-/// the common `A ⊑ B` false back-edge from `B` to `A`.
+/// Here an edge runs only from a necessary locality activator to symbols
+/// learned when that axiom is pulled. Reverse reachability from residue
+/// activators then contains every seed whose bottom-module can reach residue,
+/// while avoiding both `A ⊑ B` false back-edges and conjunctive hub fan-out.
 fn directed_residue_taint_candidates(
     ontology: &Ontology,
     residue: &BTreeSet<AxiomId>,
     n: usize,
 ) -> Vec<ConceptName> {
+    let mut sym_freq: FxMap<Sym, usize> = FxMap::default();
+    let mut cached_syms: Vec<(AxiomId, &Axiom, Vec<Sym>)> = Vec::with_capacity(ontology.len());
+    for (id, axiom) in ontology.axioms() {
+        let mut syms = axiom_syms(axiom);
+        dedup_syms(&mut syms);
+        for &sym in &syms {
+            *sym_freq.entry(sym).or_insert(0) += 1;
+        }
+        cached_syms.push((id, axiom, syms));
+    }
     let mut reverse: FxMap<Sym, FxSet<Sym>> = FxMap::default();
     let mut global_symbols = FxSet::default();
     let mut residue_targets = FxSet::default();
     let mut residue_global = false;
-    for (id, axiom) in ontology.axioms() {
-        let mut syms = axiom_syms(axiom);
-        syms.sort_unstable_by_key(|sym| match sym {
-            Sym::C(raw) => (0, *raw),
-            Sym::R(raw) => (1, *raw),
-            Sym::P(raw) => (2, *raw),
-            Sym::I(raw) => (3, *raw),
-        });
-        syms.dedup();
-        match locality_triggers(axiom, &syms) {
+    for (id, axiom, syms) in cached_syms {
+        match locality_triggers(axiom, &syms, &sym_freq) {
             LocalityTriggers::Global => {
                 global_symbols.extend(syms.iter().copied());
                 if residue.contains(&id) {
@@ -8675,12 +8981,12 @@ pub(crate) fn classify_checked_projection_opt_with_cancel(
     // slice capped by an overall wall-clock budget so hard sources decline
     // promptly to the tableau instead of burning seconds in repeated timeouts.
     let total_budget = if cfg!(not(debug_assertions)) && axiom_count <= 1_024 {
-        std::time::Duration::from_millis(300)
+        std::time::Duration::from_millis(40)
     } else {
         CHECKED_PROJECTION_TOTAL_TIME
     };
     let per_query_time = if cfg!(not(debug_assertions)) && axiom_count <= 1_024 {
-        std::time::Duration::from_millis(250)
+        std::time::Duration::from_millis(20)
     } else {
         std::time::Duration::from_secs(2)
     };
@@ -8965,6 +9271,41 @@ fn classify_exact_local_rows_opt_with_cancel(
         if local_roots.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        // Pure Horn-SHIF fast path for individual bottom-locality modules:
+        // when a localized module has zero non-SHIF residue and satisfies the
+        // Horn-completion safety guard, classify it directly via `el::classify_s_map`
+        // instead of compiling a full `ReasonerSession` + `AlchReasoner` tableau.
+        let local_no_inv_ifp = ifp_roles_without_declared_inverse(&local);
+        let local_pure_horn = !crate::builtins::blocks_horn_shif(&local)
+            && local
+                .axioms()
+                .all(|(_, ax)| axiom_in_fragment(ax, &local_no_inv_ifp))
+            && horn_completion_safe(&local);
+        if local_pure_horn
+            && let Some((local_s, local_unsat)) =
+                crate::el::classify_s_map_with_cancel(&local, cancel)
+        {
+            let mut out = Vec::with_capacity(mapped_roots.len());
+            for &(source_root, local_root) in &mapped_roots {
+                let is_unsat = local_unsat.contains(&local_root);
+                let mapped_supers: FxSet<ConceptName> = if is_unsat {
+                    FxSet::default()
+                } else {
+                    local_s
+                        .get(local_root.as_u32() as usize)
+                        .into_iter()
+                        .flat_map(|row| row.iter().copied())
+                        .filter_map(|local_sup| {
+                            let iri = local.interner().resolve_concept(local_sup)?;
+                            let source_sup = ontology.interner().get_concept(iri)?;
+                            (source_sup != source_root).then_some(source_sup)
+                        })
+                        .collect()
+                };
+                out.push((source_root, mapped_supers, is_unsat));
+            }
+            return Ok(Some(out));
+        }
         let owned_token = crate::cancel::CancellationToken::new();
         let token = cancel.unwrap_or(&owned_token);
         let rows =
@@ -9080,6 +9421,89 @@ pub(crate) fn classify_coupled_after_prechecks_validated_opt_with_cancel(
         cancel,
         true,
     )
+}
+
+/// Fast-path Horn-SHIF projection certificates (`positive_contextual`,
+/// `equality_contextual`, `horn_abox_taxonomy`, and `sound_projection`).
+/// Runs in O(|O|) and returns `Ok(Some(hierarchy))` when the ontology's
+/// taxonomy is completely certified by a Horn-SHIF projection + consistency
+/// check, avoiding hundreds of exact locality-module tableau compilations
+/// (e.g. `ore_ont_12084.owl`: 171 ms → ~5 ms).
+pub(crate) fn classify_sound_projection_validated_opt_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Option<ClassHierarchy>, crate::cancel::Cancelled> {
+    check_cancel(cancel)?;
+    if crate::builtins::blocks_horn_shif(ontology) {
+        return Ok(None);
+    }
+    let module_cap = module_axiom_cap(ontology.axioms().count());
+    let no_inverse_ifp = ifp_roles_without_declared_inverse(ontology);
+    let vacuous_dp = vacuous_data_property_axioms(ontology);
+    let residue: BTreeSet<AxiomId> = ontology
+        .axioms()
+        .filter(|(id, ax)| !vacuous_dp.contains(id) && !axiom_in_fragment(ax, &no_inverse_ifp))
+        .map(|(id, _)| id)
+        .collect();
+    if residue.is_empty() {
+        return Ok(None);
+    }
+    if positive_contextual_projection_certified_with_cancel(ontology, cancel)? {
+        let mut projection = in_fragment_projection_with_cancel(ontology, cancel)?;
+        refine_projected_union_cases(&mut projection, ontology, cancel)?;
+        let projection = positive_horn_abox_free_projection_with_cancel(&projection, cancel)?
+            .unwrap_or(projection);
+        return crate::el::classify_validated_with_resumed_contextual_probe_and_cancel(
+            &projection,
+            &[],
+            &[],
+            cancel,
+        )
+        .map(Some);
+    }
+    if equality_contextual_projection_certified(ontology) {
+        let mut projection = in_fragment_projection_with_cancel(ontology, cancel)?;
+        refine_projected_union_cases(&mut projection, ontology, cancel)?;
+        let (cardinality_uppers, cardinality_generators) =
+            named_cardinality_equality_plan(ontology);
+        return crate::el::classify_validated_with_resumed_contextual_probe_and_cancel(
+            &projection,
+            &cardinality_uppers,
+            &cardinality_generators,
+            cancel,
+        )
+        .map(Some);
+    }
+    let horn_abox_taxonomy = horn_abox_taxonomy_extension_admissible(ontology);
+    let sound_projection = if horn_abox_taxonomy {
+        false
+    } else {
+        sound_projection_certified_with_cancel(ontology, cancel)?
+    };
+    if horn_abox_taxonomy || sound_projection {
+        let session = match crate::services::ReasonerSession::from_ontology(ontology.clone()) {
+            Ok(session) => session,
+            Err(_) => return Ok(None),
+        };
+        let consistency = match cancel {
+            Some(token) => session.check_consistency_with_cancel(token)?,
+            None => session.check_consistency(),
+        };
+        if consistency == crate::reasoner::Consistency::Consistent {
+            let mut projection = in_fragment_projection_with_cancel(ontology, cancel)?;
+            if sound_projection {
+                refine_projected_union_cases(&mut projection, ontology, cancel)?;
+            }
+            let projection = if horn_abox_taxonomy {
+                positive_horn_abox_free_projection_with_cancel(&projection, cancel)?
+                    .unwrap_or(projection)
+            } else {
+                projection
+            };
+            return classify_unsafe_horn_corrected_opt_with_cancel(&projection, module_cap, cancel);
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn classify_exact_local_rows_validated_opt_with_cancel(
@@ -9313,6 +9737,607 @@ fn classify_coupled_opt_capped_with_cancel(
     classify_coupled_opt_capped_impl(ontology, module_cap, cancel, false)
 }
 
+/// Identify `DataPropertyDomain(p, _)` and `DataPropertyRange(p, _)` axioms
+/// whose data property `p` is completely inactive across the ontology (never
+/// appears in any data property assertion, negative assertion, `HasKey`, or
+/// data restriction concept expression, nor transitively via sub/equivalent
+/// data property axioms from an active property).
+///
+/// Soundness (Theorem 11a, `Track9Frontiers.lean`): Every model of
+/// `O \ V` extends to a model of `O` by setting `p^I = ∅` for every inactive
+/// data property `p`, vacuously satisfying every `DataPropertyDomain`/`Range`
+/// axiom in `V`. Thus `V` is conservative over all consistency, taxonomy, and
+/// realization entailments and may be safely excluded from the non-Horn residue.
+fn vacuous_data_property_axioms(ontology: &Ontology) -> FxSet<AxiomId> {
+    fn collect_concept_data_props(c: &Concept, active: &mut FxSet<DataPropertyName>) {
+        match c {
+            Concept::DataSomeValuesFrom(p, _)
+            | Concept::DataAllValuesFrom(p, _)
+            | Concept::DataHasValue(p, _)
+            | Concept::DataMinCardinality(_, p, _)
+            | Concept::DataMaxCardinality(_, p, _) => {
+                active.insert(*p);
+            }
+            Concept::Not(inner)
+            | Concept::Exists(_, inner)
+            | Concept::Forall(_, inner)
+            | Concept::AtLeast(_, _, inner)
+            | Concept::AtMost(_, _, inner) => collect_concept_data_props(inner, active),
+            Concept::And(items) | Concept::Or(items) => {
+                for item in items {
+                    collect_concept_data_props(item, active);
+                }
+            }
+            Concept::Top
+            | Concept::Bottom
+            | Concept::Named(_)
+            | Concept::Nominal(_)
+            | Concept::HasSelf(_) => {}
+        }
+    }
+
+    let mut active: FxSet<DataPropertyName> = FxSet::default();
+    let mut dp_edges: FxMap<DataPropertyName, Vec<DataPropertyName>> = FxMap::default();
+    let mut candidate_axioms: Vec<(AxiomId, DataPropertyName)> = Vec::new();
+    for (id, ax) in ontology.axioms() {
+        match ax {
+            Axiom::DataPropertyDomain(p, c) => {
+                collect_concept_data_props(c, &mut active);
+                candidate_axioms.push((id, *p));
+            }
+            Axiom::DataPropertyRange(p, _) => {
+                candidate_axioms.push((id, *p));
+            }
+            Axiom::DataPropertyAssertion(p, _, _)
+            | Axiom::NegativeDataPropertyAssertion(p, _, _) => {
+                active.insert(*p);
+            }
+            Axiom::SubDataPropertyOf(sub, sup) => {
+                dp_edges.entry(*sub).or_default().push(*sup);
+            }
+            Axiom::EquivalentDataProperties(props) => {
+                for &a in props {
+                    for &b in props {
+                        if a != b {
+                            dp_edges.entry(a).or_default().push(b);
+                        }
+                    }
+                }
+            }
+            Axiom::DisjointDataProperties(props) => {
+                for &p in props {
+                    active.insert(p);
+                }
+            }
+            Axiom::FunctionalDataProperty(_) => {}
+            Axiom::HasKey(c, _, dprops) => {
+                collect_concept_data_props(c, &mut active);
+                for &p in dprops {
+                    active.insert(p);
+                }
+            }
+            Axiom::SubClassOf(l, r) => {
+                collect_concept_data_props(l, &mut active);
+                collect_concept_data_props(r, &mut active);
+            }
+            Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
+                for c in cs {
+                    collect_concept_data_props(c, &mut active);
+                }
+            }
+            Axiom::ObjectPropertyDomain(_, c)
+            | Axiom::ObjectPropertyRange(_, c)
+            | Axiom::ClassAssertion(c, _) => {
+                collect_concept_data_props(c, &mut active);
+            }
+            _ => {}
+        }
+    }
+    if candidate_axioms.is_empty() {
+        return FxSet::default();
+    }
+    let mut queue: Vec<DataPropertyName> = active.iter().copied().collect();
+    while let Some(p) = queue.pop() {
+        if let Some(supers) = dp_edges.get(&p) {
+            for &sup in supers {
+                if active.insert(sup) {
+                    queue.push(sup);
+                }
+            }
+        }
+    }
+    candidate_axioms
+        .into_iter()
+        .filter_map(|(id, p)| (!active.contains(&p)).then_some(id))
+        .collect()
+}
+
+/// True iff `ontology` contains no nominals (`Concept::Nominal`), no universal
+/// role (`Role::Top`), and no `Axiom::HasKey`. Under this condition, any
+/// consistent ontology `O = T ∪ R ∪ A` is closed under disjoint union with any
+/// model of `T ∪ R` (Theorem 11d, `Track9Frontiers.lean`), so ABox assertions
+/// cannot affect named-class TBox subsumptions.
+fn abox_free_tbox_taxonomy_safe(ontology: &Ontology) -> bool {
+    fn role_uses_top(r: &Role) -> bool {
+        matches!(r, Role::Top)
+    }
+    fn concept_blocks_disjoint_union(c: &Concept) -> bool {
+        match c {
+            Concept::Nominal(_) => true,
+            Concept::HasSelf(r) => role_uses_top(r),
+            Concept::Not(inner) => concept_blocks_disjoint_union(inner),
+            Concept::Exists(r, inner)
+            | Concept::Forall(r, inner)
+            | Concept::AtLeast(_, r, inner)
+            | Concept::AtMost(_, r, inner) => {
+                role_uses_top(r) || concept_blocks_disjoint_union(inner)
+            }
+            Concept::And(items) | Concept::Or(items) => {
+                items.iter().any(concept_blocks_disjoint_union)
+            }
+            Concept::Top
+            | Concept::Bottom
+            | Concept::Named(_)
+            | Concept::DataSomeValuesFrom(..)
+            | Concept::DataAllValuesFrom(..)
+            | Concept::DataHasValue(..)
+            | Concept::DataMinCardinality(..)
+            | Concept::DataMaxCardinality(..) => false,
+        }
+    }
+    for (_, ax) in ontology.axioms() {
+        match ax {
+            Axiom::HasKey(..) => return false,
+            Axiom::SubClassOf(l, r) => {
+                if concept_blocks_disjoint_union(l) || concept_blocks_disjoint_union(r) {
+                    return false;
+                }
+            }
+            Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
+                if cs.iter().any(concept_blocks_disjoint_union) {
+                    return false;
+                }
+            }
+            Axiom::ObjectPropertyDomain(r, c) | Axiom::ObjectPropertyRange(r, c) => {
+                if role_uses_top(r) || concept_blocks_disjoint_union(c) {
+                    return false;
+                }
+            }
+            Axiom::DataPropertyDomain(_, c) | Axiom::ClassAssertion(c, _) => {
+                if concept_blocks_disjoint_union(c) {
+                    return false;
+                }
+            }
+            Axiom::SubObjectPropertyOf(lhs, r) => {
+                let lhs_top = match lhs {
+                    SubRoleExpression::Role(lr) => role_uses_top(lr),
+                    SubRoleExpression::Chain(chain) => chain.iter().any(role_uses_top),
+                };
+                if lhs_top || role_uses_top(r) {
+                    return false;
+                }
+            }
+            Axiom::InverseObjectProperties(l, r) => {
+                if role_uses_top(l) || role_uses_top(r) {
+                    return false;
+                }
+            }
+            Axiom::EquivalentObjectProperties(rs) | Axiom::DisjointObjectProperties(rs) => {
+                if rs.iter().any(role_uses_top) {
+                    return false;
+                }
+            }
+            Axiom::FunctionalObjectProperty(r)
+            | Axiom::InverseFunctionalObjectProperty(r)
+            | Axiom::ReflexiveObjectProperty(r)
+            | Axiom::IrreflexiveObjectProperty(r)
+            | Axiom::SymmetricObjectProperty(r)
+            | Axiom::AsymmetricObjectProperty(r)
+            | Axiom::TransitiveObjectProperty(r)
+            | Axiom::ObjectPropertyAssertion(r, _, _)
+            | Axiom::NegativeObjectPropertyAssertion(r, _, _) => {
+                if role_uses_top(r) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn strip_abox_for_consistent_tbox(ontology: &Ontology) -> Ontology {
+    let mut out = Ontology::with_interner(ontology.interner().clone());
+    for (_, ax) in ontology.axioms() {
+        if !matches!(
+            ax,
+            Axiom::ClassAssertion(..)
+                | Axiom::ObjectPropertyAssertion(..)
+                | Axiom::NegativeObjectPropertyAssertion(..)
+                | Axiom::DataPropertyAssertion(..)
+                | Axiom::NegativeDataPropertyAssertion(..)
+                | Axiom::SameIndividual(..)
+                | Axiom::DifferentIndividuals(..)
+        ) {
+            out.add_axiom(ax.clone());
+        }
+    }
+    out
+}
+
+/// Semantically equivalent splitting of non-Horn `EquivalentClasses([Named(A),
+/// And(..., Or(b₁, …, bₖ), ...)])` and `SubClassOf(Named(A), And(..., Or(...),
+/// ...))` residue axioms (Theorem 11f, `Track9Frontiers.lean`).
+///
+/// - For `A ≡ C₁ ⊓ … ⊓ (B₁ ⊔ … ⊔ Bₖ) ⊓ … ⊓ Cₘ`, emit the Horn-preserving RHS
+///   inclusions `A ⊑ Cᵢ` plus the single compact disjunction `A ⊑ B₁ ⊔ … ⊔ Bₖ`,
+///   and distribute the top-level `Or` on the LHS into `k` pure-Horn inclusions
+///   `C₁ ⊓ … ⊓ Bⱼ ⊓ … ⊓ Cₘ ⊑ A`.
+/// - Only rewrites when at least one residue axiom qualifies and the Cartesian
+///   product of top-level `Or` branch counts per axiom is `<= 16`.
+fn split_disjunctive_named_equivalences(
+    ontology: &Ontology,
+    residue: &BTreeSet<AxiomId>,
+) -> Option<Ontology> {
+    const MAX_DISTRIBUTED_BRANCHES: usize = 16;
+
+    fn extract_named_and_conjunction(ax: &Axiom) -> Option<(ConceptName, &[Concept], bool)> {
+        match ax {
+            Axiom::EquivalentClasses(parts) if parts.len() == 2 => match (&parts[0], &parts[1]) {
+                (Concept::Named(a), Concept::And(cs)) | (Concept::And(cs), Concept::Named(a))
+                    if cs.iter().any(|c| matches!(c, Concept::Or(_))) =>
+                {
+                    Some((*a, cs.as_slice(), true))
+                }
+                _ => None,
+            },
+            Axiom::SubClassOf(Concept::Named(a), Concept::And(cs))
+                if cs.iter().any(|c| matches!(c, Concept::Or(_))) =>
+            {
+                Some((*a, cs.as_slice(), false))
+            }
+            _ => None,
+        }
+    }
+
+    fn branch_product(cs: &[Concept]) -> Option<usize> {
+        let mut prod = 1usize;
+        for c in cs {
+            if let Concept::Or(branches) = c {
+                if branches.is_empty() {
+                    return Some(0);
+                }
+                prod = prod.checked_mul(branches.len())?;
+                if prod > MAX_DISTRIBUTED_BRANCHES {
+                    return None;
+                }
+            }
+        }
+        Some(prod)
+    }
+
+    let qualifies = ontology.axioms().any(|(id, ax)| {
+        residue.contains(&id)
+            && extract_named_and_conjunction(ax)
+                .is_some_and(|(_, cs, is_equiv)| !is_equiv || branch_product(cs).is_some())
+    });
+    if !qualifies {
+        return None;
+    }
+
+    let mut out = Ontology::with_interner(ontology.interner().clone());
+    for (id, ax) in ontology.axioms() {
+        if residue.contains(&id)
+            && let Some((a, cs, is_equiv)) = extract_named_and_conjunction(ax)
+            && (!is_equiv || branch_product(cs).is_some())
+        {
+            // Direction 1: A ⊑ c_i for each conjunct c_i.
+            for c in cs {
+                out.add_axiom(Axiom::SubClassOf(Concept::Named(a), c.clone()));
+            }
+            // Direction 2 (for EquivalentClasses): distribute top-level Or on LHS.
+            if is_equiv {
+                let mut combos: Vec<Vec<Concept>> = vec![Vec::with_capacity(cs.len())];
+                for c in cs {
+                    if let Concept::Or(branches) = c {
+                        let mut next = Vec::with_capacity(combos.len() * branches.len());
+                        for combo in &combos {
+                            for b in branches {
+                                let mut extended = combo.clone();
+                                extended.push(b.clone());
+                                next.push(extended);
+                            }
+                        }
+                        combos = next;
+                    } else {
+                        for combo in &mut combos {
+                            combo.push(c.clone());
+                        }
+                    }
+                }
+                for combo in combos {
+                    let lhs = if combo.len() == 1 {
+                        combo.into_iter().next().unwrap()
+                    } else {
+                        Concept::And(combo)
+                    };
+                    out.add_axiom(Axiom::SubClassOf(lhs, Concept::Named(a)));
+                }
+            }
+            continue;
+        }
+        out.add_axiom(ax.clone());
+    }
+    Some(out)
+}
+
+/// Horn-Strengthening Sandwich Completeness for pure-Horn + positive-disjunction
+/// TBoxes (Theorem 11g, `Track9Frontiers.lean`).
+///
+/// Given a consistent ABox-free `horn_completion_safe` TBox `work_ont = H ∪ U`
+/// where every residue axiom in `U` has the form `L ⊑ B₁ ⊔ … ⊔ Bₖ` with each
+/// `L ⊑ Bⱼ` inside the Horn-SHIF fragment:
+/// - **Lower bound**: `H ⊆ work_ont`, so every entailment of `H` is sound for
+///   `work_ont`.
+/// - **Upper bound**: For any branch assignment `σ` choosing one disjunct
+///   `B_{σ(i)}` per axiom, `H_σ = H ∪ {Lᵢ ⊑ B_{i,σ(i)}} ⊨ work_ont`, so
+///   `⋂_r Ent(H_{σ_r})` is a sound over-approximation of `Ent(work_ont)`.
+/// - When the lower and upper bounds coincide (or leave at most a small gap
+///   discharged by exact tableau queries), the resulting hierarchy is provably
+///   sound and complete for the full OWL 2 DL ontology.
+fn classify_disjunctive_horn_sandwich_opt_with_cancel(
+    source_ontology: &Ontology,
+    work_ont: &Ontology,
+    work_residue: &BTreeSet<AxiomId>,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Option<ClassHierarchy>, crate::cancel::Cancelled> {
+    const MAX_GAP_TABLEAU_QUERIES: usize = 256;
+    const MAX_SANDWICH_BRANCHES: usize = 8;
+
+    check_cancel(cancel)?;
+    let n = source_ontology.interner().concept_count();
+    let no_inv_ifp = ifp_roles_without_declared_inverse(work_ont);
+    let vac_dp = vacuous_data_property_axioms(work_ont);
+
+    let mut disjunctions: Vec<(&Concept, &[Concept])> = Vec::with_capacity(work_residue.len());
+    for (id, ax) in work_ont.axioms() {
+        if !work_residue.contains(&id) {
+            continue;
+        }
+        let Axiom::SubClassOf(lhs, Concept::Or(branches)) = ax else {
+            return Ok(None);
+        };
+        if branches.is_empty() {
+            return Ok(None);
+        }
+        for branch in branches {
+            let probe = Axiom::SubClassOf(lhs.clone(), branch.clone());
+            if !axiom_in_fragment(&probe, &no_inv_ifp) {
+                return Ok(None);
+            }
+        }
+        disjunctions.push((lhs, branches.as_slice()));
+    }
+    if disjunctions.is_empty() {
+        return Ok(None);
+    }
+
+    // Build base Horn-SHIF ontology H = work_ont \ (work_residue ∪ vac_dp).
+    let mut base_horn = Ontology::with_interner(work_ont.interner().clone());
+    for (id, ax) in work_ont.axioms() {
+        if !work_residue.contains(&id) && !vac_dp.contains(&id) {
+            base_horn.add_axiom(ax.clone());
+        }
+    }
+    if !horn_completion_safe(&base_horn) {
+        return Ok(None);
+    }
+
+    let build_branch_horn = |branch_idx: usize| -> Option<Ontology> {
+        let mut h = base_horn.clone();
+        for &(lhs, branches) in &disjunctions {
+            let chosen = &branches[branch_idx % branches.len()];
+            h.add_axiom(Axiom::SubClassOf(lhs.clone(), chosen.clone()));
+        }
+        horn_completion_safe(&h).then_some(h)
+    };
+
+    let max_k = disjunctions
+        .iter()
+        .map(|(_, bs)| bs.len())
+        .max()
+        .unwrap_or(1);
+    let init_runs = max_k.min(2);
+    let mut branch_onts = Vec::with_capacity(init_runs);
+    for r in 0..init_runs {
+        let Some(h) = build_branch_horn(r) else {
+            return Ok(None);
+        };
+        branch_onts.push(h);
+    }
+
+    // Run base Horn saturation and initial branch strengthenings in parallel.
+    let (base_res, branch_results) = rayon::join(
+        || crate::el::classify_s_map_with_cancel(&base_horn, cancel),
+        || {
+            branch_onts
+                .par_iter()
+                .map(|h| crate::el::classify_s_map_with_cancel(h, cancel))
+                .collect::<Vec<_>>()
+        },
+    );
+    let Some((mut s_lo, mut unsat_lo)) = base_res else {
+        return Err(crate::cancel::Cancelled);
+    };
+    if s_lo.len() < n {
+        s_lo.resize_with(n, FxSet::default);
+    }
+
+    // Upper-bound state per public concept: `None` means every strengthening so
+    // far entailed `c ⊑ ⊥` (universal upper bound); `Some(set)` is the
+    // intersection of superclasses over all strengthenings where `c` was
+    // satisfiable.
+    let mut upper_supers: Vec<Option<FxSet<ConceptName>>> = vec![None; n];
+    let intersect_run = |upper: &mut [Option<FxSet<ConceptName>>],
+                         s_r: &[FxSet<ConceptName>],
+                         unsat_r: &FxSet<ConceptName>| {
+        for (raw, slot) in upper.iter_mut().enumerate().take(n) {
+            let c = ConceptName::from_raw(raw as u32);
+            if unsat_r.contains(&c) {
+                continue;
+            }
+            let row = s_r.get(raw);
+            match slot {
+                None => {
+                    let mut pub_set = FxSet::default();
+                    if let Some(rset) = row {
+                        for &sup in rset {
+                            if (sup.as_u32() as usize) < n && sup != c {
+                                pub_set.insert(sup);
+                            }
+                        }
+                    }
+                    *slot = Some(pub_set);
+                }
+                Some(existing) => {
+                    if let Some(rset) = row {
+                        existing.retain(|sup| rset.contains(sup));
+                    } else {
+                        existing.clear();
+                    }
+                }
+            }
+        }
+    };
+
+    for res in branch_results {
+        let Some((s_r, unsat_r)) = res else {
+            return Err(crate::cancel::Cancelled);
+        };
+        intersect_run(&mut upper_supers, &s_r, &unsat_r);
+    }
+
+    let collect_gaps = |s_lo: &[FxSet<ConceptName>],
+                        unsat_lo: &FxSet<ConceptName>,
+                        upper: &[Option<FxSet<ConceptName>>]|
+     -> (Vec<ConceptName>, Vec<(ConceptName, ConceptName)>) {
+        let mut gap_unsat = Vec::new();
+        let mut gap_pairs = Vec::new();
+        for (raw, slot) in upper.iter().enumerate().take(n) {
+            let c = ConceptName::from_raw(raw as u32);
+            if unsat_lo.contains(&c) {
+                continue;
+            }
+            match slot {
+                None => gap_unsat.push(c),
+                Some(hi) => {
+                    let lo = &s_lo[raw];
+                    for &sup in hi {
+                        if sup != c && !lo.contains(&sup) {
+                            gap_pairs.push((c, sup));
+                        }
+                    }
+                }
+            }
+        }
+        (gap_unsat, gap_pairs)
+    };
+
+    let (mut gap_unsat, mut gap_pairs) = collect_gaps(&s_lo, &unsat_lo, &upper_supers);
+    if (!gap_unsat.is_empty() || !gap_pairs.is_empty()) && max_k > init_runs {
+        let extra_end = max_k.min(MAX_SANDWICH_BRANCHES);
+        let mut extra_onts = Vec::with_capacity(extra_end - init_runs);
+        for r in init_runs..extra_end {
+            let Some(h) = build_branch_horn(r) else {
+                return Ok(None);
+            };
+            extra_onts.push(h);
+        }
+        let extra_results: Vec<_> = extra_onts
+            .par_iter()
+            .map(|h| crate::el::classify_s_map_with_cancel(h, cancel))
+            .collect();
+        for res in extra_results {
+            let Some((s_r, unsat_r)) = res else {
+                return Err(crate::cancel::Cancelled);
+            };
+            intersect_run(&mut upper_supers, &s_r, &unsat_r);
+        }
+        let (gu, gp) = collect_gaps(&s_lo, &unsat_lo, &upper_supers);
+        gap_unsat = gu;
+        gap_pairs = gp;
+    }
+
+    tracing::debug!(
+        target: "sroiq::shif",
+        disjunctions = disjunctions.len(),
+        max_branches = max_k,
+        gap_unsat = gap_unsat.len(),
+        gap_pairs = gap_pairs.len(),
+        "disjunctive Horn-strengthening sandwich result"
+    );
+
+    if gap_unsat.len() + gap_pairs.len() > MAX_GAP_TABLEAU_QUERIES {
+        return Ok(None);
+    }
+
+    if !gap_unsat.is_empty() || !gap_pairs.is_empty() {
+        let session = match crate::services::ReasonerSession::from_ontology(work_ont.clone()) {
+            Ok(session) => session,
+            Err(_) => return Ok(None),
+        };
+        for c in gap_unsat {
+            check_cancel(cancel)?;
+            let sat = match cancel {
+                Some(token) => match session.is_named_satisfiable_with_cancel(c, token) {
+                    Ok(v) => v,
+                    Err(crate::reasoner::ReasonerError::Cancelled) => {
+                        return Err(crate::cancel::Cancelled);
+                    }
+                    Err(_) => return Ok(None),
+                },
+                None => match session.is_named_satisfiable(c) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(None),
+                },
+            };
+            if sat == crate::services::SatisfiabilityResult::Unsatisfiable {
+                unsat_lo.insert(c);
+            } else {
+                // Satisfiable in full ontology but unsatisfiable in every tested
+                // strengthening: no finite upper bound for `c`'s superclasses, so
+                // fail closed.
+                return Ok(None);
+            }
+        }
+        for (sub, sup) in gap_pairs {
+            check_cancel(cancel)?;
+            let subsumed = match cancel {
+                Some(token) => match session.is_named_subsumed_by_with_cancel(sub, sup, token) {
+                    Ok(v) => v,
+                    Err(crate::reasoner::ReasonerError::Cancelled) => {
+                        return Err(crate::cancel::Cancelled);
+                    }
+                    Err(_) => return Ok(None),
+                },
+                None => match session.is_named_subsumed_by(sub, sup) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(None),
+                },
+            };
+            if subsumed == crate::services::SubsumptionResult::Subsumed {
+                s_lo[sub.as_u32() as usize].insert(sup);
+            }
+        }
+    }
+
+    Ok(Some(crate::el::build_hierarchy_from_s_map(
+        &s_lo,
+        &unsat_lo,
+        source_ontology,
+    )))
+}
+
 fn classify_coupled_opt_capped_impl(
     ontology: &Ontology,
     module_cap: usize,
@@ -9323,11 +10348,14 @@ fn classify_coupled_opt_capped_impl(
     if crate::builtins::blocks_horn_shif(ontology) {
         return Ok(None);
     }
-    // Residue axiom ids: those the Horn-SHIF saturation does not handle.
+    // Residue axiom ids: those the Horn-SHIF saturation does not handle,
+    // excluding provably vacuous DataPropertyDomain/Range axioms whose data
+    // property is completely inactive.
     let no_inverse_ifp = ifp_roles_without_declared_inverse(ontology);
+    let vacuous_dp = vacuous_data_property_axioms(ontology);
     let residue: BTreeSet<AxiomId> = ontology
         .axioms()
-        .filter(|(_, ax)| !axiom_in_fragment(ax, &no_inverse_ifp))
+        .filter(|(id, ax)| !vacuous_dp.contains(id) && !axiom_in_fragment(ax, &no_inverse_ifp))
         .map(|(id, _)| id)
         .collect();
     if residue.is_empty() {
@@ -9525,7 +10553,116 @@ fn classify_coupled_opt_capped_impl(
     }
     let n = ontology.interner().concept_count();
 
-    // DIRECTED taint. Reverse reachability through minimal bottom-locality
+    // ABOX-FREE TBOX TAXONOMY REDUCTION (Theorem 11d, `Track9Frontiers.lean`).
+    // When `ontology` has ABox assertions but no nominals, no `Role::Top`, and
+    // no `HasKey`, proving full-source consistency allows stripping ABox
+    // assertions before directed-taint locality extraction so global ABox edges
+    // cannot explode the residue's bottom-locality cone (e.g. NCI Thesaurus
+    // `ore_ont_6682.owl`: 110,717 classes, 89k ABox edges, 67 `Or` axioms).
+    let mut owned_tbox: Option<Ontology> = None;
+    let mut owned_residue: Option<BTreeSet<AxiomId>> = None;
+    let mut source_consistency_verified = false;
+    if ontology.interner().individual_count() > 0 && abox_free_tbox_taxonomy_safe(ontology) {
+        let has_abox = ontology.axioms().any(|(_, ax)| {
+            matches!(
+                ax,
+                Axiom::ClassAssertion(..)
+                    | Axiom::ObjectPropertyAssertion(..)
+                    | Axiom::NegativeObjectPropertyAssertion(..)
+                    | Axiom::DataPropertyAssertion(..)
+                    | Axiom::NegativeDataPropertyAssertion(..)
+                    | Axiom::SameIndividual(..)
+                    | Axiom::DifferentIndividuals(..)
+            )
+        });
+        if has_abox {
+            let session = match crate::services::ReasonerSession::from_ontology(ontology.clone()) {
+                Ok(session) => session,
+                Err(_) => return Ok(None),
+            };
+            let consistency = match cancel {
+                Some(token) => session.check_consistency_with_cancel(token)?,
+                None => session.check_consistency(),
+            };
+            if consistency != crate::reasoner::Consistency::Consistent {
+                return Ok(None);
+            }
+            source_consistency_verified = true;
+            let stripped = strip_abox_for_consistent_tbox(ontology);
+            let stripped_no_inv_ifp = ifp_roles_without_declared_inverse(&stripped);
+            let stripped_vac_dp = vacuous_data_property_axioms(&stripped);
+            let stripped_residue: BTreeSet<AxiomId> = stripped
+                .axioms()
+                .filter(|(id, ax)| {
+                    !stripped_vac_dp.contains(id) && !axiom_in_fragment(ax, &stripped_no_inv_ifp)
+                })
+                .map(|(id, _)| id)
+                .collect();
+            if stripped_residue.is_empty() {
+                return classify_validated_with_cancel(&stripped, cancel).map(Some);
+            }
+            owned_tbox = Some(stripped);
+            owned_residue = Some(stripped_residue);
+        }
+    }
+    if let Some(split_ont) = split_disjunctive_named_equivalences(
+        owned_tbox.as_ref().unwrap_or(ontology),
+        owned_residue.as_ref().unwrap_or(&residue),
+    ) {
+        let split_no_inv_ifp = ifp_roles_without_declared_inverse(&split_ont);
+        let split_vac_dp = vacuous_data_property_axioms(&split_ont);
+        let split_residue: BTreeSet<AxiomId> = split_ont
+            .axioms()
+            .filter(|(id, ax)| {
+                !split_vac_dp.contains(id) && !axiom_in_fragment(ax, &split_no_inv_ifp)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if split_residue.is_empty() {
+            if !source_consistency_verified && ontology.interner().individual_count() > 0 {
+                let session =
+                    match crate::services::ReasonerSession::from_ontology(ontology.clone()) {
+                        Ok(session) => session,
+                        Err(_) => return Ok(None),
+                    };
+                let consistency = match cancel {
+                    Some(token) => session.check_consistency_with_cancel(token)?,
+                    None => session.check_consistency(),
+                };
+                if consistency != crate::reasoner::Consistency::Consistent {
+                    return Ok(None);
+                }
+            }
+            return classify_validated_with_cancel(&split_ont, cancel).map(Some);
+        }
+        owned_tbox = Some(split_ont);
+        owned_residue = Some(split_residue);
+    }
+    let work_ont: &Ontology = owned_tbox.as_ref().unwrap_or(ontology);
+    let work_residue: &BTreeSet<AxiomId> = owned_residue.as_ref().unwrap_or(&residue);
+
+    // DISJUNCTIVE HORN-STRENGTHENING SANDWICH (Theorem 11g, `Track9Frontiers.lean`).
+    // When `work_ont` is ABox-free (or ABox-stripped after proving full-source
+    // consistency) and every residue axiom is a positive disjunction whose
+    // branches individually fit in Horn-SHIF, sandwich `Ent(work_ont)` between
+    // the base Horn lower bound and the intersection of deterministic Horn
+    // branch strengthenings (classifying 110,717-class NCI Thesaurus
+    // `ore_ont_6682.owl` in <1 s).
+    let work_is_abox_free =
+        source_consistency_verified || (ontology.interner().individual_count() == 0);
+    if work_is_abox_free
+        && module_cap >= 256
+        && let Some(hierarchy) = classify_disjunctive_horn_sandwich_opt_with_cancel(
+            ontology,
+            work_ont,
+            work_residue,
+            cancel,
+        )?
+    {
+        return Ok(Some(hierarchy));
+    }
+
+    // DIRECTED taint. Reverse reachability through necessary bottom-locality
     // activators is a sound over-approximation of the concepts whose own
     // bottom module can pull residue. Unlike undirected symbol co-occurrence,
     // it does not turn a large one-way named taxonomy into one giant candidate
@@ -9533,21 +10670,27 @@ fn classify_coupled_opt_capped_impl(
     // whose symbols enter the growing signature. Both stages run before any
     // Horn saturation or matrix work, and both established caps remain
     // fail-closed.
-    let candidates = directed_residue_taint_candidates(ontology, &residue, n);
+    let candidates = directed_residue_taint_candidates(work_ont, work_residue, n);
+    tracing::debug!(
+        target: "sroiq::shif",
+        work_residue = work_residue.len(),
+        directed_candidates = candidates.len(),
+        "coupled directed residue taint candidates"
+    );
     if candidates.len() > candidate_concept_cap() {
         return Ok(None);
     }
     check_cancel(cancel)?;
-    let extractor = IndexedLocalityExtractor::new(ontology);
+    let extractor = IndexedLocalityExtractor::new(work_ont);
     check_cancel(cancel)?;
     let tainted: Vec<(ConceptName, Module)> = candidates
         .par_iter()
         .map(
             |&c| -> Result<Option<(ConceptName, Module)>, crate::cancel::Cancelled> {
                 check_cancel(cancel)?;
-                let m = extractor.extract(ontology, c);
+                let m = extractor.extract(work_ont, c);
                 check_cancel(cancel)?;
-                Ok((!m.axioms.is_disjoint(&residue)).then_some((c, m)))
+                Ok((!m.axioms.is_disjoint(work_residue)).then_some((c, m)))
             },
         )
         .collect::<Result<Vec<_>, _>>()?
@@ -9581,7 +10724,7 @@ fn classify_coupled_opt_capped_impl(
     // complete — see the reflexive-domain probe fix) tableau. Keeps the coupling
     // SOUND + COMPLETE, just narrower: it accelerates residue whose effect
     // ⊥-locality localises (disjunction, cardinality), and defers the rest.
-    if !residue.iter().all(|id| union_axioms.contains(id)) {
+    if !work_residue.iter().all(|id| union_axioms.contains(id)) {
         return Ok(None);
     }
     // residue ⊆ union ∧ residue ≠ ∅ ⇒ the union (hence `tainted`) is non-empty.
@@ -9598,7 +10741,7 @@ fn classify_coupled_opt_capped_impl(
     // raw S-map nor the local union module observes the clash. Guard with an
     // exact full-source consistency check whenever the ontology has individuals
     // (zero overhead on pure TBoxes).
-    if ontology.interner().individual_count() > 0 {
+    if !source_consistency_verified && ontology.interner().individual_count() > 0 {
         let session = match crate::services::ReasonerSession::from_ontology(ontology.clone()) {
             Ok(session) => session,
             Err(_) => return Ok(None),
@@ -9618,7 +10761,7 @@ fn classify_coupled_opt_capped_impl(
     // axioms (same interner ⇒ aligned ids); dropping residue is sound (a subset
     // of axioms derives only real entailments; the residue's effect is recovered
     // for tainted concepts below).
-    let in_frag = in_fragment_projection_with_cancel(ontology, cancel)?;
+    let in_frag = in_fragment_projection_with_cancel(work_ont, cancel)?;
     check_cancel(cancel)?;
     let Some((mut s, mut unsat)) = crate::el::classify_s_map_with_cancel(&in_frag, cancel) else {
         return Err(crate::cancel::Cancelled);
@@ -9633,7 +10776,7 @@ fn classify_coupled_opt_capped_impl(
         axioms: union_axioms,
         signature: Signature::new(),
     };
-    let reint = reinterned_module(ontology, &union_module);
+    let reint = reinterned_module(work_ont, &union_module);
     check_cancel(cancel)?;
     let h = match cancel {
         Some(token) => match classify_with_algo_and_cancel(&reint, ClassifyAlgo::Matrix, token) {

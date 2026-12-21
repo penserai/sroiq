@@ -74,6 +74,15 @@
 'SroiqProofs.monotonic_snapshot_id_prevents_aba_aliasing' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.inert_type_filter_preserves_consequences' depends on axioms: [propext]
 'SroiqProofs.cr2_closed_seed_skips_internal_pairs' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.canonical_model_non_subsumption_harvest_sound' depends on axioms: [propext]
+'SroiqProofs.canonical_model_realization_denial_sound' depends on axioms: [propext]
+'SroiqProofs.vacuous_property_domain_range_conservative' depends on axioms: [propext]
+'SroiqProofs.abox_free_tbox_taxonomy_reduction' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.necessary_locality_activator_sound' does not depend on any axioms
+'SroiqProofs.disjunctive_equivalence_splitting_equiv' depends on axioms: [propext]
+'SroiqProofs.branch_strengthening_models_disjunction' depends on axioms: [propext]
+'SroiqProofs.horn_strengthening_sandwich_exact' depends on axioms: [propext]
+'SroiqProofs.redundant_local_filler_skip_exact' does not depend on any axioms
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -88,12 +97,20 @@
 'SroiqKernel_func_data_int_clash.func_data_int_clash' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_at_most_2_pigeonhole.at_most_2_pigeonhole' does not depend on any axioms
 'SroiqKernel_at_most_2_forced_merge_z.at_most_2_forced_merge_z' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'SroiqKernel_decimal_facet_rat_clash.decimal_facet_rat_clash' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqKernel_decimal_strict_boundary_clash.decimal_strict_boundary_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'SroiqKernel_func_data_decimal_clash.func_data_decimal_clash' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqKernel_boolean_complement_clash.boolean_complement_clash' does not depend on any axioms
 'SroiqKernel_string_length_omega_clash.string_length_omega_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'SroiqKernel_string_oneof_length_clash.string_oneof_length_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'SroiqKernel_func_data_string_clash.func_data_string_clash' does not depend on any axioms
 'SroiqKernel_at_most_10_list_nodup.at_most_10_list_nodup' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_at_most_8_lifted_nodup.at_most_8_lifted_nodup' depends on axioms: [propext, Quot.sound]
@@ -101,6 +118,11 @@
 'SroiqKernel_datetime_tz_omega_clash.datetime_tz_omega_clash' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_double_discrete_gap_clash.double_discrete_gap_clash' depends on axioms: [propext, Quot.sound]
 'SroiqKernel_string_pattern_oneof_clash.string_pattern_oneof_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'SroiqKernel_string_pattern_disjoint_clash.string_pattern_disjoint_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
 'SroiqKernel_string_pattern_minlen_clash.string_pattern_minlen_clash' depends on axioms: [propext,
-==> PASS: 105 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+ Classical.choice,
+ Quot.sound]

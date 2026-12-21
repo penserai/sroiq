@@ -80,12 +80,18 @@ impl ReasonerSession {
             };
 
         // Harvest `Polarity::Pos` public concept labels from the base consistent
-        // model as a heuristic filter: pairs present positively in the base model
-        // are likely entailed (and would poison a joint denial batch), whereas
-        // pairs absent from the base model are likely non-entailed and succeed
-        // together in a single batch denial call. Soundness is unaffected because
-        // `witnessed` only records pairs proven consistent with `¬C(a)`.
+        // model. Because `base_reasoner` is seeded with the full ontology (TBox,
+        // RBox, and ABox), every named individual whose canonical node exists in
+        // a clash-free, error-free, fully saturated completion maps to that
+        // non-blocked node in the unraveled canonical model `I_base ⊨ O`, where
+        // `a^{I_base} ∈ C^{I_base} ⇔ C ∈ L⁺(node(a))` for every non-eliminated
+        // named concept `C`. Therefore any `(ind, c)` with `ind ∈ existing_named_inds`,
+        // `!def_plan.eliminates_concept(c)`, and `(ind, c) ∉ model_pos_labels` is
+        // immediately certified non-entailed (`O ⊭ c(ind)`) with zero additional
+        // tableau calls.
         let mut model_pos_labels: FxSet<(IndividualName, ConceptName)> = FxSet::default();
+        let mut existing_named_inds: FxSet<IndividualName> = FxSet::default();
+        let mut canonical_model_valid = false;
         let mut reusable_base: Option<AlchReasoner> = {
             let (base_reasoner, base_verdict) = AlchReasoner::seeded_to_saturation_configured(
                 Arc::clone(batch_base),
@@ -100,6 +106,11 @@ impl ReasonerSession {
                 Consistency::Inconsistent => return Ok(FxSet::default()),
                 Consistency::Consistent => {
                     harvest_neg_witnesses(&base_reasoner, &mut witnessed);
+                    let model_clean = !base_reasoner.tableau.had_datatype_choice
+                        && !base_reasoner.tableau.had_checker_error
+                        && !base_reasoner.tableau.had_incomplete_datatype_refutation
+                        && !base_reasoner.tableau.had_incomplete_role_provenance;
+                    canonical_model_valid = model_clean;
                     let interner = &self.compiled().clausifier_state.interner;
                     let concept_count = interner.concept_count();
                     let src_interner = self.compiled().source_ontology.interner();
@@ -109,7 +120,10 @@ impl ReasonerSession {
                         if !src_interner.is_named_individual(ind) {
                             continue;
                         }
-                        if let Some(node) = base_reasoner.tableau.abox.node_for_individual(ind) {
+                        if let Some(raw_node) = base_reasoner.tableau.abox.node_for_individual(ind)
+                        {
+                            let node = base_reasoner.tableau.abox.canonical(raw_node);
+                            existing_named_inds.insert(ind);
                             for (c, polarity, _) in
                                 base_reasoner.tableau.index.concept_labels_for(node)
                             {
@@ -127,6 +141,22 @@ impl ReasonerSession {
                 Consistency::Unknown => None,
             }
         };
+
+        if canonical_model_valid && !existing_named_inds.is_empty() {
+            let def_plan = &self.compiled().definition_plan;
+            for (&class, inds) in &by_class {
+                if def_plan.eliminates_concept(class) {
+                    continue;
+                }
+                for &ind in inds {
+                    if existing_named_inds.contains(&ind)
+                        && !model_pos_labels.contains(&(ind, class))
+                    {
+                        witnessed.insert((ind, class));
+                    }
+                }
+            }
+        }
 
         let mut total_attempts = 0usize;
 
@@ -270,16 +300,15 @@ impl ReasonerSession {
             let pairs: Vec<(IndividualName, ConceptName)> = inds
                 .into_iter()
                 .filter(|&ind| {
-                    if witnessed.contains(&(ind, class))
-                        || model_pos_labels.contains(&(ind, class))
+                    if witnessed.contains(&(ind, class)) || model_pos_labels.contains(&(ind, class))
                     {
                         return false;
                     }
                     // If a told superclass was already refuted for `ind`, `realize_one`
                     // will prune `class` automatically without needing a batch probe.
-                    if told_supers.is_some_and(|sups| {
-                        sups.iter().any(|&s| witnessed.contains(&(ind, s)))
-                    }) {
+                    if told_supers
+                        .is_some_and(|sups| sups.iter().any(|&s| witnessed.contains(&(ind, s))))
+                    {
                         return false;
                     }
                     true

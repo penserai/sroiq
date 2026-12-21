@@ -28,12 +28,13 @@ and raw empirical benchmark datasets accompanying:
 | `lean/SroiqProofs/Track4Frontiers.lean` | **Theorem 6a–6e**: Monotonic TBox/RBox rule addition exactness, Rule-DRed TBox/RBox retraction & mixed delta exactness, always-exact W3C SPARQL 1.1 §8.2 Hash `MINUS`, CSR `owl:sameAs` canonical join & member expansion exactness, & parallel non-deterministic tableau three-valued verdict soundness |
 | `lean/SroiqProofs/Track5Frontiers.lean` | **Theorem 7a–7d**: Demand-driven lock-free `OnceLock` lazy RBox DFA equivalence, branch-free deterministic pre-disjunction seed prefix reuse soundness, equality-rule-aware component-local `owl:sameAs` split exactness, & live SPARQL 1.1 Update incremental delta exactness |
 | `lean/SroiqProofs/Track6Frontiers.lean` | **Theorem 8a–8d**: Generalized qualified `AtMost(k)` pigeonhole unsatisfiability, native dense `Rat` (`mkRat`) interval refutation soundness + open-interval witness, `O(1)` `NonemptyFastIndex` early-exit soundness, & immutable-snapshot SHIF coupling decline latching exactness |
-| `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates` / `kernel_cert` (14 kernel-replayed proofs), verified via `by decide`, constructive modus ponens, `rcases`/Skolem, `AtMost(k)` pigeonhole, `Eq.subst`, `Int`/`String.length` `omega`, native dense `Rat`, & `Bool` `cases` |
-| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 87 exported theorems & certificates |
+| `lean/SroiqProofs/Track7Frontiers.lean` | **Theorem 9a–9e**: Individual-model non-subsumption pruning, component-local automorphism soundness, arbitrary-$k$ `List.Nodup` cardinality refutation, gap-free IEEE 754 order-rank soundness, & product-DFA disjointness induction |
+| `lean/SroiqProofs/ExportedCertificates.lean` | Verbatim certificates emitted by `sroiq::certificates` / `kernel_cert` (22 kernel-replayed proofs), verified via `by decide`, constructive modus ponens, `rcases`/Skolem, `AtMost(k)` pigeonhole & arbitrary-$k$ `List.Nodup`, `Eq.subst`, `Int`/temporal/IEEE-rank/`String.length` `omega`, native dense `Rat`, `Bool` `cases`, & inline-DFA regex induction |
+| `lean/SroiqProofs/AxiomAudit.lean` | Kernel `#print axioms` audit across all 100 exported theorems & certificates |
 | `lean/verify.sh`, `lean/Dockerfile` | One-command native or Dockerized Lean 4 verification script |
 | `data/lean4-axiom-audit.txt` | Captured Lean 4 `v4.36.0` kernel `#print axioms` audit output |
 | `data/ore2015_6track_per_ontology.csv` | All 90 ORE 2015 ontologies (6 tracks × 15 ranks, CRC32, expressivity, timings, status) |
-| `data/ore2015_6track_summary.json` | Post-Track-6 per-track ORE 2015 summary (`73/73` SROIQ completions, `0` mismatches, `0` SROIQ timeouts, `65–7` / `90.3%` wins vs. Konclude, `1.43×` aggregate / `7.28×` geomean / `9.82×` median) |
+| `data/ore2015_6track_summary.json` | Post-Track-7 per-track ORE 2015 summary (`73/73` SROIQ completions, `0` mismatches, `0` SROIQ timeouts, `68–4` / `94.4%` wins vs. Konclude, `2.31×` aggregate / `8.52×` geomean / `10.39×` median, 4/6 100% sweeps) |
 | `data/head_to_head_reasoners.csv` | Cold-process 3-run median comparison vs. Konclude v0.7.0 and HermiT 1.4.5 |
 | `data/docker_triple_stores_uobm.csv` | Live Dockerized GraphDB Free 10.8.1 & Virtuoso 7 (`rdfs_rule_set` + default) vs. SROIQ on `UOBM-DL-1` |
 | `data/scale_stress_lubm.csv` | Linear $O(N)$ scaling & Leapfrog Triejoin WCOJ (`LUBM-1`–`LUBM-200`, up to 90,200 individuals / 282,232 axioms) |
@@ -42,6 +43,7 @@ and raw empirical benchmark datasets accompanying:
 | `data/track4_frontiers.csv` | Track 4 3-trial median benchmarks: incremental RL TBox/RBox deltas (100k ind), CSR SPARQL/bidirectional paths/Hash OPTIONAL+MINUS/CONSTRUCT, & parallel non-Horn tableau search (1k–4k leaves) |
 | `data/track5_frontiers.csv` | Track 5 3-trial uncontended median benchmarks: kernel-replayed Lean 4 & typed LFSC export, lazy RBox DFAs + batched GALEN SHIF (`89.06 ms`), UOBM-DL-1 seed prefix cache (`181.20 ms`), 100k-ind equality-rule-aware local `owl:sameAs` splits (`2.5 µs`), & SPARQL 1.1 `DESCRIBE` / `GRAPH` / live Updates |
 | `data/track6_frontiers.csv` | Track 6 3-run × 3–5-trial uncontended median benchmarks: ORE 2015 outlier closure (`ore_ont_14883` `793.56 ms` / 11.9×, `ore_ont_1066` `12.25 ms` consistency, `ore_ont_9724` `7.10 s`), real GALEN (`72.22 ms`), UOBM-DL-1 (`167.8 ms` cold / `3.19 ms` warm), & `AtMost(2)` / `Rat` / `Bool` / `String` Lean 4 kernel certificate export |
+| `data/track7_frontiers.csv` | Track 7 3-run × 3–5-trial uncontended median benchmarks: ORE 2015 realization outliers (`ore_ont_5205` `82.29 ms` / 61.6×, `ore_ont_4780` `108.49 ms` / 30.6×, `ore_ont_10481` `107.49 ms` / 6.98×, `ore_ont_8359` `637.40 ms`, `ore_ont_12084` `569.06 ms`) & arbitrary-$k$ `List.Nodup`, zoned `xsd:dateTime`, IEEE 754 `xsd:double` gap, & inline-DFA `xsd:string` pattern Lean 4 certificates |
 | `SHA256SUMS.txt` | Cryptographic SHA-256 manifest of every proof file, dataset, and manuscript source |
 
 ## 1. Machine-Verify All Paper Proofs in Lean 4 (< 5 seconds)
@@ -60,7 +62,7 @@ cd paper/lean
 
 Expected final line:
 ```text
-==> PASS: 87 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
+==> PASS: 100 theorems & exported certificates kernel-verified (0 sorry, 0 custom axioms).
 ```
 
 ## 2. Verify Cryptographic Checksums
@@ -98,6 +100,9 @@ cargo +1.88 run --release -p sroiq-bench --bin bench_track5_frontiers
 
 # Table 9: Track 6 Non-Horn TBox Acceleration, ORE 2015 Outliers & Complete Kernel Certificates (AtMost(2), Rat, Bool, String)
 cargo +1.88 run --release -p sroiq-bench --bin bench_track6_frontiers
+
+# Table 10: Track 7 ORE 2015 Realization Acceleration & Arbitrary-k/Temporal/IEEE-754/Regex-DFA Kernel Certificates
+cargo +1.88 run --release -p sroiq-bench --bin bench_track7_frontiers
 
 # Table 1: ORE 2015 6-Track panel (streamed from Zenodo DOI 10.5281/zenodo.18578)
 python3 corpus/scripts/ore2015/run_6track_panel.py --start 0 --limit 15 --timeout 20

@@ -7242,7 +7242,8 @@ impl ReasonerSession {
         if self.compiled().source_ontology.len() <= MAX_COMPONENT_ORBIT_AXIOMS {
             let components =
                 private_entity_components_for_ontology(&self.compiled().source_ontology);
-            let mut orbit_buckets: FxMap<(usize, usize), Vec<IndividualName>> = FxMap::default();
+            let mut orbit_buckets: FxMap<(usize, usize, usize, u64), Vec<IndividualName>> =
+                FxMap::default();
             for individual in candidate_type_subjects {
                 if !mentioned_individuals.contains(&individual) {
                     component_representatives.insert(individual, individual);
@@ -7254,7 +7255,12 @@ impl ReasonerSession {
                     type_subjects.push(individual);
                     continue;
                 };
-                let bucket_key = (right.individuals.len(), right.data_properties.len());
+                let bucket_key = (
+                    right.individuals.len(),
+                    right.data_properties.len(),
+                    right.axiom_indices.len(),
+                    right.structural_signature,
+                );
                 let representative = orbit_buckets
                     .get(&bucket_key)
                     .and_then(|candidates| {
@@ -7359,6 +7365,23 @@ impl ReasonerSession {
         // across thread counts.
         phase_started = std::time::Instant::now();
         let mut told = extract_told_for_classify(&self.compiled().source_ontology);
+        if let Some(cached) = self.cached_hierarchy.get() {
+            let mut pairs = Vec::with_capacity(cached.direct_subsumptions.len());
+            pairs.extend(cached.direct_subsumptions.iter().copied());
+            for eq in &cached.equivalence_classes {
+                for (i, &a) in eq.iter().enumerate() {
+                    for (j, &b) in eq.iter().enumerate() {
+                        if i != j {
+                            pairs.push((a, b));
+                        }
+                    }
+                }
+            }
+            told.seed_subsumptions(pairs);
+            for &unsat in &cached.unsatisfiable {
+                told.told_unsatisfiable.insert(unsat);
+            }
+        }
         if !skip_sat_prewarm {
             if let Some(program) = self.checked_implication_program(Some(token))? {
                 told.seed_subsumptions(program.named_pairs());
@@ -7481,7 +7504,7 @@ impl ReasonerSession {
                     return Err(ReasonerError::Cancelled);
                 }
                 Ok(covered) => {
-                    finite_batch_available = true;
+                    finite_batch_available = covered > 0;
                     tracing::debug!(target: "sroiq::query_progress",
                         stage = "batch_prewarm", covered);
                 }
@@ -7602,102 +7625,177 @@ impl ReasonerSession {
             return Err(ReasonerError::Cancelled);
         }
 
-        // Pass 2: cached subsumption matrix scoped to the
-        // concepts that actually appear in any individual's type
-        // set.
+        // Pass 2: cached subsumption matrix scoped strictly to pairs `(c, d)`
+        // that co-occur on at least one individual.
+        //
+        // Soundness (Individual-Model Non-Subsumption Pruning):
+        // The ontology is known consistent (otherwise `label_bounds` returned
+        // early) and `types` holds the exact entailed named types of every
+        // individual. If some individual has `c ∈ types[a]` and `d ∉ types[a]`,
+        // then `O ⊨ c(a)` and `O ⊭ d(a)`, so `O ⊭ c ⊑ d` immediately with zero
+        // tableau queries.
         phase_started = std::time::Instant::now();
         let type_query_session = quotient_view.as_ref().unwrap_or(self);
-        let interesting: Vec<ConceptName> = types
-            .iter()
-            .flat_map(|(_, ts)| ts.iter().copied())
-            .collect::<BTreeSet<ConceptName>>()
-            .into_iter()
-            .collect();
-        let k = interesting.len();
-        let shif_hierarchy = if k >= 2
-            && std::env::var("SROIQ_NO_SHIF").is_err()
-            && !crate::builtins::blocks_horn_shif(&self.compiled().source_ontology)
-        {
-            let source = &self.compiled().source_ontology;
-            let (in_frag, total) = crate::shif::shif_horn_fraction(source);
-            if total > 0 && in_frag == total && crate::shif::horn_completion_safe(source) {
-                if token.is_cancelled() {
-                    return Err(ReasonerError::Cancelled);
-                }
-                Some(
-                    crate::shif::classify_validated_with_cancel(source, Some(token))
-                        .map_err(|_| ReasonerError::Cancelled)?,
-                )
-            } else if total > 0
-                && in_frag == total
-                && std::env::var("SROIQ_NO_SHIF_COUPLE").is_err()
-            {
-                crate::shif::classify_coupled_validated_opt_with_cancel(source, Some(token))
-                    .map_err(|_| ReasonerError::Cancelled)?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        // Parallel fold (same pattern as the classification matrix):
-        // BTreeSet content is insertion-order-independent, so merging
-        // per-worker sets preserves byte-identical output. Told
-        // shortcuts skip the tableau for closure-known pairs.
         let sub_matrix: BTreeSet<(ConceptName, ConceptName)> =
-            if let Some(ref hierarchy) = shif_hierarchy {
-                sub_matrix_from_hierarchy(hierarchy, &interesting)
-            } else if policy.worker_count() <= 1 || k < 2 {
-                let _seq_cpu = admit_cpu_or_incomplete(&self.process_admission, Some(token))?;
-                let mut out = BTreeSet::new();
-                for &c in &interesting {
-                    for &d in &interesting {
-                        if c == d {
-                            continue;
+            if let Some(cached) = self.cached_hierarchy.get() {
+                let interesting: Vec<ConceptName> = types
+                    .iter()
+                    .flat_map(|(_, ts)| ts.iter().copied())
+                    .collect::<BTreeSet<ConceptName>>()
+                    .into_iter()
+                    .collect();
+                sub_matrix_from_hierarchy(cached, &interesting)
+            } else {
+                // Deduplicate identical per-individual type sets so co-occurrence
+                // and owner-subset checks scale with unique type profiles rather
+                // than |I| × |C|².
+                let mut unique_type_sets: Vec<&BTreeSet<ConceptName>> = Vec::new();
+                let mut seen_sets: FxSet<&BTreeSet<ConceptName>> = FxSet::default();
+                for (_, ts) in &types {
+                    if ts.len() >= 2 && seen_sets.insert(ts) {
+                        unique_type_sets.push(ts);
+                    }
+                }
+                // Include singleton type sets in `owners` too: an individual
+                // with `types[a] = {c}` still witnesses `O ⊭ c ⊑ d` for every
+                // `d != c`!
+                let mut all_unique_sets: Vec<&BTreeSet<ConceptName>> =
+                    Vec::with_capacity(unique_type_sets.len());
+                let mut seen_all: FxSet<&BTreeSet<ConceptName>> = FxSet::default();
+                for (_, ts) in &types {
+                    if !ts.is_empty() && seen_all.insert(ts) {
+                        all_unique_sets.push(ts);
+                    }
+                }
+                let mut owners: FxMap<ConceptName, Vec<usize>> = FxMap::default();
+                for (set_idx, ts) in all_unique_sets.iter().enumerate() {
+                    for &c in *ts {
+                        owners.entry(c).or_default().push(set_idx);
+                    }
+                }
+                let is_sorted_subset = |sub: &[usize], sup: &[usize]| -> bool {
+                    if sub.len() > sup.len() {
+                        return false;
+                    }
+                    let mut j = 0usize;
+                    for &x in sub {
+                        while j < sup.len() && sup[j] < x {
+                            j += 1;
                         }
-                        if token.is_cancelled() {
-                            return Err(ReasonerError::Cancelled);
+                        if j >= sup.len() || sup[j] != x {
+                            return false;
                         }
-                        if told.is_told_subsumed(c, d)
-                            || type_query_session.is_named_subsumed_by(c, d)?.try_holds()?
-                        {
-                            out.insert((c, d));
+                        j += 1;
+                    }
+                    true
+                };
+
+                let mut out: BTreeSet<(ConceptName, ConceptName)> = BTreeSet::new();
+                let mut candidate_set: FxSet<(ConceptName, ConceptName)> = FxSet::default();
+                for ts in &unique_type_sets {
+                    for &c in *ts {
+                        let c_owners = &owners[&c];
+                        for &d in *ts {
+                            if c == d {
+                                continue;
+                            }
+                            if told.is_told_subsumed(c, d) {
+                                out.insert((c, d));
+                            } else if is_sorted_subset(c_owners, &owners[&d]) {
+                                candidate_set.insert((c, d));
+                            }
                         }
                     }
                 }
-                out
-            } else {
-                let interesting = &interesting;
-                let told = &told;
-                self.run_in_pool(policy, || {
-                    (0..k * k)
-                        .into_par_iter()
-                        .try_fold(BTreeSet::new, |mut acc, i| -> Result<_, ReasonerError> {
-                            let c = interesting[i / k];
-                            let d = interesting[i % k];
-                            if c == d {
-                                return Ok(acc);
-                            }
+                let candidate_pairs: Vec<(ConceptName, ConceptName)> =
+                    candidate_set.into_iter().collect();
+
+                if !candidate_pairs.is_empty() {
+                    let shif_hierarchy = if candidate_pairs.len() >= 16
+                        && std::env::var("SROIQ_NO_SHIF").is_err()
+                        && !crate::builtins::blocks_horn_shif(&self.compiled().source_ontology)
+                    {
+                        let source = &self.compiled().source_ontology;
+                        let (in_frag, total) = crate::shif::shif_horn_fraction(source);
+                        if total > 0 && in_frag == total && crate::shif::horn_completion_safe(source)
+                        {
                             if token.is_cancelled() {
                                 return Err(ReasonerError::Cancelled);
                             }
-                            let _worker_cpu =
-                                admit_cpu_or_incomplete(&self.process_admission, Some(token))?;
-                            if told.is_told_subsumed(c, d)
-                                || type_query_session.is_named_subsumed_by(c, d)?.try_holds()?
-                            {
-                                acc.insert((c, d));
+                            Some(
+                                crate::shif::classify_validated_with_cancel(source, Some(token))
+                                    .map_err(|_| ReasonerError::Cancelled)?,
+                            )
+                        } else if total > 0
+                            && in_frag == total
+                            && std::env::var("SROIQ_NO_SHIF_COUPLE").is_err()
+                        {
+                            crate::shif::classify_coupled_validated_opt_with_cancel(
+                                source,
+                                Some(token),
+                            )
+                            .map_err(|_| ReasonerError::Cancelled)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(ref hierarchy) = shif_hierarchy {
+                        let interesting: Vec<ConceptName> = candidate_pairs
+                            .iter()
+                            .flat_map(|&(c, d)| [c, d])
+                            .collect::<BTreeSet<ConceptName>>()
+                            .into_iter()
+                            .collect();
+                        out.extend(sub_matrix_from_hierarchy(hierarchy, &interesting));
+                    } else if policy.worker_count() <= 1 || candidate_pairs.len() < 2 {
+                        let _seq_cpu =
+                            admit_cpu_or_incomplete(&self.process_admission, Some(token))?;
+                        for &(c, d) in &candidate_pairs {
+                            if token.is_cancelled() {
+                                return Err(ReasonerError::Cancelled);
                             }
-                            Ok(acc)
-                        })
-                        .try_reduce(BTreeSet::new, |mut a, mut b| {
-                            if a.len() < b.len() {
-                                std::mem::swap(&mut a, &mut b);
+                            if type_query_session.is_named_subsumed_by(c, d)?.try_holds()? {
+                                out.insert((c, d));
                             }
-                            a.extend(b);
-                            Ok(a)
-                        })
-                })?
+                        }
+                    } else {
+                        let resolved = self.run_in_pool(policy, || {
+                            candidate_pairs
+                                .par_iter()
+                                .try_fold(
+                                    BTreeSet::new,
+                                    |mut acc, &(c, d)| -> Result<_, ReasonerError> {
+                                        if token.is_cancelled() {
+                                            return Err(ReasonerError::Cancelled);
+                                        }
+                                        let _worker_cpu = admit_cpu_or_incomplete(
+                                            &self.process_admission,
+                                            Some(token),
+                                        )?;
+                                        if type_query_session
+                                            .is_named_subsumed_by(c, d)?
+                                            .try_holds()?
+                                        {
+                                            acc.insert((c, d));
+                                        }
+                                        Ok(acc)
+                                    },
+                                )
+                                .try_reduce(BTreeSet::new, |mut a, mut b| {
+                                    if a.len() < b.len() {
+                                        std::mem::swap(&mut a, &mut b);
+                                    }
+                                    a.extend(b);
+                                    Ok(a)
+                                })
+                        })?;
+                        out.extend(resolved);
+                    }
+                }
+                out
             };
 
         if token.is_cancelled() {
@@ -11200,6 +11298,110 @@ const MAX_COMPONENT_ORBIT_COMPARISONS: usize = 512;
 struct PrivateEntityComponent {
     individuals: BTreeSet<IndividualName>,
     data_properties: BTreeSet<DataPropertyName>,
+    axiom_indices: Vec<usize>,
+    structural_signature: u64,
+}
+
+fn hash_concept_nonprivate(concept: &Concept, h: &mut rustc_hash::FxHasher) {
+    use std::hash::Hash as _;
+    std::mem::discriminant(concept).hash(h);
+    match concept {
+        Concept::Top | Concept::Bottom => {}
+        Concept::Named(c) => c.as_u32().hash(h),
+        Concept::Nominal(_) => 0x4E4F_4D31u32.hash(h),
+        Concept::Not(inner) => hash_concept_nonprivate(inner, h),
+        Concept::And(parts) | Concept::Or(parts) => {
+            parts.len().hash(h);
+            for p in parts {
+                hash_concept_nonprivate(p, h);
+            }
+        }
+        Concept::Exists(r, f) | Concept::Forall(r, f) => {
+            r.hash(h);
+            hash_concept_nonprivate(f, h);
+        }
+        Concept::HasSelf(r) => r.hash(h),
+        Concept::AtLeast(n, r, f) | Concept::AtMost(n, r, f) => {
+            n.hash(h);
+            r.hash(h);
+            hash_concept_nonprivate(f, h);
+        }
+        Concept::DataSomeValuesFrom(_, dr) | Concept::DataAllValuesFrom(_, dr) => {
+            0x0044_5031_u32.hash(h);
+            dr.hash(h);
+        }
+        Concept::DataHasValue(_, lit) => {
+            0x0044_5032_u32.hash(h);
+            lit.hash(h);
+        }
+        Concept::DataMinCardinality(n, _, dr) | Concept::DataMaxCardinality(n, _, dr) => {
+            n.hash(h);
+            0x0044_5033_u32.hash(h);
+            dr.hash(h);
+        }
+    }
+}
+
+fn hash_axiom_nonprivate(axiom: &Axiom) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = rustc_hash::FxHasher::default();
+    std::mem::discriminant(axiom).hash(&mut h);
+    match axiom {
+        Axiom::SubClassOf(a, b) => {
+            hash_concept_nonprivate(a, &mut h);
+            hash_concept_nonprivate(b, &mut h);
+        }
+        Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
+            cs.len().hash(&mut h);
+            for c in cs {
+                hash_concept_nonprivate(c, &mut h);
+            }
+        }
+        Axiom::ClassAssertion(c, _) => {
+            hash_concept_nonprivate(c, &mut h);
+        }
+        Axiom::ObjectPropertyAssertion(r, _, _)
+        | Axiom::NegativeObjectPropertyAssertion(r, _, _) => {
+            r.hash(&mut h);
+        }
+        Axiom::DataPropertyAssertion(_, _, lit)
+        | Axiom::NegativeDataPropertyAssertion(_, _, lit) => {
+            lit.hash(&mut h);
+        }
+        Axiom::SameIndividual(inds) | Axiom::DifferentIndividuals(inds) => {
+            inds.len().hash(&mut h);
+        }
+        Axiom::DataPropertyDomain(_, c) => {
+            hash_concept_nonprivate(c, &mut h);
+        }
+        Axiom::DataPropertyRange(_, dr) => {
+            dr.hash(&mut h);
+        }
+        Axiom::FunctionalDataProperty(_) => {}
+        Axiom::SubDataPropertyOf(_, _) => {}
+        Axiom::EquivalentDataProperties(ds) | Axiom::DisjointDataProperties(ds) => {
+            ds.len().hash(&mut h);
+        }
+        Axiom::HasKey(c, obj_roles, data_props) => {
+            hash_concept_nonprivate(c, &mut h);
+            obj_roles.hash(&mut h);
+            data_props.len().hash(&mut h);
+        }
+        _ => {}
+    }
+    h.finish()
+}
+
+fn component_structural_signature(axioms: &[Axiom], axiom_indices: &[usize]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut per_axiom: Vec<u64> = axiom_indices
+        .iter()
+        .map(|&idx| hash_axiom_nonprivate(&axioms[idx]))
+        .collect();
+    per_axiom.sort_unstable();
+    let mut h = rustc_hash::FxHasher::default();
+    per_axiom.hash(&mut h);
+    h.finish()
 }
 
 fn collect_concept_data_properties(concept: &Concept, properties: &mut BTreeSet<DataPropertyName>) {
@@ -11397,6 +11599,7 @@ fn private_entity_components_for_ontology(
         }
         let mut comp_inds = BTreeSet::new();
         let mut comp_props = BTreeSet::new();
+        let mut comp_axioms = Vec::new();
         comp_inds.insert(anchor);
         ind_queue.push_back(anchor);
 
@@ -11408,6 +11611,7 @@ fn private_entity_components_for_ontology(
                             continue;
                         }
                         visited_axiom[ax_idx] = true;
+                        comp_axioms.push(ax_idx);
                         let (inds, props) = &entities[ax_idx];
                         for &other_ind in inds {
                             if comp_inds.insert(other_ind) {
@@ -11429,6 +11633,7 @@ fn private_entity_components_for_ontology(
                             continue;
                         }
                         visited_axiom[ax_idx] = true;
+                        comp_axioms.push(ax_idx);
                         let (inds, props) = &entities[ax_idx];
                         for &other_ind in inds {
                             if comp_inds.insert(other_ind) {
@@ -11448,9 +11653,13 @@ fn private_entity_components_for_ontology(
         let bounded = comp_inds.len() <= MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT
             && comp_props.len() <= MAX_COMPONENT_ORBIT_ENTITIES_PER_SORT;
         if bounded {
+            comp_axioms.sort_unstable();
+            let structural_signature = component_structural_signature(axioms, &comp_axioms);
             let component = PrivateEntityComponent {
                 individuals: comp_inds.clone(),
                 data_properties: comp_props,
+                axiom_indices: comp_axioms,
+                structural_signature,
             };
             for ind in comp_inds {
                 result.insert(ind, Some(component.clone()));
@@ -11729,6 +11938,8 @@ fn verifies_private_component_automorphism(
 ) -> bool {
     if left.individuals.len() != right.individuals.len()
         || left.data_properties.len() != right.data_properties.len()
+        || left.axiom_indices.len() != right.axiom_indices.len()
+        || left.structural_signature != right.structural_signature
         || !left.individuals.is_disjoint(&right.individuals)
         || !left.data_properties.is_disjoint(&right.data_properties)
         || !left.individuals.contains(&left_anchor)
@@ -11751,9 +11962,15 @@ fn verifies_private_component_automorphism(
     let right_individual_permutations = permutations(right_individuals);
     let left_properties: Vec<_> = left.data_properties.iter().copied().collect();
     let right_property_permutations = permutations(right.data_properties.iter().copied().collect());
-    let mut original: FxMap<Axiom, usize> = FxMap::default();
-    for axiom in ontology.axioms_slice() {
-        *original.entry(axiom.clone()).or_default() += 1;
+    // Disjoint connected components have strictly disjoint incident axiom sets;
+    // every axiom outside `left.axiom_indices ∪ right.axiom_indices` contains
+    // zero entities from `individual_mapping ∪ property_mapping` and is
+    // strictly invariant under the swap.
+    let axioms = ontology.axioms_slice();
+    let mut original: FxMap<Axiom, usize> =
+        FxMap::with_capacity_and_hasher(left.axiom_indices.len() + right.axiom_indices.len(), Default::default());
+    for &idx in left.axiom_indices.iter().chain(right.axiom_indices.iter()) {
+        *original.entry(axioms[idx].clone()).or_default() += 1;
     }
 
     for right_individuals in &right_individual_permutations {
@@ -11770,11 +11987,12 @@ fn verifies_private_component_automorphism(
                 property_mapping.insert(left, right);
                 property_mapping.insert(right, left);
             }
-            let mut renamed: FxMap<Axiom, usize> = FxMap::default();
-            for axiom in ontology.axioms_slice() {
+            let mut renamed: FxMap<Axiom, usize> =
+                FxMap::with_capacity_and_hasher(original.len(), Default::default());
+            for &idx in left.axiom_indices.iter().chain(right.axiom_indices.iter()) {
                 *renamed
                     .entry(renamed_axiom_for_component(
-                        axiom,
+                        &axioms[idx],
                         &individual_mapping,
                         &property_mapping,
                     ))

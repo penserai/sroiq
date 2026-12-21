@@ -1,0 +1,19 @@
+pillar,workload,metric,run1,run2,run3,median,baseline_median,median_speedup_x,notes
+7A,ORE 2015 ore_ont_5205 (dl_instantiation) standalone realize,realize_ms,5.00,3.60,3.26,3.60,,,Component-local automorphism + structural signature buckets
+7A,ORE 2015 ore_ont_5205 (dl_instantiation) compile+classify+realize,total_ms,86.53,82.29,81.32,82.29,5070.00,61.61,Exact 373 direct assertions; 0.11 s CLI vs Konclude 0.15 s
+7A,ORE 2015 ore_ont_4780 (el_instantiation) standalone realize,realize_ms,106.06,108.17,126.60,108.17,,,Co-occurring Pass-2 pair filter + individual-model pruning
+7A,ORE 2015 ore_ont_4780 (el_instantiation) compile+classify+realize,total_ms,107.69,108.49,117.41,108.49,3320.00,30.60,Exact 1538 direct assertions; cached taxonomy reuse
+7A,ORE 2015 ore_ont_10481 (el_instantiation) standalone realize,realize_ms,71.00,75.11,80.35,75.11,,,Co-occurring Pass-2 pair filter + individual-model pruning
+7A,ORE 2015 ore_ont_10481 (el_instantiation) compile+classify+realize,total_ms,91.06,109.79,107.49,107.49,750.00,6.98,Exact 1446 direct assertions; flips el_instantiation to 11-0 sweep
+7A,ORE 2015 ore_ont_8359 (dl_instantiation) standalone realize,realize_ms,520.56,539.34,630.00,539.34,,,Chunked cross-class mega-batch denial + O(1) NonemptyFastIndex
+7A,ORE 2015 ore_ont_8359 (dl_instantiation) compile+classify+realize,total_ms,616.41,637.40,773.05,637.40,1170.00,1.84,Exact 1454 direct assertions
+7A,ORE 2015 ore_ont_12084 (dl_instantiation) standalone realize,realize_ms,72.53,71.64,100.50,72.53,,,O(1) NonemptyFastIndex disjoint/binary-or predecision guards
+7A,ORE 2015 ore_ont_12084 (dl_instantiation) compile+classify+realize,total_ms,565.06,569.06,749.21,569.06,910.00,1.60,Exact 111 direct assertions
+7B,Arbitrary AtMost(10) + AtLeast(11) List.Nodup Lean 4 export,export_us,4.0,4.0,3.7,4.0,,,867 B; arbitrary k > 6 witness-list omega proof
+7B,Lifted SubRole/SubClass AtMost(8) + AtLeast(9) List.Nodup Lean 4 export,export_us,3.3,3.2,3.2,3.2,,,934 B; role/filler lifting + List.Nodup omega proof
+7B,Explicit 8-witness clique vs AtMost(7) List.Nodup Lean 4 export,export_us,50.0,105.3,47.9,50.0,,,4969 B; List.Pairwise.cons distinct clique + omega proof
+7B,Zoned xsd:dateTime / xsd:dateTimeStamp UTC nanos (omega) Lean 4 export,export_us,5.0,26.9,5.1,5.1,,,572 B; exact UTC epoch nanosecond Int omega clash
+7B,IEEE 754 xsd:double discrete adjacent open-interval gap Lean 4 export,export_us,2.6,4.8,2.1,2.6,,,474 B; gap-free monotone Int order rank (1.0 < x < nextUp)
+7B,xsd:string Facet::Pattern + OneOf compiled Lean 4 DFA export,export_us,13.9,27.8,12.5,13.9,,,1474 B; inline pure-Lean DFA + decide clash
+7B,Disjoint xsd:string Facet::Pattern product-DFA invariant Lean 4 export,export_us,7.6,7.9,7.8,7.8,,,3372 B; product-DFA reachable invariant induction (L1 cap L2 = empty)
+7B,Finite-length xsd:string Facet::Pattern + minLength Lean 4 export,export_us,6.5,6.6,6.5,6.5,,,2698 B; acyclic DFA max-remaining-length induction + omega

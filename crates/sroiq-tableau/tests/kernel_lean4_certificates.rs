@@ -577,3 +577,302 @@ fn kernel_replayed_lean4_covers_atmost_k_and_non_integer_datatypes() {
         std::fs::write(path, dumped).expect("write dumped Track 6 Lean 4 certificates");
     }
 }
+
+#[test]
+fn track7_arbitrary_cardinality_temporal_ieee_and_regex_certificates() {
+    use sroiq_syntax::datatype::{DataRange, Datatype, Facet, Literal};
+    let mut dumped = String::new();
+
+    // 1. Arbitrary-k (`k = 10 > 6`) AtLeast(11) + AtMost(10) via List.Nodup.
+    let mut ont_k10 = Ontology::new();
+    let has_part = ont_k10.interner_mut().intern_role("http://ex.org/hasPart");
+    let part = ont_k10.interner_mut().intern_concept("http://ex.org/Part");
+    let over = ont_k10
+        .interner_mut()
+        .intern_concept("http://ex.org/Overloaded");
+    let dev = ont_k10
+        .interner_mut()
+        .intern_individual("http://ex.org/dev1");
+    ont_k10.add_axiom(Axiom::ClassAssertion(Concept::named(over), dev));
+    ont_k10.add_axiom(Axiom::SubClassOf(
+        Concept::named(over),
+        Concept::AtLeast(11, Role::Atomic(has_part), Box::new(Concept::named(part))),
+    ));
+    ont_k10.add_axiom(Axiom::SubClassOf(
+        Concept::named(over),
+        Concept::AtMost(10, Role::Atomic(has_part), Box::new(Concept::named(part))),
+    ));
+    let cert_k10 = export_verified_inconsistency_lean4(&ont_k10, None, "at_most_10_list_nodup")
+        .expect("AtMost(10)+AtLeast(11) must replay");
+    assert_clean_kernel_lean(&cert_k10, "at_most_10_list_nodup");
+    assert!(cert_k10.contains("Nodup"));
+    dumped.push_str(&cert_k10);
+    dumped.push_str("\n#print axioms SroiqKernel_at_most_10_list_nodup.at_most_10_list_nodup\n\n");
+
+    // 2. Arbitrary-k (`k = 8`) with SubObjectPropertyOf + SubClassOf lifting.
+    let mut ont_k8_lift = Ontology::new();
+    let r_sub = ont_k8_lift
+        .interner_mut()
+        .intern_role("http://ex.org/hasCore");
+    let r_sup = ont_k8_lift
+        .interner_mut()
+        .intern_role("http://ex.org/hasUnit");
+    let c_sub = ont_k8_lift
+        .interner_mut()
+        .intern_concept("http://ex.org/Core");
+    let c_sup = ont_k8_lift
+        .interner_mut()
+        .intern_concept("http://ex.org/Unit");
+    let node = ont_k8_lift
+        .interner_mut()
+        .intern_individual("http://ex.org/node1");
+    ont_k8_lift.add_axiom(Axiom::SubObjectPropertyOf(
+        SubRoleExpression::Role(Role::Atomic(r_sub)),
+        Role::Atomic(r_sup),
+    ));
+    ont_k8_lift.add_axiom(Axiom::SubClassOf(Concept::named(c_sub), Concept::named(c_sup)));
+    ont_k8_lift.add_axiom(Axiom::ClassAssertion(
+        Concept::AtLeast(12, Role::Atomic(r_sub), Box::new(Concept::named(c_sub))),
+        node,
+    ));
+    ont_k8_lift.add_axiom(Axiom::ClassAssertion(
+        Concept::AtMost(8, Role::Atomic(r_sup), Box::new(Concept::named(c_sup))),
+        node,
+    ));
+    let cert_k8_lift =
+        export_verified_inconsistency_lean4(&ont_k8_lift, None, "at_most_8_lifted_nodup")
+            .expect("AtMost(8)+AtLeast(12) lifted must replay");
+    assert_clean_kernel_lean(&cert_k8_lift, "at_most_8_lifted_nodup");
+    dumped.push_str(&cert_k8_lift);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_at_most_8_lifted_nodup.at_most_8_lifted_nodup\n\n",
+    );
+
+    // 3. Explicit 8 distinct individuals against AtMost(7).
+    let mut ont_k7_exp = Ontology::new();
+    let r_link = ont_k7_exp
+        .interner_mut()
+        .intern_role("http://ex.org/links");
+    let item = ont_k7_exp
+        .interner_mut()
+        .intern_concept("http://ex.org/Item");
+    let hub = ont_k7_exp
+        .interner_mut()
+        .intern_individual("http://ex.org/hub");
+    let mut members = Vec::new();
+    for idx in 0..8 {
+        let m = ont_k7_exp
+            .interner_mut()
+            .intern_individual(&format!("http://ex.org/m{idx}"));
+        ont_k7_exp.add_axiom(Axiom::ObjectPropertyAssertion(Role::Atomic(r_link), hub, m));
+        ont_k7_exp.add_axiom(Axiom::ClassAssertion(Concept::named(item), m));
+        members.push(m);
+    }
+    ont_k7_exp.add_axiom(Axiom::DifferentIndividuals(members));
+    ont_k7_exp.add_axiom(Axiom::ClassAssertion(
+        Concept::AtMost(7, Role::Atomic(r_link), Box::new(Concept::named(item))),
+        hub,
+    ));
+    let cert_k7_exp =
+        export_verified_inconsistency_lean4(&ont_k7_exp, None, "at_most_7_explicit_clique")
+            .expect("AtMost(7) with 8 explicit distinct individuals must replay");
+    assert_clean_kernel_lean(&cert_k7_exp, "at_most_7_explicit_clique");
+    dumped.push_str(&cert_k7_exp);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_at_most_7_explicit_clique.at_most_7_explicit_clique\n\n",
+    );
+
+    // 4. Zoned xsd:dateTimeStamp timezone-conversion clash (+02:00 vs Z).
+    let mut ont_dt = Ontology::new();
+    let ts_dp = ont_dt
+        .interner_mut()
+        .intern_data_property("http://ex.org/createdAt");
+    let ev = ont_dt
+        .interner_mut()
+        .intern_individual("http://ex.org/ev1");
+    let after_11z = DataRange::Restriction {
+        base: Datatype::DateTimeStamp,
+        facets: vec![(
+            Facet::MinInclusive,
+            Literal::typed("2026-06-01T11:00:00Z", Datatype::DateTimeStamp),
+        )],
+    };
+    ont_dt.add_axiom(Axiom::DataPropertyRange(ts_dp, after_11z));
+    ont_dt.add_axiom(Axiom::DataPropertyAssertion(
+        ts_dp,
+        ev,
+        Literal::typed("2026-06-01T12:00:00+02:00", Datatype::DateTimeStamp),
+    ));
+    let cert_dt =
+        export_verified_inconsistency_lean4(&ont_dt, None, "datetime_tz_omega_clash")
+            .expect("zoned xsd:dateTimeStamp clash must replay");
+    assert_clean_kernel_lean(&cert_dt, "datetime_tz_omega_clash");
+    dumped.push_str(&cert_dt);
+    dumped.push_str("\n#print axioms SroiqKernel_datetime_tz_omega_clash.datetime_tz_omega_clash\n\n");
+
+    // 5. IEEE 754 xsd:double discrete adjacent open-interval clash (1.0 < x < nextUp(1.0)).
+    let mut ont_dbl = Ontology::new();
+    let dbl_dp = ont_dbl
+        .interner_mut()
+        .intern_data_property("http://ex.org/score");
+    let s1 = ont_dbl
+        .interner_mut()
+        .intern_individual("http://ex.org/s1");
+    let next_up_one = f64::from_bits(1.0_f64.to_bits() + 1).to_string();
+    let empty_open_dbl = DataRange::Restriction {
+        base: Datatype::Double,
+        facets: vec![
+            (
+                Facet::MinExclusive,
+                Literal::typed("1.0", Datatype::Double),
+            ),
+            (
+                Facet::MaxExclusive,
+                Literal::typed(next_up_one, Datatype::Double),
+            ),
+        ],
+    };
+    ont_dbl.add_axiom(Axiom::ClassAssertion(
+        Concept::DataSomeValuesFrom(dbl_dp, empty_open_dbl),
+        s1,
+    ));
+    let cert_dbl =
+        export_verified_inconsistency_lean4(&ont_dbl, None, "double_discrete_gap_clash")
+            .expect("IEEE 754 xsd:double adjacent open interval clash must replay");
+    assert_clean_kernel_lean(&cert_dbl, "double_discrete_gap_clash");
+    dumped.push_str(&cert_dbl);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_double_discrete_gap_clash.double_discrete_gap_clash\n\n",
+    );
+
+    // Soundness check: xsd:float [-0.0, +0.0] is satisfiable (must NOT refute!).
+    let mut ont_flt_sat = Ontology::new();
+    let flt_dp = ont_flt_sat
+        .interner_mut()
+        .intern_data_property("http://ex.org/temp");
+    let f1 = ont_flt_sat
+        .interner_mut()
+        .intern_individual("http://ex.org/f1");
+    ont_flt_sat.add_axiom(Axiom::ClassAssertion(
+        Concept::DataSomeValuesFrom(
+            flt_dp,
+            DataRange::Restriction {
+                base: Datatype::Float,
+                facets: vec![
+                    (Facet::MinInclusive, Literal::typed("-0.0", Datatype::Float)),
+                    (Facet::MaxInclusive, Literal::typed("0.0", Datatype::Float)),
+                ],
+            },
+        ),
+        f1,
+    ));
+    assert!(
+        export_verified_inconsistency_lean4(&ont_flt_sat, None, "must_not_refute_zero").is_none(),
+        "[-0.0, +0.0] in xsd:float is satisfiable and must never be refuted"
+    );
+
+    // 6. xsd:string Facet::Pattern concrete literal / OneOf clash.
+    let mut ont_pat_lit = Ontology::new();
+    let code_dp = ont_pat_lit
+        .interner_mut()
+        .intern_data_property("http://ex.org/code");
+    let p1 = ont_pat_lit
+        .interner_mut()
+        .intern_individual("http://ex.org/p1");
+    let pat_code = DataRange::Restriction {
+        base: Datatype::String,
+        facets: vec![(
+            Facet::Pattern,
+            Literal::typed("[A-Z]{2}-[0-9]{3}", Datatype::String),
+        )],
+    };
+    let bad_oneof = DataRange::OneOf(vec![
+        Literal::typed("ab-123", Datatype::String),
+        Literal::typed("ZZ-99", Datatype::String),
+    ]);
+    ont_pat_lit.add_axiom(Axiom::ClassAssertion(
+        Concept::DataSomeValuesFrom(code_dp, DataRange::Intersection(vec![pat_code, bad_oneof])),
+        p1,
+    ));
+    let cert_pat_lit =
+        export_verified_inconsistency_lean4(&ont_pat_lit, None, "string_pattern_oneof_clash")
+            .expect("string Facet::Pattern + OneOf clash must replay");
+    assert_clean_kernel_lean(&cert_pat_lit, "string_pattern_oneof_clash");
+    assert!(cert_pat_lit.contains("dfa_0_match"));
+    dumped.push_str(&cert_pat_lit);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_string_pattern_oneof_clash.string_pattern_oneof_clash\n\n",
+    );
+
+    // 7. xsd:string disjoint Facet::Pattern intersection clash ("[a-z]+" ∩ "[0-9]+" = ∅).
+    let mut ont_pat_disj = Ontology::new();
+    let tok_dp = ont_pat_disj
+        .interner_mut()
+        .intern_data_property("http://ex.org/token");
+    let t1 = ont_pat_disj
+        .interner_mut()
+        .intern_individual("http://ex.org/t1");
+    let alpha_only = DataRange::Restriction {
+        base: Datatype::String,
+        facets: vec![(Facet::Pattern, Literal::typed("[a-z]+", Datatype::String))],
+    };
+    let digit_only = DataRange::Restriction {
+        base: Datatype::String,
+        facets: vec![(Facet::Pattern, Literal::typed("[0-9]+", Datatype::String))],
+    };
+    ont_pat_disj.add_axiom(Axiom::ClassAssertion(
+        Concept::DataSomeValuesFrom(tok_dp, alpha_only),
+        t1,
+    ));
+    ont_pat_disj.add_axiom(Axiom::DataPropertyRange(tok_dp, digit_only));
+    let cert_pat_disj =
+        export_verified_inconsistency_lean4(&ont_pat_disj, None, "string_pattern_disjoint_clash")
+            .expect("disjoint string regex intersection must replay");
+    assert_clean_kernel_lean(&cert_pat_disj, "string_pattern_disjoint_clash");
+    assert!(cert_pat_disj.contains("prod_disjoint_"));
+    dumped.push_str(&cert_pat_disj);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_string_pattern_disjoint_clash.string_pattern_disjoint_clash\n\n",
+    );
+
+    // 8. xsd:string bounded Facet::Pattern + minLength clash ("[a-z]{1,3}" ∧ minLength 4).
+    let mut ont_pat_len = Ontology::new();
+    let tag_dp = ont_pat_len
+        .interner_mut()
+        .intern_data_property("http://ex.org/tag");
+    let g1 = ont_pat_len
+        .interner_mut()
+        .intern_individual("http://ex.org/g1");
+    let short_pat = DataRange::Restriction {
+        base: Datatype::String,
+        facets: vec![(
+            Facet::Pattern,
+            Literal::typed("[a-z]{1,3}", Datatype::String),
+        )],
+    };
+    let min4 = DataRange::Restriction {
+        base: Datatype::String,
+        facets: vec![(
+            Facet::MinLength,
+            Literal::typed("4", Datatype::NonNegativeInteger),
+        )],
+    };
+    ont_pat_len.add_axiom(Axiom::ClassAssertion(
+        Concept::DataSomeValuesFrom(tag_dp, short_pat),
+        g1,
+    ));
+    ont_pat_len.add_axiom(Axiom::DataPropertyRange(tag_dp, min4));
+    let cert_pat_len =
+        export_verified_inconsistency_lean4(&ont_pat_len, None, "string_pattern_minlen_clash")
+            .expect("bounded regex + minLength clash must replay");
+    assert_clean_kernel_lean(&cert_pat_len, "string_pattern_minlen_clash");
+    assert!(cert_pat_len.contains("_len_bound"));
+    dumped.push_str(&cert_pat_len);
+    dumped.push_str(
+        "\n#print axioms SroiqKernel_string_pattern_minlen_clash.string_pattern_minlen_clash\n",
+    );
+
+    if let Ok(path) = std::env::var("SROIQ_DUMP_TRACK7_LEAN_CERTS") {
+        std::fs::write(path, dumped).expect("write dumped Track 7 Lean 4 certificates");
+    }
+}

@@ -401,3 +401,269 @@ theorem func_data_string_clash
   have hdeq_0 : "alpha" = "beta" := (ax_0) ind_e1_0 "alpha" "beta" (ax_1) (ax_2)
   exact absurd (hdeq_0) (by decide)
 end SroiqKernel_func_data_string_clash
+
+-- Track 7B verbatim kernel-replayed certificates (arbitrary-k List.Nodup, DateTime, IEEE Double, & Regex DFA)
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_at_most_10_list_nodup
+theorem at_most_10_list_nodup
+    (Dom : Type)
+    (C_Part_0 : Dom → Prop)
+    (C_Overloaded_1 : Dom → Prop)
+    (R_hasPart_0 : Dom → Dom → Prop)
+    (ind_dev1_0 : Dom)
+    (ax_0 : (C_Overloaded_1 ind_dev1_0))
+    (ax_1 : ∀ x : Dom, (C_Overloaded_1 x) → (∃ ws0 : List Dom, ws0.length = 11 ∧ ws0.Nodup ∧ (∀ y0 ∈ ws0, (R_hasPart_0 x y0) ∧ (C_Part_0 y0))))
+    (ax_2 : ∀ x : Dom, (C_Overloaded_1 x) → (∀ ws0 : List Dom, ws0.Nodup → (∀ y0 ∈ ws0, (R_hasPart_0 x y0) ∧ (C_Part_0 y0)) → ws0.length ≤ 10))
+    : False := by
+  have h_0 := (ax_1) ind_dev1_0 (ax_0)
+  have h_1 := (ax_2) ind_dev1_0 (ax_0)
+  rcases h_0 with ⟨ws, hlen, hnd, hmem⟩; have hle := h_1 ws hnd hmem; omega
+end SroiqKernel_at_most_10_list_nodup
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_at_most_8_lifted_nodup
+theorem at_most_8_lifted_nodup
+    (Dom : Type)
+    (C_Core_0 : Dom → Prop)
+    (C_Unit_1 : Dom → Prop)
+    (R_hasCore_0 : Dom → Dom → Prop)
+    (R_hasUnit_1 : Dom → Dom → Prop)
+    (ind_node1_0 : Dom)
+    (ax_0 : ∀ x y : Dom, (R_hasCore_0 x y) → (R_hasUnit_1 x y))
+    (ax_1 : ∀ x : Dom, (C_Core_0 x) → (C_Unit_1 x))
+    (ax_2 : (∃ ws0 : List Dom, ws0.length = 12 ∧ ws0.Nodup ∧ (∀ y0 ∈ ws0, (R_hasCore_0 ind_node1_0 y0) ∧ (C_Core_0 y0))))
+    (ax_3 : (∀ ws0 : List Dom, ws0.Nodup → (∀ y0 ∈ ws0, (R_hasUnit_1 ind_node1_0 y0) ∧ (C_Unit_1 y0)) → ws0.length ≤ 8))
+    : False := by
+  rcases ax_2 with ⟨ws, hlen, hnd, hmem⟩; have hle := ax_3 ws hnd (fun y hy => ⟨(ax_0) ind_node1_0 y (hmem y hy).1, (ax_1) y (hmem y hy).2⟩); omega
+end SroiqKernel_at_most_8_lifted_nodup
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_at_most_7_explicit_clique
+theorem at_most_7_explicit_clique
+    (Dom : Type)
+    (C_Item_0 : Dom → Prop)
+    (R_links_0 : Dom → Dom → Prop)
+    (ind_hub_0 : Dom)
+    (ind_m0_1 : Dom)
+    (ind_m1_2 : Dom)
+    (ind_m2_3 : Dom)
+    (ind_m3_4 : Dom)
+    (ind_m4_5 : Dom)
+    (ind_m5_6 : Dom)
+    (ind_m6_7 : Dom)
+    (ind_m7_8 : Dom)
+    (ax_0 : (R_links_0 ind_hub_0 ind_m0_1))
+    (ax_1 : (C_Item_0 ind_m0_1))
+    (ax_2 : (R_links_0 ind_hub_0 ind_m1_2))
+    (ax_3 : (C_Item_0 ind_m1_2))
+    (ax_4 : (R_links_0 ind_hub_0 ind_m2_3))
+    (ax_5 : (C_Item_0 ind_m2_3))
+    (ax_6 : (R_links_0 ind_hub_0 ind_m3_4))
+    (ax_7 : (C_Item_0 ind_m3_4))
+    (ax_8 : (R_links_0 ind_hub_0 ind_m4_5))
+    (ax_9 : (C_Item_0 ind_m4_5))
+    (ax_10 : (R_links_0 ind_hub_0 ind_m5_6))
+    (ax_11 : (C_Item_0 ind_m5_6))
+    (ax_12 : (R_links_0 ind_hub_0 ind_m6_7))
+    (ax_13 : (C_Item_0 ind_m6_7))
+    (ax_14 : (R_links_0 ind_hub_0 ind_m7_8))
+    (ax_15 : (C_Item_0 ind_m7_8))
+    (ax_16 : (ind_m0_1 ≠ ind_m1_2) ∧ (ind_m0_1 ≠ ind_m2_3) ∧ (ind_m0_1 ≠ ind_m3_4) ∧ (ind_m0_1 ≠ ind_m4_5) ∧ (ind_m0_1 ≠ ind_m5_6) ∧ (ind_m0_1 ≠ ind_m6_7) ∧ (ind_m0_1 ≠ ind_m7_8) ∧ (ind_m1_2 ≠ ind_m2_3) ∧ (ind_m1_2 ≠ ind_m3_4) ∧ (ind_m1_2 ≠ ind_m4_5) ∧ (ind_m1_2 ≠ ind_m5_6) ∧ (ind_m1_2 ≠ ind_m6_7) ∧ (ind_m1_2 ≠ ind_m7_8) ∧ (ind_m2_3 ≠ ind_m3_4) ∧ (ind_m2_3 ≠ ind_m4_5) ∧ (ind_m2_3 ≠ ind_m5_6) ∧ (ind_m2_3 ≠ ind_m6_7) ∧ (ind_m2_3 ≠ ind_m7_8) ∧ (ind_m3_4 ≠ ind_m4_5) ∧ (ind_m3_4 ≠ ind_m5_6) ∧ (ind_m3_4 ≠ ind_m6_7) ∧ (ind_m3_4 ≠ ind_m7_8) ∧ (ind_m4_5 ≠ ind_m5_6) ∧ (ind_m4_5 ≠ ind_m6_7) ∧ (ind_m4_5 ≠ ind_m7_8) ∧ (ind_m5_6 ≠ ind_m6_7) ∧ (ind_m5_6 ≠ ind_m7_8) ∧ (ind_m6_7 ≠ ind_m7_8))
+    (ax_17 : (∀ ws0 : List Dom, ws0.Nodup → (∀ y0 ∈ ws0, (R_links_0 ind_hub_0 y0) ∧ (C_Item_0 y0)) → ws0.length ≤ 7))
+    : False := by
+  have hnd : ([ind_m0_1, ind_m1_2, ind_m2_3, ind_m3_4, ind_m4_5, ind_m5_6, ind_m6_7, ind_m7_8]).Nodup := List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl | rfl | rfl | rfl | rfl | rfl | rfl; exact ax_16.1; exact ax_16.2.1; exact ax_16.2.2.1; exact ax_16.2.2.2.1; exact ax_16.2.2.2.2.1; exact ax_16.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.1) (List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl | rfl | rfl | rfl | rfl | rfl; exact ax_16.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.1) (List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl | rfl | rfl | rfl | rfl; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl | rfl | rfl | rfl; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl | rfl | rfl; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl | rfl; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with rfl; exact ax_16.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2) (List.Pairwise.cons (by simp) List.Pairwise.nil))))))); have hmem : ∀ y ∈ [ind_m0_1, ind_m1_2, ind_m2_3, ind_m3_4, ind_m4_5, ind_m5_6, ind_m6_7, ind_m7_8], (R_links_0 ind_hub_0 y) ∧ (C_Item_0 y) := (by intro y hy; simp only [List.mem_cons, List.not_mem_nil, or_false] at hy; rcases hy with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl; exact ⟨ax_0, ax_1⟩; exact ⟨ax_2, ax_3⟩; exact ⟨ax_4, ax_5⟩; exact ⟨ax_6, ax_7⟩; exact ⟨ax_8, ax_9⟩; exact ⟨ax_10, ax_11⟩; exact ⟨ax_12, ax_13⟩; exact ⟨ax_14, ax_15⟩); have hle := ax_17 [ind_m0_1, ind_m1_2, ind_m2_3, ind_m3_4, ind_m4_5, ind_m5_6, ind_m6_7, ind_m7_8] hnd hmem; simp only [List.length_cons, List.length_nil] at hle; omega
+end SroiqKernel_at_most_7_explicit_clique
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_datetime_tz_omega_clash
+theorem datetime_tz_omega_clash
+    (Dom : Type)
+    (D_createdAt_0 : Dom → Int → Prop)
+    (ind_ev1_0 : Dom)
+    (ax_0 : ∀ (x : Dom) (v : Int), (D_createdAt_0 x v) → ((63947530800000000000 : Int) ≤ v))
+    (ax_1 : (D_createdAt_0 ind_ev1_0 (63947527200000000000 : Int)))
+    : False := by
+  have hdr_0 := (ax_0) ind_ev1_0 (63947527200000000000 : Int) (ax_1)
+  have hbot_1 : False := by omega
+  exact hbot_1
+end SroiqKernel_datetime_tz_omega_clash
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_double_discrete_gap_clash
+theorem double_discrete_gap_clash
+    (Dom : Type)
+    (D_score_0 : Dom → Int → Prop)
+    (ind_s1_0 : Dom)
+    (ax_0 : (∃ v0 : Int, (D_score_0 ind_s1_0 v0) ∧ (((13830554455654793216 : Int) < v0) ∧ (v0 < (13830554455654793217 : Int)))))
+    : False := by
+  rcases ax_0 with ⟨dv_0, hd_1, hdr_2⟩
+  omega
+end SroiqKernel_double_discrete_gap_clash
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_string_pattern_oneof_clash
+  -- Compiled XSD regex DFA #0 for pattern "[A-Z]{2}-[0-9]{3}"
+  private def dfa_0_step (q : Nat) (c : Char) : Nat :=
+    match q with
+    | 1 => if 65 ≤ c.toNat ∧ c.toNat ≤ 90 then 2 else 0
+    | 2 => if 65 ≤ c.toNat ∧ c.toNat ≤ 90 then 3 else 0
+    | 3 => if c.toNat = 45 then 4 else 0
+    | 4 => if 48 ≤ c.toNat ∧ c.toNat ≤ 57 then 5 else 0
+    | 5 => if 48 ≤ c.toNat ∧ c.toNat ≤ 57 then 6 else 0
+    | 6 => if 48 ≤ c.toNat ∧ c.toNat ≤ 57 then 7 else 0
+    | _ => 0
+  private def dfa_0_accept (q : Nat) : Bool :=
+    match q with
+    | 7 => true
+    | _ => false
+  private def dfa_0_run : Nat → List Char → Nat
+    | q, [] => q
+    | q, c :: cs => dfa_0_run (dfa_0_step q c) cs
+  private def dfa_0_match (s : String) : Bool := dfa_0_accept (dfa_0_run 1 s.toList)
+theorem string_pattern_oneof_clash
+    (Dom : Type)
+    (D_code_0 : Dom → String → Prop)
+    (ind_p1_0 : Dom)
+    (ax_0 : (∃ v0 : String, (D_code_0 ind_p1_0 v0) ∧ ((dfa_0_match v0 = true) ∧ ((v0 = "ab-123") ∨ (v0 = "ZZ-99")))))
+    : False := by
+  rcases ax_0 with ⟨dv_0, hd_1, hdr_2⟩
+  have hdr_3 := hdr_2.1
+  have hdr_4 := hdr_2.2
+  rcases hdr_4 with hdeq_5 | hdeq_6
+  ·
+    rw [hdeq_5] at hdr_2; exact absurd (hdr_2) (by decide)
+  ·
+    rw [hdeq_6] at hdr_2; exact absurd (hdr_2) (by decide)
+end SroiqKernel_string_pattern_oneof_clash
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_string_pattern_disjoint_clash
+  -- Compiled XSD regex DFA #0 for pattern "[a-z]+"
+  private def dfa_0_step (q : Nat) (c : Char) : Nat :=
+    match q with
+    | 1 => if 97 ≤ c.toNat ∧ c.toNat ≤ 122 then 2 else 0
+    | 2 => if 97 ≤ c.toNat ∧ c.toNat ≤ 122 then 2 else 0
+    | _ => 0
+  private def dfa_0_accept (q : Nat) : Bool :=
+    match q with
+    | 2 => true
+    | _ => false
+  private def dfa_0_run : Nat → List Char → Nat
+    | q, [] => q
+    | q, c :: cs => dfa_0_run (dfa_0_step q c) cs
+  private def dfa_0_match (s : String) : Bool := dfa_0_accept (dfa_0_run 1 s.toList)
+  -- Compiled XSD regex DFA #1 for pattern "[0-9]+"
+  private def dfa_1_step (q : Nat) (c : Char) : Nat :=
+    match q with
+    | 1 => if 48 ≤ c.toNat ∧ c.toNat ≤ 57 then 2 else 0
+    | 2 => if 48 ≤ c.toNat ∧ c.toNat ≤ 57 then 2 else 0
+    | _ => 0
+  private def dfa_1_accept (q : Nat) : Bool :=
+    match q with
+    | 2 => true
+    | _ => false
+  private def dfa_1_run : Nat → List Char → Nat
+    | q, [] => q
+    | q, c :: cs => dfa_1_run (dfa_1_step q c) cs
+  private def dfa_1_match (s : String) : Bool := dfa_1_accept (dfa_1_run 1 s.toList)
+  private def prod_inv_0_1 (q1 q2 : Nat) : Bool :=
+    match q1, q2 with
+    | 1, 1 => true
+    | 0, 0 => true
+    | 0, 2 => true
+    | 2, 0 => true
+    | _, _ => false
+  private theorem prod_step_0_1 (q1 q2 : Nat) (c : Char) (h : prod_inv_0_1 q1 q2 = true) : prod_inv_0_1 (dfa_0_step q1 c) (dfa_1_step q2 c) = true := by
+    unfold prod_inv_0_1 at h
+    split at h
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; decide
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · cases h
+  private theorem prod_run_0_1 : ∀ (cs : List Char) (q1 q2 : Nat), prod_inv_0_1 q1 q2 = true → prod_inv_0_1 (dfa_0_run q1 cs) (dfa_1_run q2 cs) = true
+    | [], _, _, h => h
+    | c :: cs, q1, q2, h => prod_run_0_1 cs _ _ (prod_step_0_1 q1 q2 c h)
+  private theorem prod_disjoint_0_1 (q1 q2 : Nat) (h : prod_inv_0_1 q1 q2 = true) (ha1 : dfa_0_accept q1 = true) (ha2 : dfa_1_accept q2 = true) : False := by
+    unfold prod_inv_0_1 at h
+    split at h
+    · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+    · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+    · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+    · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+    · cases h
+theorem string_pattern_disjoint_clash
+    (Dom : Type)
+    (D_token_0 : Dom → String → Prop)
+    (ind_t1_0 : Dom)
+    (ax_0 : (∃ v0 : String, (D_token_0 ind_t1_0 v0) ∧ (dfa_0_match v0 = true)))
+    (ax_1 : ∀ (x : Dom) (v : String), (D_token_0 x v) → (dfa_1_match v = true))
+    : False := by
+  rcases ax_0 with ⟨dv_0, hd_1, hdr_2⟩
+  have hdr_3 := (ax_1) ind_t1_0 dv_0 (hd_1)
+  exact prod_disjoint_0_1 _ _ (prod_run_0_1 (dv_0).toList 1 1 rfl) (hdr_2) (hdr_3)
+end SroiqKernel_string_pattern_disjoint_clash
+
+
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_string_pattern_minlen_clash
+  -- Compiled XSD regex DFA #0 for pattern "[a-z]{1,3}"
+  private def dfa_0_step (q : Nat) (c : Char) : Nat :=
+    match q with
+    | 1 => if 97 ≤ c.toNat ∧ c.toNat ≤ 122 then 2 else 0
+    | 2 => if 97 ≤ c.toNat ∧ c.toNat ≤ 122 then 3 else 0
+    | 3 => if 97 ≤ c.toNat ∧ c.toNat ≤ 122 then 4 else 0
+    | _ => 0
+  private def dfa_0_accept (q : Nat) : Bool :=
+    match q with
+    | 2 => true
+    | 3 => true
+    | 4 => true
+    | _ => false
+  private def dfa_0_run : Nat → List Char → Nat
+    | q, [] => q
+    | q, c :: cs => dfa_0_run (dfa_0_step q c) cs
+  private def dfa_0_match (s : String) : Bool := dfa_0_accept (dfa_0_run 1 s.toList)
+  private def dfa_0_max_rem (q : Nat) : Int :=
+    match q with
+    | 1 => 3
+    | 2 => 2
+    | 3 => 1
+    | 4 => 0
+    | _ => -1
+  private theorem dfa_0_len_bound : ∀ (cs : List Char) (q : Nat), dfa_0_accept (dfa_0_run q cs) = true → (cs.length : Int) ≤ dfa_0_max_rem q
+    | [], q, ha => by
+      unfold dfa_0_run dfa_0_accept at ha
+      split at ha
+      · decide
+      · decide
+      · decide
+      · cases ha
+    | c :: cs, q, ha => by
+      have ih := dfa_0_len_bound cs (dfa_0_step q c) ha
+      have hstep : dfa_0_max_rem (dfa_0_step q c) + 1 ≤ dfa_0_max_rem q ∨ dfa_0_max_rem (dfa_0_step q c) < 0 := by
+        match q with
+        | 0 => simp only [dfa_0_step, dfa_0_max_rem]; omega
+        | 1 => simp only [dfa_0_step]; (repeat (split <;> try (simp only [dfa_0_max_rem]; omega))); try (simp only [dfa_0_max_rem]; omega)
+        | 2 => simp only [dfa_0_step]; (repeat (split <;> try (simp only [dfa_0_max_rem]; omega))); try (simp only [dfa_0_max_rem]; omega)
+        | 3 => simp only [dfa_0_step]; (repeat (split <;> try (simp only [dfa_0_max_rem]; omega))); try (simp only [dfa_0_max_rem]; omega)
+        | 4 => simp only [dfa_0_step, dfa_0_max_rem]; omega
+        | _ + 5 => right; simp [dfa_0_step, dfa_0_max_rem]
+      simp only [List.length_cons]; omega
+theorem string_pattern_minlen_clash
+    (Dom : Type)
+    (D_tag_0 : Dom → String → Prop)
+    (ind_g1_0 : Dom)
+    (ax_0 : (∃ v0 : String, (D_tag_0 ind_g1_0 v0) ∧ (dfa_0_match v0 = true)))
+    (ax_1 : ∀ (x : Dom) (v : String), (D_tag_0 x v) → ((4 : Nat) ≤ (v).length))
+    : False := by
+  rcases ax_0 with ⟨dv_0, hd_1, hdr_2⟩
+  have hdr_3 := (ax_1) ind_g1_0 dv_0 (hd_1)
+  have h_len : ((dv_0).toList.length : Int) ≤ (3 : Int) := dfa_0_len_bound (dv_0).toList 1 (hdr_2); have h_eq : (dv_0).toList.length = (dv_0).length := String.length_toList; have _ := hdr_3; omega
+end SroiqKernel_string_pattern_minlen_clash

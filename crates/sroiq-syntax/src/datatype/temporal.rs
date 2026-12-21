@@ -395,6 +395,30 @@ fn bounded_coordinate_parts(
     Ok((coefficient, scale))
 }
 
+/// Parse a timezone-qualified `xsd:dateTime` or `xsd:dateTimeStamp` literal
+/// into an exact UTC timeline coordinate in integer nanoseconds
+/// (`coordinate * 10^9`).
+///
+/// Fails closed (`None`) if the literal has no timezone offset (since mixing
+/// zoned and unzoned `xsd:dateTime` is only partially ordered in OWL 2 §4.7),
+/// has more than 9 fractional second digits, or overflows `i128`.
+#[must_use]
+pub fn parse_zoned_datetime_nanos(lexical: &str) -> Option<i128> {
+    let val = TemporalValue::parse(lexical, true).ok()?;
+    let coord = val.coordinate().normalized();
+    let (coeff, scale) = coord.into_bigint_and_exponent();
+    // value = coeff * 10^(-scale), so nanos = coeff * 10^(9 - scale).
+    if scale > 9 {
+        return None;
+    }
+    let exp = u32::try_from(9i64.checked_sub(scale)?).ok()?;
+    if exp > 30 {
+        return None;
+    }
+    let factor = BigInt::from(10u8).pow(exp);
+    (coeff * factor).to_i128()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

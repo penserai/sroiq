@@ -29,7 +29,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use sroiq_syntax::datatype::{DataRange, Datatype, Facet, Literal};
+use sroiq_syntax::datatype::{
+    CompiledPatternDfa, DataRange, Datatype, Facet, Literal, compile_xsd_pattern_dfa,
+    parse_ieee_order_rank, parse_zoned_datetime_nanos,
+};
 use sroiq_syntax::{
     Axiom, AxiomId, Concept, ConceptName, DataPropertyName, FxMap, FxSet, IndividualName, Interner,
     Ontology, Role, SubRoleExpression,
@@ -40,7 +43,14 @@ use crate::explanation::Proof;
 const MAX_BRANCH_DEPTH: usize = 10;
 const MAX_PROOF_STEPS: usize = 320;
 const MAX_WITNESS_NODES: usize = 24;
-const MAX_EXPORTED_CARDINALITY: u32 = 6;
+/// Qualified cardinalities `k <= 6` use pairwise equality expansion (supporting
+/// `AtMost(k)` forced-merge `Eq.subst` branching); `k > 6` use exact
+/// `List.Nodup` witness-list encoding with O(1) proof size for arbitrary `k`.
+const MAX_PAIRWISE_CARDINALITY: u32 = 6;
+/// Maximum DFA states for compiled `xsd:string` `Facet::Pattern` kernel replay.
+const MAX_PATTERN_DFA_STATES: usize = 24;
+/// Maximum reachable product-DFA states for disjoint-regex invariant proofs.
+const MAX_PATTERN_PRODUCT_STATES: usize = 64;
 
 /// Sanitize an IRI fragment into a deterministic Lean 4 identifier.
 fn sanitize_ident(prefix: &str, raw: &str, id: u32) -> String {
@@ -90,18 +100,57 @@ enum DataSort {
     Decimal,
     /// `xsd:boolean` (`Bool`, discharged by `cases`/`simp_all`/`decide`).
     Bool,
-    /// `xsd:string` (`String`, length facets via `omega` + `OneOf`/equality via `decide`).
+    /// `xsd:string` (`String`, length facets via `omega`, `OneOf`/equality via `decide`,
+    /// `Facet::Pattern` via inline computable DFAs + product/length invariants).
     String,
+    /// Zoned `xsd:dateTime` / `xsd:dateTimeStamp` (exact UTC epoch nanoseconds as `Int`, `omega`).
+    DateTime,
+    /// IEEE 754 `xsd:float` (gap-free order-preserving integer rank as `Int`, `omega`).
+    Float,
+    /// IEEE 754 `xsd:double` (gap-free order-preserving integer rank as `Int`, `omega`).
+    Double,
 }
 
 impl DataSort {
     fn lean_type(self) -> &'static str {
         match self {
-            Self::Int => "Int",
+            Self::Int | Self::DateTime | Self::Float | Self::Double => "Int",
             Self::Decimal => "Rat",
             Self::Bool => "Bool",
             Self::String => "String",
         }
+    }
+
+    fn is_int_backed(self) -> bool {
+        matches!(self, Self::Int | Self::DateTime | Self::Float | Self::Double)
+    }
+}
+
+/// Deterministic registry of compiled XSD regex DFAs referenced by a certificate.
+#[derive(Clone, Debug, Default)]
+struct PatternRegistry {
+    index: BTreeMap<String, usize>,
+    dfas: Vec<(String, CompiledPatternDfa)>,
+}
+
+impl PatternRegistry {
+    fn intern(&mut self, pattern: &str) -> Option<usize> {
+        if let Some(&id) = self.index.get(pattern) {
+            return Some(id);
+        }
+        let dfa = compile_xsd_pattern_dfa(pattern, MAX_PATTERN_DFA_STATES)?;
+        let id = self.dfas.len();
+        self.index.insert(pattern.to_owned(), id);
+        self.dfas.push((pattern.to_owned(), dfa));
+        Some(id)
+    }
+
+    fn get_id(&self, pattern: &str) -> Option<usize> {
+        self.index.get(pattern).copied()
+    }
+
+    fn dfa(&self, id: usize) -> Option<&CompiledPatternDfa> {
+        self.dfas.get(id).map(|(_, d)| d)
     }
 }
 
@@ -281,9 +330,36 @@ fn parse_string_literal(lit: &Literal) -> Option<String> {
     Some(lit.lexical.clone())
 }
 
+fn parse_datetime_literal(lit: &Literal) -> Option<i128> {
+    if !matches!(lit.datatype, Datatype::DateTime | Datatype::DateTimeStamp) || lit.lang.is_some() {
+        return None;
+    }
+    parse_zoned_datetime_nanos(&lit.lexical)
+}
+
+fn parse_ieee_literal(lit: &Literal, expected: &Datatype) -> Option<i128> {
+    if lit.datatype != *expected || lit.lang.is_some() {
+        return None;
+    }
+    parse_ieee_order_rank(expected, &lit.lexical)
+}
+
+fn parse_ordered_int_for_sort(lit: &Literal, sort: DataSort) -> Option<i128> {
+    match sort {
+        DataSort::Int => parse_int_literal(lit),
+        DataSort::DateTime => parse_datetime_literal(lit),
+        DataSort::Float => parse_ieee_literal(lit, &Datatype::Float),
+        DataSort::Double => parse_ieee_literal(lit, &Datatype::Double),
+        _ => None,
+    }
+}
+
 fn parse_literal_for_sort(lit: &Literal, sort: DataSort) -> Option<DataVal> {
     match sort {
         DataSort::Int => parse_int_literal(lit).map(DataVal::IntLit),
+        DataSort::DateTime => parse_datetime_literal(lit).map(DataVal::IntLit),
+        DataSort::Float => parse_ieee_literal(lit, &Datatype::Float).map(DataVal::IntLit),
+        DataSort::Double => parse_ieee_literal(lit, &Datatype::Double).map(DataVal::IntLit),
         DataSort::Decimal => parse_decimal_rat(lit).map(DataVal::RatLit),
         DataSort::Bool => parse_bool_literal(lit).map(DataVal::BoolLit),
         DataSort::String => parse_string_literal(lit).map(DataVal::StringLit),
@@ -317,6 +393,9 @@ fn datatype_sort(dt: &Datatype) -> Option<DataSort> {
             Datatype::Decimal => Some(DataSort::Decimal),
             Datatype::Boolean => Some(DataSort::Bool),
             Datatype::String => Some(DataSort::String),
+            Datatype::DateTime | Datatype::DateTimeStamp => Some(DataSort::DateTime),
+            Datatype::Float => Some(DataSort::Float),
+            Datatype::Double => Some(DataSort::Double),
             _ => None,
         }
     }
@@ -341,13 +420,16 @@ fn infer_literal_sort(lit: &Literal) -> Option<DataSort> {
 /// Infer the `DataSort` of a `DataRange`. Returns `None` if unsupported/mixed,
 /// `Some(None)` for empty sort-agnostic ranges (`OneOf([])`, `Intersection([])`, `Union([])`),
 /// and `Some(Some(sort))` when a concrete sort is implied.
-fn infer_datarange_sort(dr: &DataRange) -> Option<Option<DataSort>> {
+fn infer_datarange_sort(
+    dr: &DataRange,
+    patterns: &mut PatternRegistry,
+) -> Option<Option<DataSort>> {
     match dr {
         DataRange::Datatype(dt) => Some(Some(datatype_sort(dt)?)),
         DataRange::Restriction { base, facets } => {
             let base_sort = datatype_sort(base)?;
             match base_sort {
-                DataSort::Int => {
+                DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double => {
                     for (f, lit) in facets {
                         if !matches!(
                             f,
@@ -358,9 +440,9 @@ fn infer_datarange_sort(dr: &DataRange) -> Option<Option<DataSort>> {
                         ) {
                             return None;
                         }
-                        parse_int_literal(lit)?;
+                        parse_ordered_int_for_sort(lit, base_sort)?;
                     }
-                    Some(Some(DataSort::Int))
+                    Some(Some(base_sort))
                 }
                 DataSort::Decimal => {
                     for (f, lit) in facets {
@@ -386,10 +468,18 @@ fn infer_datarange_sort(dr: &DataRange) -> Option<Option<DataSort>> {
                 }
                 DataSort::String => {
                     for (f, lit) in facets {
-                        if !matches!(f, Facet::MinLength | Facet::MaxLength | Facet::Length) {
-                            return None;
+                        match f {
+                            Facet::MinLength | Facet::MaxLength | Facet::Length => {
+                                parse_length_facet_literal(lit)?;
+                            }
+                            Facet::Pattern => {
+                                if lit.datatype != Datatype::String || lit.lang.is_some() {
+                                    return None;
+                                }
+                                patterns.intern(&lit.lexical)?;
+                            }
+                            _ => return None,
                         }
-                        parse_length_facet_literal(lit)?;
                     }
                     Some(Some(DataSort::String))
                 }
@@ -409,7 +499,7 @@ fn infer_datarange_sort(dr: &DataRange) -> Option<Option<DataSort>> {
         DataRange::Intersection(ds) | DataRange::Union(ds) => {
             let mut acc: Option<DataSort> = None;
             for d in ds {
-                if let Some(s) = infer_datarange_sort(d)? {
+                if let Some(s) = infer_datarange_sort(d, patterns)? {
                     acc = match acc {
                         None => Some(s),
                         Some(prev) => Some(unify_data_sort(prev, s)?),
@@ -418,7 +508,7 @@ fn infer_datarange_sort(dr: &DataRange) -> Option<Option<DataSort>> {
             }
             Some(acc)
         }
-        DataRange::Complement(inner) => infer_datarange_sort(inner),
+        DataRange::Complement(inner) => infer_datarange_sort(inner, patterns),
     }
 }
 
@@ -440,24 +530,28 @@ fn record_dp_sort(
     }
 }
 
-fn infer_concept_data_sorts(c: &Concept, sorts: &mut DataSortMap) -> Option<()> {
+fn infer_concept_data_sorts(
+    c: &Concept,
+    sorts: &mut DataSortMap,
+    patterns: &mut PatternRegistry,
+) -> Option<()> {
     match c {
-        Concept::Not(inner) => infer_concept_data_sorts(inner, sorts),
+        Concept::Not(inner) => infer_concept_data_sorts(inner, sorts, patterns),
         Concept::And(ps) | Concept::Or(ps) => {
             for p in ps {
-                infer_concept_data_sorts(p, sorts)?;
+                infer_concept_data_sorts(p, sorts, patterns)?;
             }
             Some(())
         }
         Concept::Exists(_, f)
         | Concept::Forall(_, f)
         | Concept::AtLeast(_, _, f)
-        | Concept::AtMost(_, _, f) => infer_concept_data_sorts(f, sorts),
+        | Concept::AtMost(_, _, f) => infer_concept_data_sorts(f, sorts, patterns),
         Concept::DataSomeValuesFrom(dp, dr)
         | Concept::DataAllValuesFrom(dp, dr)
         | Concept::DataMinCardinality(_, dp, dr)
         | Concept::DataMaxCardinality(_, dp, dr) => {
-            if let Some(s) = infer_datarange_sort(dr)? {
+            if let Some(s) = infer_datarange_sort(dr, patterns)? {
                 record_dp_sort(sorts, *dp, s)?;
             }
             Some(())
@@ -478,26 +572,27 @@ fn infer_data_sorts(
     selected: &[(usize, &Axiom)],
     extra_concepts: &[&Concept],
     vocab: &UsedVocab,
-) -> Option<DataSortMap> {
+) -> Option<(DataSortMap, PatternRegistry)> {
     let mut sorts = DataSortMap::new();
+    let mut patterns = PatternRegistry::default();
     let mut sub_edges: Vec<(DataPropertyName, DataPropertyName)> = Vec::new();
 
     for &(_, ax) in selected {
         match ax {
             Axiom::SubClassOf(c, d) => {
-                infer_concept_data_sorts(c, &mut sorts)?;
-                infer_concept_data_sorts(d, &mut sorts)?;
+                infer_concept_data_sorts(c, &mut sorts, &mut patterns)?;
+                infer_concept_data_sorts(d, &mut sorts, &mut patterns)?;
             }
             Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
                 for c in cs {
-                    infer_concept_data_sorts(c, &mut sorts)?;
+                    infer_concept_data_sorts(c, &mut sorts, &mut patterns)?;
                 }
             }
             Axiom::ClassAssertion(c, _)
             | Axiom::ObjectPropertyDomain(_, c)
             | Axiom::ObjectPropertyRange(_, c)
             | Axiom::DataPropertyDomain(_, c) => {
-                infer_concept_data_sorts(c, &mut sorts)?;
+                infer_concept_data_sorts(c, &mut sorts, &mut patterns)?;
             }
             Axiom::DataPropertyAssertion(dp, _, lit)
             | Axiom::NegativeDataPropertyAssertion(dp, _, lit) => {
@@ -505,7 +600,7 @@ fn infer_data_sorts(
                 record_dp_sort(&mut sorts, *dp, s)?;
             }
             Axiom::DataPropertyRange(dp, dr) => {
-                if let Some(s) = infer_datarange_sort(dr)? {
+                if let Some(s) = infer_datarange_sort(dr, &mut patterns)? {
                     record_dp_sort(&mut sorts, *dp, s)?;
                 }
             }
@@ -516,7 +611,7 @@ fn infer_data_sorts(
         }
     }
     for c in extra_concepts {
-        infer_concept_data_sorts(c, &mut sorts)?;
+        infer_concept_data_sorts(c, &mut sorts, &mut patterns)?;
     }
 
     // Propagate sorts across SubDataPropertyOf so sub/super properties share a Lean type.
@@ -556,7 +651,7 @@ fn infer_data_sorts(
         sorts.entry(dp).or_insert(DataSort::Int);
     }
 
-    Some(sorts)
+    Some((sorts, patterns))
 }
 
 fn datatype_int_bounds(dt: &Datatype) -> Option<(Option<i128>, Option<i128>)> {
@@ -592,41 +687,38 @@ fn render_int_datatype_prop(dt: &Datatype, v: &str) -> Option<String> {
     }
 }
 
-fn render_datarange_prop(dr: &DataRange, v: &str, sort: DataSort) -> Option<String> {
+fn render_datarange_prop(
+    dr: &DataRange,
+    v: &str,
+    sort: DataSort,
+    patterns: &PatternRegistry,
+) -> Option<String> {
     match dr {
         DataRange::Datatype(dt) => match sort {
             DataSort::Int => render_int_datatype_prop(dt, v),
-            DataSort::Decimal => {
-                if *dt == Datatype::Decimal {
-                    Some("True".to_owned())
-                } else {
-                    None
-                }
+            DataSort::DateTime => {
+                matches!(dt, Datatype::DateTime | Datatype::DateTimeStamp)
+                    .then(|| "True".to_owned())
             }
-            DataSort::Bool => {
-                if *dt == Datatype::Boolean {
-                    Some("True".to_owned())
-                } else {
-                    None
-                }
-            }
-            DataSort::String => {
-                if *dt == Datatype::String {
-                    Some("True".to_owned())
-                } else {
-                    None
-                }
-            }
+            DataSort::Float => (*dt == Datatype::Float).then(|| "True".to_owned()),
+            DataSort::Double => (*dt == Datatype::Double).then(|| "True".to_owned()),
+            DataSort::Decimal => (*dt == Datatype::Decimal).then(|| "True".to_owned()),
+            DataSort::Bool => (*dt == Datatype::Boolean).then(|| "True".to_owned()),
+            DataSort::String => (*dt == Datatype::String).then(|| "True".to_owned()),
         },
         DataRange::Restriction { base, facets } => match sort {
-            DataSort::Int => {
+            DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double => {
                 let mut parts = Vec::new();
-                let base_prop = render_int_datatype_prop(base, v)?;
-                if base_prop != "True" {
-                    parts.push(base_prop);
+                if sort == DataSort::Int {
+                    let base_prop = render_int_datatype_prop(base, v)?;
+                    if base_prop != "True" {
+                        parts.push(base_prop);
+                    }
+                } else if datatype_sort(base) != Some(sort) {
+                    return None;
                 }
                 for (facet, lit) in facets {
-                    let n = parse_int_literal(lit)?;
+                    let n = parse_ordered_int_for_sort(lit, sort)?;
                     let lit_s = render_int_lit(n);
                     match facet {
                         Facet::MinInclusive => parts.push(format!("({lit_s} ≤ {v})")),
@@ -681,11 +773,23 @@ fn render_datarange_prop(dr: &DataRange, v: &str, sort: DataSort) -> Option<Stri
                 }
                 let mut parts = Vec::new();
                 for (facet, lit) in facets {
-                    let len = parse_length_facet_literal(lit)?;
                     match facet {
-                        Facet::MinLength => parts.push(format!("(({len} : Nat) ≤ ({v}).length)")),
-                        Facet::MaxLength => parts.push(format!("(({v}).length ≤ ({len} : Nat))")),
-                        Facet::Length => parts.push(format!("(({v}).length = ({len} : Nat))")),
+                        Facet::MinLength => {
+                            let len = parse_length_facet_literal(lit)?;
+                            parts.push(format!("(({len} : Nat) ≤ ({v}).length)"));
+                        }
+                        Facet::MaxLength => {
+                            let len = parse_length_facet_literal(lit)?;
+                            parts.push(format!("(({v}).length ≤ ({len} : Nat))"));
+                        }
+                        Facet::Length => {
+                            let len = parse_length_facet_literal(lit)?;
+                            parts.push(format!("(({v}).length = ({len} : Nat))"));
+                        }
+                        Facet::Pattern => {
+                            let id = patterns.get_id(&lit.lexical)?;
+                            parts.push(format!("(dfa_{id}_match {v} = true)"));
+                        }
                         _ => return None,
                     }
                 }
@@ -719,7 +823,7 @@ fn render_datarange_prop(dr: &DataRange, v: &str, sort: DataSort) -> Option<Stri
             }
             let mut parts = Vec::with_capacity(ds.len());
             for d in ds {
-                parts.push(render_datarange_prop(d, v, sort)?);
+                parts.push(render_datarange_prop(d, v, sort, patterns)?);
             }
             if parts.len() == 1 {
                 Some(parts.remove(0))
@@ -733,7 +837,7 @@ fn render_datarange_prop(dr: &DataRange, v: &str, sort: DataSort) -> Option<Stri
             }
             let mut parts = Vec::with_capacity(ds.len());
             for d in ds {
-                parts.push(render_datarange_prop(d, v, sort)?);
+                parts.push(render_datarange_prop(d, v, sort, patterns)?);
             }
             if parts.len() == 1 {
                 Some(parts.remove(0))
@@ -741,33 +845,51 @@ fn render_datarange_prop(dr: &DataRange, v: &str, sort: DataSort) -> Option<Stri
                 Some(format!("({})", parts.join(" ∨ ")))
             }
         }
-        DataRange::Complement(inner) => {
-            Some(format!("(¬ {})", render_datarange_prop(inner, v, sort)?))
-        }
+        DataRange::Complement(inner) => Some(format!(
+            "(¬ {})",
+            render_datarange_prop(inner, v, sort, patterns)?
+        )),
     }
 }
 
 /// Evaluate whether a `DataRange` holds for a concrete `DataVal` literal.
-fn eval_datarange(dr: &DataRange, val: &DataVal, sort: DataSort) -> Option<bool> {
+fn eval_datarange(
+    dr: &DataRange,
+    val: &DataVal,
+    sort: DataSort,
+    patterns: &PatternRegistry,
+) -> Option<bool> {
     match dr {
         DataRange::Datatype(dt) => match (sort, val) {
             (DataSort::Int, DataVal::IntLit(n)) => {
                 let (lo, hi) = datatype_int_bounds(dt)?;
                 Some(lo.is_none_or(|a| *n >= a) && hi.is_none_or(|b| *n <= b))
             }
+            (DataSort::DateTime, DataVal::IntLit(_)) => {
+                matches!(dt, Datatype::DateTime | Datatype::DateTimeStamp).then_some(true)
+            }
+            (DataSort::Float, DataVal::IntLit(_)) => (*dt == Datatype::Float).then_some(true),
+            (DataSort::Double, DataVal::IntLit(_)) => (*dt == Datatype::Double).then_some(true),
             (DataSort::Decimal, DataVal::RatLit(_)) => (*dt == Datatype::Decimal).then_some(true),
             (DataSort::Bool, DataVal::BoolLit(_)) => (*dt == Datatype::Boolean).then_some(true),
             (DataSort::String, DataVal::StringLit(_)) => (*dt == Datatype::String).then_some(true),
             _ => None,
         },
         DataRange::Restriction { base, facets } => match (sort, val) {
-            (DataSort::Int, DataVal::IntLit(n)) => {
-                let (lo, hi) = datatype_int_bounds(base)?;
-                if !(lo.is_none_or(|a| *n >= a) && hi.is_none_or(|b| *n <= b)) {
-                    return Some(false);
+            (
+                DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double,
+                DataVal::IntLit(n),
+            ) => {
+                if sort == DataSort::Int {
+                    let (lo, hi) = datatype_int_bounds(base)?;
+                    if !(lo.is_none_or(|a| *n >= a) && hi.is_none_or(|b| *n <= b)) {
+                        return Some(false);
+                    }
+                } else if datatype_sort(base) != Some(sort) {
+                    return None;
                 }
                 for (facet, lit) in facets {
-                    let b = parse_int_literal(lit)?;
+                    let b = parse_ordered_int_for_sort(lit, sort)?;
                     let ok = match facet {
                         Facet::MinInclusive => *n >= b,
                         Facet::MinExclusive => *n > b,
@@ -809,11 +931,14 @@ fn eval_datarange(dr: &DataRange, val: &DataVal, sort: DataSort) -> Option<bool>
                 }
                 let slen = s.chars().count();
                 for (facet, lit) in facets {
-                    let bound = parse_length_facet_literal(lit)?;
                     let ok = match facet {
-                        Facet::MinLength => slen >= bound,
-                        Facet::MaxLength => slen <= bound,
-                        Facet::Length => slen == bound,
+                        Facet::MinLength => slen >= parse_length_facet_literal(lit)?,
+                        Facet::MaxLength => slen <= parse_length_facet_literal(lit)?,
+                        Facet::Length => slen == parse_length_facet_literal(lit)?,
+                        Facet::Pattern => {
+                            let id = patterns.get_id(&lit.lexical)?;
+                            patterns.dfa(id)?.is_match(s)
+                        }
                         _ => return None,
                     };
                     if !ok {
@@ -835,7 +960,7 @@ fn eval_datarange(dr: &DataRange, val: &DataVal, sort: DataSort) -> Option<bool>
         }
         DataRange::Intersection(ds) => {
             for d in ds {
-                if !eval_datarange(d, val, sort)? {
+                if !eval_datarange(d, val, sort, patterns)? {
                     return Some(false);
                 }
             }
@@ -843,19 +968,25 @@ fn eval_datarange(dr: &DataRange, val: &DataVal, sort: DataSort) -> Option<bool>
         }
         DataRange::Union(ds) => {
             for d in ds {
-                if eval_datarange(d, val, sort)? {
+                if eval_datarange(d, val, sort, patterns)? {
                     return Some(true);
                 }
             }
             Some(false)
         }
-        DataRange::Complement(inner) => Some(!eval_datarange(inner, val, sort)?),
+        DataRange::Complement(inner) => Some(!eval_datarange(inner, val, sort, patterns)?),
     }
 }
 
-/// Conservative check whether a conjunction of integer `DataRange`s over a
-/// variable `v` is provably unsatisfiable by linear integer arithmetic (`omega`).
-fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
+/// Conservative check whether a conjunction of `Int`-backed `DataRange`s
+/// (`xsd:integer`, zoned `xsd:dateTime`/`xsd:dateTimeStamp`, or IEEE 754
+/// `xsd:float`/`xsd:double` order-rank) over a variable `v` is provably
+/// unsatisfiable by linear integer arithmetic (`omega`).
+fn ordered_int_ranges_unsat(
+    ranges: &[DataRange],
+    sort: DataSort,
+    patterns: &PatternRegistry,
+) -> bool {
     let mut lo: Option<i128> = None;
     let mut hi: Option<i128> = None;
     let mut one_of_sets: Vec<BTreeSet<i128>> = Vec::new();
@@ -863,6 +994,7 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
 
     fn collect(
         dr: &DataRange,
+        sort: DataSort,
         lo: &mut Option<i128>,
         hi: &mut Option<i128>,
         one_of_sets: &mut Vec<BTreeSet<i128>>,
@@ -870,7 +1002,9 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
     ) {
         match dr {
             DataRange::Datatype(dt) => {
-                if let Some((a, b)) = datatype_int_bounds(dt) {
+                if sort == DataSort::Int
+                    && let Some((a, b)) = datatype_int_bounds(dt)
+                {
                     if let Some(a) = a {
                         *lo = Some(lo.map_or(a, |cur| cur.max(a)));
                     }
@@ -882,13 +1016,14 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
             DataRange::Restriction { base, facets } => {
                 collect(
                     &DataRange::Datatype(base.clone()),
+                    sort,
                     lo,
                     hi,
                     one_of_sets,
                     excluded,
                 );
                 for (facet, lit) in facets {
-                    if let Some(n) = parse_int_literal(lit) {
+                    if let Some(n) = parse_ordered_int_for_sort(lit, sort) {
                         match facet {
                             Facet::MinInclusive => *lo = Some(lo.map_or(n, |c| c.max(n))),
                             Facet::MinExclusive => {
@@ -910,7 +1045,7 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
             DataRange::OneOf(lits) => {
                 let mut set = BTreeSet::new();
                 for l in lits {
-                    if let Some(n) = parse_int_literal(l) {
+                    if let Some(n) = parse_ordered_int_for_sort(l, sort) {
                         set.insert(n);
                     } else {
                         return;
@@ -920,13 +1055,13 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
             }
             DataRange::Intersection(ds) => {
                 for d in ds {
-                    collect(d, lo, hi, one_of_sets, excluded);
+                    collect(d, sort, lo, hi, one_of_sets, excluded);
                 }
             }
             DataRange::Complement(inner) => {
                 if let DataRange::OneOf(lits) = inner.as_ref() {
                     for l in lits {
-                        if let Some(n) = parse_int_literal(l) {
+                        if let Some(n) = parse_ordered_int_for_sort(l, sort) {
                             excluded.insert(n);
                         }
                     }
@@ -937,21 +1072,21 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
     }
 
     for dr in ranges {
-        collect(dr, &mut lo, &mut hi, &mut one_of_sets, &mut excluded);
+        collect(dr, sort, &mut lo, &mut hi, &mut one_of_sets, &mut excluded);
     }
 
     if let (Some(a), Some(b)) = (lo, hi) {
         if a > b {
             return true;
         }
-        // Small closed interval where every integer is excluded.
+        // Small closed interval where every discrete point is excluded.
         if b.saturating_sub(a) <= 64 {
             let mut any_sat = false;
             for v in a..=b {
                 if !excluded.contains(&v)
-                    && ranges
-                        .iter()
-                        .all(|dr| eval_datarange(dr, &DataVal::IntLit(v), DataSort::Int) == Some(true))
+                    && ranges.iter().all(|dr| {
+                        eval_datarange(dr, &DataVal::IntLit(v), sort, patterns) == Some(true)
+                    })
                 {
                     any_sat = true;
                     break;
@@ -970,9 +1105,9 @@ fn int_ranges_unsat(ranges: &[DataRange]) -> bool {
         }
         candidates.retain(|v| {
             !excluded.contains(v)
-                && ranges
-                    .iter()
-                    .all(|dr| eval_datarange(dr, &DataVal::IntLit(*v), DataSort::Int) == Some(true))
+                && ranges.iter().all(|dr| {
+                    eval_datarange(dr, &DataVal::IntLit(*v), sort, patterns) == Some(true)
+                })
         });
         if candidates.is_empty() {
             return true;
@@ -1065,16 +1200,380 @@ fn find_decimal_bound_clash(bounds: &[(DataRange, String)]) -> Option<String> {
 /// Find a direct zero-`sorry`, zero-axiom Lean 4 refutation for an unsatisfiable
 /// conjunction of `xsd:boolean` bounds on `var` by identifying the exact bound
 /// violated at `false` and at `true`.
-fn find_bool_bound_clash(var: &str, bounds: &[(DataRange, String)]) -> Option<String> {
-    let (_, h_false) = bounds
-        .iter()
-        .find(|(dr, _)| eval_datarange(dr, &DataVal::BoolLit(false), DataSort::Bool) == Some(false))?;
-    let (_, h_true) = bounds
-        .iter()
-        .find(|(dr, _)| eval_datarange(dr, &DataVal::BoolLit(true), DataSort::Bool) == Some(false))?;
+fn find_bool_bound_clash(
+    var: &str,
+    bounds: &[(DataRange, String)],
+    patterns: &PatternRegistry,
+) -> Option<String> {
+    let (_, h_false) = bounds.iter().find(|(dr, _)| {
+        eval_datarange(dr, &DataVal::BoolLit(false), DataSort::Bool, patterns) == Some(false)
+    })?;
+    let (_, h_true) = bounds.iter().find(|(dr, _)| {
+        eval_datarange(dr, &DataVal::BoolLit(true), DataSort::Bool, patterns) == Some(false)
+    })?;
     Some(format!(
         "cases {var} with | false => exact absurd ({h_false}) (by decide) | true => exact absurd ({h_true}) (by decide)"
     ))
+}
+
+/// Emit pure, total Lean 4 Core (`Init`) definitions for each compiled XSD regex DFA.
+fn emit_pattern_dfa_defs(patterns: &PatternRegistry, out: &mut String) {
+    for (id, (raw_pat, dfa)) in patterns.dfas.iter().enumerate() {
+        let _ = writeln!(out, "  -- Compiled XSD regex DFA #{id} for pattern {raw_pat:?}");
+        let _ = writeln!(out, "  private def dfa_{id}_step (q : Nat) (c : Char) : Nat :=");
+        let _ = writeln!(out, "    match q with");
+        for (q, edges) in dfa.transitions.iter().enumerate() {
+            if edges.is_empty() {
+                continue;
+            }
+            let mut expr = "0".to_owned();
+            for &(lo, hi, next) in edges.iter().rev() {
+                if lo == hi {
+                    expr = format!("if c.toNat = {lo} then {next} else {expr}");
+                } else {
+                    expr = format!("if {lo} ≤ c.toNat ∧ c.toNat ≤ {hi} then {next} else {expr}");
+                }
+            }
+            let _ = writeln!(out, "    | {q} => {expr}");
+        }
+        let _ = writeln!(out, "    | _ => 0");
+        let _ = writeln!(out, "  private def dfa_{id}_accept (q : Nat) : Bool :=");
+        let _ = writeln!(out, "    match q with");
+        for (q, &acc) in dfa.accept.iter().enumerate() {
+            if acc {
+                let _ = writeln!(out, "    | {q} => true");
+            }
+        }
+        let _ = writeln!(out, "    | _ => false");
+        let _ = writeln!(out, "  private def dfa_{id}_run : Nat → List Char → Nat");
+        let _ = writeln!(out, "    | q, [] => q");
+        let _ = writeln!(out, "    | q, c :: cs => dfa_{id}_run (dfa_{id}_step q c) cs");
+        let _ = writeln!(
+            out,
+            "  private def dfa_{id}_match (s : String) : Bool := dfa_{id}_accept (dfa_{id}_run {} s.toList)",
+            dfa.start
+        );
+    }
+}
+
+type StringPatternAndLengthBounds = (Vec<(usize, String)>, Vec<(usize, String)>);
+
+/// Collect `(dfa_id, hyp_expr)` pairs and `(min_length, hyp_expr)` bounds from string `DataRange`s.
+fn collect_string_pattern_and_length_bounds(
+    bounds: &[(DataRange, String)],
+    patterns: &PatternRegistry,
+) -> StringPatternAndLengthBounds {
+    let mut pats = Vec::new();
+    let mut min_lens = Vec::new();
+    fn visit(
+        dr: &DataRange,
+        expr: &str,
+        patterns: &PatternRegistry,
+        pats: &mut Vec<(usize, String)>,
+        min_lens: &mut Vec<(usize, String)>,
+    ) {
+        match dr {
+            DataRange::Restriction { base, facets } if *base == Datatype::String => {
+                let total = facets.len();
+                for (idx, (facet, lit)) in facets.iter().enumerate() {
+                    let proj = conj_proj(expr, idx, total);
+                    match facet {
+                        Facet::Pattern => {
+                            if let Some(id) = patterns.get_id(&lit.lexical) {
+                                pats.push((id, proj));
+                            }
+                        }
+                        Facet::MinLength | Facet::Length => {
+                            if let Some(n) = parse_length_facet_literal(lit) {
+                                min_lens.push((n, proj));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            DataRange::Intersection(ds) => {
+                let total = ds.len();
+                for (idx, d) in ds.iter().enumerate() {
+                    visit(d, &conj_proj(expr, idx, total), patterns, pats, min_lens);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (dr, h) in bounds {
+        visit(dr, h, patterns, &mut pats, &mut min_lens);
+    }
+    (pats, min_lens)
+}
+
+/// If `L(dfa_i) ∩ L(dfa_j) = ∅`, return the reachable product state set (bounded
+/// by `MAX_PATTERN_PRODUCT_STATES`) certifying disjointness.
+fn compute_disjoint_product_invariant(
+    dfa_i: &CompiledPatternDfa,
+    dfa_j: &CompiledPatternDfa,
+) -> Option<Vec<(usize, usize)>> {
+    let mut reachable: Vec<(usize, usize)> = Vec::new();
+    let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let init = (dfa_i.start, dfa_j.start);
+    seen.insert(init);
+    reachable.push(init);
+
+    let mut cursor = 0usize;
+    while cursor < reachable.len() {
+        let (q1, q2) = reachable[cursor];
+        cursor += 1;
+        if dfa_i.accept[q1] && dfa_j.accept[q2] {
+            return None;
+        }
+        let mut bounds = vec![0u32, 0x11_0000];
+        for &(lo, hi, _) in &dfa_i.transitions[q1] {
+            bounds.push(lo);
+            bounds.push(hi.saturating_add(1));
+        }
+        for &(lo, hi, _) in &dfa_j.transitions[q2] {
+            bounds.push(lo);
+            bounds.push(hi.saturating_add(1));
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        for win in bounds.windows(2) {
+            if win[0] >= win[1] {
+                continue;
+            }
+            let next = (dfa_i.step(q1, win[0]), dfa_j.step(q2, win[0]));
+            if seen.insert(next) {
+                if reachable.len() >= MAX_PATTERN_PRODUCT_STATES {
+                    return None;
+                }
+                reachable.push(next);
+            }
+        }
+    }
+    Some(reachable)
+}
+
+/// Compute exact maximum remaining accepting length for every state in `dfa`
+/// (`-1` for dead states that cannot reach any accepting state). Returns `None`
+/// if any accepting-reaching state participates in a cycle (unbounded length).
+fn compute_dfa_max_rem(dfa: &CompiledPatternDfa) -> Option<Vec<i64>> {
+    let n = dfa.num_states;
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (q, edges) in dfa.transitions.iter().enumerate() {
+        for &(_, _, next) in edges {
+            if next != dfa.sink {
+                adj[q].insert(next);
+            }
+        }
+    }
+    // Reverse reachability from accepting states.
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (q, nexts) in adj.iter().enumerate() {
+        for &nxt in nexts {
+            rev[nxt].push(q);
+        }
+    }
+    let mut can_accept = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&q| dfa.accept[q]).collect();
+    for &q in &stack {
+        can_accept[q] = true;
+    }
+    while let Some(u) = stack.pop() {
+        for &p in &rev[u] {
+            if !can_accept[p] {
+                can_accept[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    // DFS with 3-color cycle detection on live accepting-reaching subgraph.
+    let mut color = vec![0u8; n];
+    let mut memo = vec![-1i64; n];
+    fn dfs(
+        u: usize,
+        adj: &[BTreeSet<usize>],
+        can_accept: &[bool],
+        accept: &[bool],
+        color: &mut [u8],
+        memo: &mut [i64],
+    ) -> Option<i64> {
+        if !can_accept[u] {
+            return Some(-1);
+        }
+        if color[u] == 1 {
+            return None; // Cycle on live accepting subgraph -> unbounded length.
+        }
+        if color[u] == 2 {
+            return Some(memo[u]);
+        }
+        color[u] = 1;
+        let mut best = if accept[u] { 0i64 } else { -1i64 };
+        for &v in &adj[u] {
+            if can_accept[v] {
+                let sub = dfs(v, adj, can_accept, accept, color, memo)?;
+                best = best.max(sub + 1);
+            }
+        }
+        color[u] = 2;
+        memo[u] = best;
+        Some(best)
+    }
+    for q in 0..n {
+        if can_accept[q] {
+            dfs(q, &adj, &can_accept, &dfa.accept, &mut color, &mut memo)?;
+        }
+    }
+    Some(memo)
+}
+
+/// Build a zero-`sorry`, zero-axiom Lean 4 refutation closing a `Facet::Pattern`
+/// clash on string variable `var` (either disjoint regex intersection
+/// `L(P_i) ∩ L(P_j) = ∅` or finite-length regex exceeding `minLength`/`length`).
+/// Returns `(helper_decls, closer_tactic_line)`.
+fn find_string_pattern_clash(
+    var: &str,
+    bounds: &[(DataRange, String)],
+    patterns: &PatternRegistry,
+) -> Option<(String, String)> {
+    let (pats, min_lens) = collect_string_pattern_and_length_bounds(bounds, patterns);
+
+    // 1. Disjoint regex intersection `P_i ∩ P_j = ∅`.
+    for a in 0..pats.len() {
+        for b in (a + 1)..pats.len() {
+            let (i, ref hi) = pats[a];
+            let (j, ref hj) = pats[b];
+            if i == j {
+                continue;
+            }
+            let dfa_i = patterns.dfa(i)?;
+            let dfa_j = patterns.dfa(j)?;
+            if let Some(reachable) = compute_disjoint_product_invariant(dfa_i, dfa_j) {
+                let mut helper = String::new();
+                let _ = writeln!(helper, "  private def prod_inv_{i}_{j} (q1 q2 : Nat) : Bool :=");
+                let _ = writeln!(helper, "    match q1, q2 with");
+                for &(r1, r2) in &reachable {
+                    let _ = writeln!(helper, "    | {r1}, {r2} => true");
+                }
+                let _ = writeln!(helper, "    | _, _ => false");
+                let _ = writeln!(
+                    helper,
+                    "  private theorem prod_step_{i}_{j} (q1 q2 : Nat) (c : Char) (h : prod_inv_{i}_{j} q1 q2 = true) : prod_inv_{i}_{j} (dfa_{i}_step q1 c) (dfa_{j}_step q2 c) = true := by"
+                );
+                let _ = writeln!(helper, "    unfold prod_inv_{i}_{j} at h");
+                let _ = writeln!(helper, "    split at h");
+                for &(r1, r2) in &reachable {
+                    if dfa_i.transitions[r1].is_empty() && dfa_j.transitions[r2].is_empty() {
+                        let _ = writeln!(
+                            helper,
+                            "    · simp only [dfa_{i}_step, dfa_{j}_step]; decide"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            helper,
+                            "    · simp only [dfa_{i}_step, dfa_{j}_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)"
+                        );
+                    }
+                }
+                let _ = writeln!(helper, "    · cases h");
+                let _ = writeln!(
+                    helper,
+                    "  private theorem prod_run_{i}_{j} : ∀ (cs : List Char) (q1 q2 : Nat), prod_inv_{i}_{j} q1 q2 = true → prod_inv_{i}_{j} (dfa_{i}_run q1 cs) (dfa_{j}_run q2 cs) = true"
+                );
+                let _ = writeln!(helper, "    | [], _, _, h => h");
+                let _ = writeln!(
+                    helper,
+                    "    | c :: cs, q1, q2, h => prod_run_{i}_{j} cs _ _ (prod_step_{i}_{j} q1 q2 c h)"
+                );
+                let _ = writeln!(
+                    helper,
+                    "  private theorem prod_disjoint_{i}_{j} (q1 q2 : Nat) (h : prod_inv_{i}_{j} q1 q2 = true) (ha1 : dfa_{i}_accept q1 = true) (ha2 : dfa_{j}_accept q2 = true) : False := by"
+                );
+                let _ = writeln!(helper, "    unfold prod_inv_{i}_{j} at h");
+                let _ = writeln!(helper, "    split at h");
+                for _ in &reachable {
+                    let _ = writeln!(
+                        helper,
+                        "    · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)"
+                    );
+                }
+                let _ = writeln!(helper, "    · cases h");
+
+                let closer = format!(
+                    "exact prod_disjoint_{i}_{j} _ _ (prod_run_{i}_{j} ({var}).toList {} {} rfl) ({hi}) ({hj})",
+                    dfa_i.start, dfa_j.start
+                );
+                return Some((helper, closer));
+            }
+        }
+    }
+
+    // 2. Bounded-length regex vs `minLength` / `length`.
+    if let Some((min_len, h_min)) = min_lens.iter().max_by_key(|(n, _)| *n) {
+        for (i, hi) in &pats {
+            let i = *i;
+            let dfa_i = patterns.dfa(i)?;
+            if let Some(max_rem) = compute_dfa_max_rem(dfa_i)
+                && max_rem[dfa_i.start] < (*min_len as i64)
+            {
+                let start_rem = max_rem[dfa_i.start];
+                let n_states = dfa_i.num_states;
+                let mut helper = String::new();
+                let _ = writeln!(helper, "  private def dfa_{i}_max_rem (q : Nat) : Int :=");
+                let _ = writeln!(helper, "    match q with");
+                for (q, &m) in max_rem.iter().enumerate() {
+                    if m >= 0 {
+                        let _ = writeln!(helper, "    | {q} => {m}");
+                    }
+                }
+                let _ = writeln!(helper, "    | _ => -1");
+                let _ = writeln!(
+                    helper,
+                    "  private theorem dfa_{i}_len_bound : ∀ (cs : List Char) (q : Nat), dfa_{i}_accept (dfa_{i}_run q cs) = true → (cs.length : Int) ≤ dfa_{i}_max_rem q"
+                );
+                let _ = writeln!(helper, "    | [], q, ha => by");
+                let _ = writeln!(helper, "      unfold dfa_{i}_run dfa_{i}_accept at ha");
+                let _ = writeln!(helper, "      split at ha");
+                for &acc in &dfa_i.accept {
+                    if acc {
+                        let _ = writeln!(helper, "      · decide");
+                    }
+                }
+                let _ = writeln!(helper, "      · cases ha");
+                let _ = writeln!(helper, "    | c :: cs, q, ha => by");
+                let _ = writeln!(
+                    helper,
+                    "      have ih := dfa_{i}_len_bound cs (dfa_{i}_step q c) ha"
+                );
+                let _ = writeln!(helper, "      have hstep : dfa_{i}_max_rem (dfa_{i}_step q c) + 1 ≤ dfa_{i}_max_rem q ∨ dfa_{i}_max_rem (dfa_{i}_step q c) < 0 := by");
+                let _ = writeln!(helper, "        match q with");
+                for q in 0..n_states {
+                    if dfa_i.transitions[q].is_empty() {
+                        let _ = writeln!(
+                            helper,
+                            "        | {q} => simp only [dfa_{i}_step, dfa_{i}_max_rem]; omega"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            helper,
+                            "        | {q} => simp only [dfa_{i}_step]; (repeat (split <;> try (simp only [dfa_{i}_max_rem]; omega))); try (simp only [dfa_{i}_max_rem]; omega)"
+                        );
+                    }
+                }
+                let _ = writeln!(
+                    helper,
+                    "        | _ + {n_states} => right; simp [dfa_{i}_step, dfa_{i}_max_rem]"
+                );
+                let _ = writeln!(helper, "      simp only [List.length_cons]; omega");
+
+                let closer = format!(
+                    "have h_len : (({var}).toList.length : Int) ≤ ({start_rem} : Int) := dfa_{i}_len_bound ({var}).toList {} ({hi}); have h_eq : ({var}).toList.length = ({var}).length := String.length_toList; have _ := {h_min}; omega",
+                    dfa_i.start
+                );
+                return Some((helper, closer));
+            }
+        }
+    }
+    None
 }
 
 /// Check if a conjunction of `xsd:string` length facets (`minLength`/`maxLength`/`length`)
@@ -1127,6 +1626,7 @@ fn render_role_app(interner: &Interner, role: Role, x: &str, y: &str) -> String 
 fn render_concept_exact(
     interner: &Interner,
     data_sorts: &DataSortMap,
+    patterns: &PatternRegistry,
     concept: &Concept,
     x: &str,
     depth: usize,
@@ -1141,17 +1641,24 @@ fn render_concept_exact(
         Concept::Nominal(i) => Some(format!("({x} = {})", ind_ident(interner, *i))),
         Concept::Not(inner) => Some(format!(
             "(¬ {})",
-            render_concept_exact(interner, data_sorts, inner, x, depth + 1)?
+            render_concept_exact(interner, data_sorts, patterns, inner, x, depth + 1)?
         )),
         Concept::And(parts) => {
             if parts.is_empty() {
                 Some("True".to_owned())
             } else if parts.len() == 1 {
-                render_concept_exact(interner, data_sorts, &parts[0], x, depth + 1)
+                render_concept_exact(interner, data_sorts, patterns, &parts[0], x, depth + 1)
             } else {
                 let mut rendered = Vec::with_capacity(parts.len());
                 for p in parts {
-                    rendered.push(render_concept_exact(interner, data_sorts, p, x, depth + 1)?);
+                    rendered.push(render_concept_exact(
+                        interner,
+                        data_sorts,
+                        patterns,
+                        p,
+                        x,
+                        depth + 1,
+                    )?);
                 }
                 Some(format!("({})", rendered.join(" ∧ ")))
             }
@@ -1160,11 +1667,18 @@ fn render_concept_exact(
             if parts.is_empty() {
                 Some("False".to_owned())
             } else if parts.len() == 1 {
-                render_concept_exact(interner, data_sorts, &parts[0], x, depth + 1)
+                render_concept_exact(interner, data_sorts, patterns, &parts[0], x, depth + 1)
             } else {
                 let mut rendered = Vec::with_capacity(parts.len());
                 for p in parts {
-                    rendered.push(render_concept_exact(interner, data_sorts, p, x, depth + 1)?);
+                    rendered.push(render_concept_exact(
+                        interner,
+                        data_sorts,
+                        patterns,
+                        p,
+                        x,
+                        depth + 1,
+                    )?);
                 }
                 Some(format!("({})", rendered.join(" ∨ ")))
             }
@@ -1172,10 +1686,10 @@ fn render_concept_exact(
         Concept::Exists(r, filler) | Concept::AtLeast(1, r, filler) => Some(format!(
             "(∃ {y} : Dom, {} ∧ {})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?
+            render_concept_exact(interner, data_sorts, patterns, filler, &y, depth + 1)?
         )),
         Concept::AtLeast(0, _, _) => Some("True".to_owned()),
-        Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+        Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_PAIRWISE_CARDINALITY => {
             let k = *k as usize;
             let vars: Vec<String> = (0..k).map(|i| format!("y{depth}_{i}")).collect();
             let mut conj = Vec::with_capacity(2 * k + k * (k - 1) / 2);
@@ -1184,6 +1698,7 @@ fn render_concept_exact(
                 conj.push(render_concept_exact(
                     interner,
                     data_sorts,
+                    patterns,
                     filler,
                     yi,
                     depth + 1,
@@ -1196,25 +1711,33 @@ fn render_concept_exact(
             }
             Some(format!("(∃ {} : Dom, {})", vars.join(" "), conj.join(" ∧ ")))
         }
+        Concept::AtLeast(k, r, filler) if *k > MAX_PAIRWISE_CARDINALITY => {
+            let ws = format!("ws{depth}");
+            Some(format!(
+                "(∃ {ws} : List Dom, {ws}.length = {k} ∧ {ws}.Nodup ∧ (∀ {y} ∈ {ws}, {} ∧ {}))",
+                render_role_app(interner, *r, x, &y),
+                render_concept_exact(interner, data_sorts, patterns, filler, &y, depth + 1)?
+            ))
+        }
         Concept::Forall(r, filler) => Some(format!(
             "(∀ {y} : Dom, {} → {})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?
+            render_concept_exact(interner, data_sorts, patterns, filler, &y, depth + 1)?
         )),
         Concept::HasSelf(r) => Some(render_role_app(interner, *r, x, x)),
         Concept::AtMost(0, r, filler) => Some(format!(
             "(∀ {y} : Dom, {} → ¬ {})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?
+            render_concept_exact(interner, data_sorts, patterns, filler, &y, depth + 1)?
         )),
         Concept::AtMost(1, r, filler) => Some(format!(
             "(∀ {y} {z} : Dom, {} → {} → {} → {} → {y} = {z})",
             render_role_app(interner, *r, x, &y),
-            render_concept_exact(interner, data_sorts, filler, &y, depth + 1)?,
+            render_concept_exact(interner, data_sorts, patterns, filler, &y, depth + 1)?,
             render_role_app(interner, *r, x, &z),
-            render_concept_exact(interner, data_sorts, filler, &z, depth + 1)?,
+            render_concept_exact(interner, data_sorts, patterns, filler, &z, depth + 1)?,
         )),
-        Concept::AtMost(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+        Concept::AtMost(k, r, filler) if *k >= 2 && *k <= MAX_PAIRWISE_CARDINALITY => {
             let n = (*k as usize) + 1;
             let vars: Vec<String> = (0..n).map(|i| format!("y{depth}_{i}")).collect();
             let mut prems = Vec::with_capacity(2 * n);
@@ -1223,6 +1746,7 @@ fn render_concept_exact(
                 prems.push(render_concept_exact(
                     interner,
                     data_sorts,
+                    patterns,
                     filler,
                     yi,
                     depth + 1,
@@ -1241,13 +1765,21 @@ fn render_concept_exact(
                 eqs.join(" ∨ ")
             ))
         }
+        Concept::AtMost(k, r, filler) if *k > MAX_PAIRWISE_CARDINALITY => {
+            let ws = format!("ws{depth}");
+            Some(format!(
+                "(∀ {ws} : List Dom, {ws}.Nodup → (∀ {y} ∈ {ws}, {} ∧ {}) → {ws}.length ≤ {k})",
+                render_role_app(interner, *r, x, &y),
+                render_concept_exact(interner, data_sorts, patterns, filler, &y, depth + 1)?
+            ))
+        }
         Concept::DataSomeValuesFrom(dp, dr) | Concept::DataMinCardinality(1, dp, dr) => {
             let sort = data_sorts.get(dp).copied().unwrap_or(DataSort::Int);
             Some(format!(
                 "(∃ {v} : {}, ({} {x} {v}) ∧ {})",
                 sort.lean_type(),
                 dp_ident(interner, *dp),
-                render_datarange_prop(dr, &v, sort)?
+                render_datarange_prop(dr, &v, sort, patterns)?
             ))
         }
         Concept::DataAllValuesFrom(dp, dr) => {
@@ -1256,7 +1788,7 @@ fn render_concept_exact(
                 "(∀ {v} : {}, ({} {x} {v}) → {})",
                 sort.lean_type(),
                 dp_ident(interner, *dp),
-                render_datarange_prop(dr, &v, sort)?
+                render_datarange_prop(dr, &v, sort, patterns)?
             ))
         }
         Concept::DataHasValue(dp, lit) => {
@@ -1274,7 +1806,7 @@ fn render_concept_exact(
                 "(∀ {v} : {}, ({} {x} {v}) → ¬ {})",
                 sort.lean_type(),
                 dp_ident(interner, *dp),
-                render_datarange_prop(dr, &v, sort)?
+                render_datarange_prop(dr, &v, sort, patterns)?
             ))
         }
         Concept::DataMaxCardinality(1, dp, dr) => {
@@ -1283,9 +1815,9 @@ fn render_concept_exact(
                 "(∀ {v} {z} : {}, ({} {x} {v}) → {} → ({} {x} {z}) → {} → {v} = {z})",
                 sort.lean_type(),
                 dp_ident(interner, *dp),
-                render_datarange_prop(dr, &v, sort)?,
+                render_datarange_prop(dr, &v, sort, patterns)?,
                 dp_ident(interner, *dp),
-                render_datarange_prop(dr, &z, sort)?,
+                render_datarange_prop(dr, &z, sort, patterns)?,
             ))
         }
         _ => None,
@@ -1295,21 +1827,22 @@ fn render_concept_exact(
 fn render_axiom_exact(
     interner: &Interner,
     data_sorts: &DataSortMap,
+    patterns: &PatternRegistry,
     axiom: &Axiom,
 ) -> Option<String> {
     match axiom {
         Axiom::SubClassOf(c, d) => Some(format!(
             "∀ x : Dom, {} → {}",
-            render_concept_exact(interner, data_sorts, c, "x", 0)?,
-            render_concept_exact(interner, data_sorts, d, "x", 0)?
+            render_concept_exact(interner, data_sorts, patterns, c, "x", 0)?,
+            render_concept_exact(interner, data_sorts, patterns, d, "x", 0)?
         )),
         Axiom::EquivalentClasses(cs) if cs.len() >= 2 => {
             let mut clauses = Vec::new();
             for pair in cs.windows(2) {
                 clauses.push(format!(
                     "(∀ x : Dom, {} ↔ {})",
-                    render_concept_exact(interner, data_sorts, &pair[0], "x", 0)?,
-                    render_concept_exact(interner, data_sorts, &pair[1], "x", 0)?
+                    render_concept_exact(interner, data_sorts, patterns, &pair[0], "x", 0)?,
+                    render_concept_exact(interner, data_sorts, patterns, &pair[1], "x", 0)?
                 ));
             }
             if clauses.len() == 1 {
@@ -1324,8 +1857,8 @@ fn render_axiom_exact(
                 for j in (i + 1)..cs.len() {
                     clauses.push(format!(
                         "(∀ x : Dom, {} → {} → False)",
-                        render_concept_exact(interner, data_sorts, &cs[i], "x", 0)?,
-                        render_concept_exact(interner, data_sorts, &cs[j], "x", 0)?
+                        render_concept_exact(interner, data_sorts, patterns, &cs[i], "x", 0)?,
+                        render_concept_exact(interner, data_sorts, patterns, &cs[j], "x", 0)?
                     ));
                 }
             }
@@ -1336,7 +1869,7 @@ fn render_axiom_exact(
             }
         }
         Axiom::ClassAssertion(c, a) => {
-            render_concept_exact(interner, data_sorts, c, &ind_ident(interner, *a), 0)
+            render_concept_exact(interner, data_sorts, patterns, c, &ind_ident(interner, *a), 0)
         }
         Axiom::ObjectPropertyAssertion(r, a, b) => Some(render_role_app(
             interner,
@@ -1441,12 +1974,12 @@ fn render_axiom_exact(
         Axiom::ObjectPropertyDomain(r, c) => Some(format!(
             "∀ x y : Dom, {} → {}",
             render_role_app(interner, *r, "x", "y"),
-            render_concept_exact(interner, data_sorts, c, "x", 0)?
+            render_concept_exact(interner, data_sorts, patterns, c, "x", 0)?
         )),
         Axiom::ObjectPropertyRange(r, c) => Some(format!(
             "∀ x y : Dom, {} → {}",
             render_role_app(interner, *r, "x", "y"),
-            render_concept_exact(interner, data_sorts, c, "y", 0)?
+            render_concept_exact(interner, data_sorts, patterns, c, "y", 0)?
         )),
         Axiom::FunctionalObjectProperty(r) => Some(format!(
             "∀ x y z : Dom, {} → {} → y = z",
@@ -1508,7 +2041,7 @@ fn render_axiom_exact(
                 "∀ (x : Dom) (v : {}), ({} x v) → {}",
                 sort.lean_type(),
                 dp_ident(interner, *dp),
-                render_concept_exact(interner, data_sorts, c, "x", 0)?
+                render_concept_exact(interner, data_sorts, patterns, c, "x", 0)?
             ))
         }
         Axiom::DataPropertyRange(dp, dr) => {
@@ -1517,7 +2050,7 @@ fn render_axiom_exact(
                 "∀ (x : Dom) (v : {}), ({} x v) → {}",
                 sort.lean_type(),
                 dp_ident(interner, *dp),
-                render_datarange_prop(dr, "v", sort)?
+                render_datarange_prop(dr, "v", sort, patterns)?
             ))
         }
         Axiom::FunctionalDataProperty(dp) => {
@@ -1741,6 +2274,8 @@ fn canonical_role_fact(role: Role, from: &str, to: &str) -> (Role, String, Strin
 struct ProofState<'a> {
     interner: &'a Interner,
     data_sorts: &'a DataSortMap,
+    patterns: &'a PatternRegistry,
+    helper_decls: &'a std::cell::RefCell<BTreeMap<String, String>>,
     axioms: &'a [ReplayAxiom],
     active_terms: BTreeSet<String>,
     /// `(term, concept) -> Lean hypothesis name`
@@ -1927,7 +2462,7 @@ impl<'a> ProofState<'a> {
                 }
                 None
             }
-            Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+            Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_PAIRWISE_CARDINALITY => {
                 let k = *k as usize;
                 let mut cands: Vec<(String, String, String)> = Vec::new();
                 for ((cr, u, v), r_hyp) in &self.role_facts {
@@ -2013,8 +2548,8 @@ impl<'a> ProofState<'a> {
                                 return Some(format!("⟨{v}, {d_hyp}, {b_hyp}⟩"));
                             }
                         }
-                        lit if eval_datarange(dr, lit, sort) == Some(true) => {
-                            let tactic = if sort == DataSort::Int {
+                        lit if eval_datarange(dr, lit, sort, self.patterns) == Some(true) => {
+                            let tactic = if sort.is_int_backed() {
                                 "by omega"
                             } else {
                                 "by decide"
@@ -2113,7 +2648,186 @@ impl<'a> ProofState<'a> {
                 return Some(format!("exact ({hneq}) ({heq})"));
             }
         }
-        // 6. Concrete datatype clashes (`Int`, `Decimal`/`Rat`, `Bool`, `String`).
+        // 5b. Arbitrary-k (`k > MAX_PAIRWISE_CARDINALITY`) `List.Nodup` cardinality clashes.
+        // Case A: `AtLeast(m, r1, f1)` vs `AtMost(k, r2, f2)` with `m > k` (supports direct match
+        // plus one-hop `SubRole` / `SubClass` lifting).
+        for ((t1, c1), h_ge) in &self.class_facts {
+            let Concept::AtLeast(m, r1, f1) = c1 else {
+                continue;
+            };
+            if *m <= MAX_PAIRWISE_CARDINALITY {
+                continue;
+            }
+            for ((t2, c2), h_le) in &self.class_facts {
+                if t1 != t2 {
+                    continue;
+                }
+                let Concept::AtMost(k, r2, f2) = c2 else {
+                    continue;
+                };
+                if *m <= *k {
+                    continue;
+                }
+                // Check role lifting `r1 ⊑ r2`.
+                let role_lift = if r1 == r2 {
+                    Some("(hmem y hy).1".to_owned())
+                } else if *r2 == Role::Top {
+                    Some("True.intro".to_owned())
+                } else {
+                    self.axioms.iter().find_map(|ax| match ax {
+                        ReplayAxiom::SubRole { sub, sup, expr } if sub == r1 && sup == r2 => {
+                            Some(format!("({expr}) {t1} y (hmem y hy).1"))
+                        }
+                        _ => None,
+                    })
+                };
+                let Some(r_lift) = role_lift else {
+                    continue;
+                };
+                // Check filler lifting `f1 ⊑ f2`.
+                let filler_lift = if f1 == f2 {
+                    Some("(hmem y hy).2".to_owned())
+                } else if matches!(f2.as_ref(), Concept::Top) {
+                    Some("True.intro".to_owned())
+                } else {
+                    self.axioms.iter().find_map(|ax| match ax {
+                        ReplayAxiom::SubClass { lhs, rhs, expr }
+                            if lhs == f1.as_ref() && rhs == f2.as_ref() =>
+                        {
+                            Some(format!("({expr}) y (hmem y hy).2"))
+                        }
+                        _ => None,
+                    })
+                };
+                let Some(c_lift) = filler_lift else {
+                    continue;
+                };
+
+                if *k > MAX_PAIRWISE_CARDINALITY {
+                    let lift_arg = if r_lift == "(hmem y hy).1" && c_lift == "(hmem y hy).2" {
+                        "hmem".to_owned()
+                    } else {
+                        format!("(fun y hy => ⟨{r_lift}, {c_lift}⟩)")
+                    };
+                    return Some(format!(
+                        "rcases {h_ge} with ⟨ws, hlen, hnd, hmem⟩; have hle := {h_le} ws hnd {lift_arg}; omega"
+                    ));
+                }
+                if *k == 0 {
+                    let r0 = r_lift.replace("(hmem y hy)", "h0").replace(" y ", " (ws[0]'(by omega)) ");
+                    let c0 = c_lift.replace("(hmem y hy)", "h0").replace(" y ", " (ws[0]'(by omega)) ");
+                    return Some(format!(
+                        "rcases {h_ge} with ⟨ws, hlen, _, hmem⟩; have h0 := hmem (ws[0]'(by omega)) (List.getElem_mem (by omega)); exact ({h_le}) (ws[0]'(by omega)) ({r0}) ({c0})"
+                    ));
+                }
+                if *k == 1 {
+                    let r0 = r_lift.replace("(hmem y hy)", "h0").replace(" y ", " (ws[0]'(by omega)) ");
+                    let c0 = c_lift.replace("(hmem y hy)", "h0").replace(" y ", " (ws[0]'(by omega)) ");
+                    let r1s = r_lift.replace("(hmem y hy)", "h1").replace(" y ", " (ws[1]'(by omega)) ");
+                    let c1s = c_lift.replace("(hmem y hy)", "h1").replace(" y ", " (ws[1]'(by omega)) ");
+                    return Some(format!(
+                        "rcases {h_ge} with ⟨ws, hlen, hnd, hmem⟩; have h0 := hmem (ws[0]'(by omega)) (List.getElem_mem (by omega)); have h1 := hmem (ws[1]'(by omega)) (List.getElem_mem (by omega)); have hne := (List.pairwise_iff_getElem.mp hnd) 0 1 (by omega) (by omega) (by omega); exact hne (({h_le}) (ws[0]'(by omega)) (ws[1]'(by omega)) ({r0}) ({c0}) ({r1s}) ({c1s}))"
+                    ));
+                }
+            }
+        }
+        // Case B: `AtMost(k, r, filler)` (`k > MAX_PAIRWISE_CARDINALITY`) with `k + 1`
+        // explicit pairwise-distinct witnesses `w_0, ..., w_k`.
+        for ((t, c), h_le) in &self.class_facts {
+            let Concept::AtMost(k, r, filler) = c else {
+                continue;
+            };
+            if *k <= MAX_PAIRWISE_CARDINALITY {
+                continue;
+            }
+            let need = (*k as usize) + 1;
+            let mut witnesses: Vec<(String, String, String)> = Vec::new();
+            for ((cr, u, v), r_hyp) in &self.role_facts {
+                let target = match *r {
+                    Role::Atomic(rn) if *cr == Role::Atomic(rn) && u == t => Some(v),
+                    Role::Inverse(rn) if *cr == Role::Atomic(rn) && v == t => Some(u),
+                    _ => None,
+                };
+                if let Some(y) = target
+                    && !witnesses.iter().any(|(w, _, _)| w == y)
+                    && let Some(f_proof) = self.prove_concept(y, filler)
+                {
+                    witnesses.push((y.clone(), r_hyp.clone(), f_proof));
+                }
+            }
+            if witnesses.len() < need {
+                continue;
+            }
+            fn find_neq_clique(
+                witnesses: &[(String, String, String)],
+                neqs: &BTreeMap<(String, String), String>,
+                start: usize,
+                need: usize,
+                picked: &mut Vec<usize>,
+            ) -> bool {
+                if picked.len() == need {
+                    return true;
+                }
+                if witnesses.len() - start < need - picked.len() {
+                    return false;
+                }
+                for idx in start..witnesses.len() {
+                    if picked
+                        .iter()
+                        .all(|&p| neqs.contains_key(&(witnesses[p].0.clone(), witnesses[idx].0.clone())))
+                    {
+                        picked.push(idx);
+                        if find_neq_clique(witnesses, neqs, idx + 1, need, picked) {
+                            return true;
+                        }
+                        picked.pop();
+                    }
+                }
+                false
+            }
+            let mut picked = Vec::with_capacity(need);
+            if find_neq_clique(&witnesses, &self.neq_facts, 0, need, &mut picked) {
+                let ws_terms: Vec<String> = picked.iter().map(|&i| witnesses[i].0.clone()).collect();
+                let ws_lit = format!("[{}]", ws_terms.join(", "));
+                // Build `List.Nodup` proof via nested `List.Pairwise.cons`.
+                let mut nd_steps = Vec::with_capacity(need);
+                for a in 0..need {
+                    let mut cases_body = Vec::new();
+                    for b in (a + 1)..need {
+                        let hneq = &self.neq_facts
+                            [&(ws_terms[a].clone(), ws_terms[b].clone())];
+                        cases_body.push(format!("exact {hneq}"));
+                    }
+                    if cases_body.is_empty() {
+                        nd_steps.push("List.Pairwise.cons (by simp) List.Pairwise.nil".to_owned());
+                    } else {
+                        let pats: Vec<&str> = (0..cases_body.len()).map(|_| "rfl").collect();
+                        nd_steps.push(format!(
+                            "List.Pairwise.cons (by intro z hz; simp only [List.mem_cons, List.not_mem_nil, or_false] at hz; rcases hz with {}; {})",
+                            pats.join(" | "),
+                            cases_body.join("; ")
+                        ));
+                    }
+                }
+                let mut hnd_expr = nd_steps.pop().unwrap();
+                while let Some(prefix) = nd_steps.pop() {
+                    hnd_expr = format!("{prefix} ({hnd_expr})");
+                }
+                let mem_pats: Vec<&str> = (0..need).map(|_| "rfl").collect();
+                let mem_branches: Vec<String> = picked
+                    .iter()
+                    .map(|&i| format!("exact ⟨{}, {}⟩", witnesses[i].1, witnesses[i].2))
+                    .collect();
+                return Some(format!(
+                    "have hnd : ({ws_lit}).Nodup := {hnd_expr}; have hmem : ∀ y ∈ {ws_lit}, {} ∧ {} := (by intro y hy; simp only [List.mem_cons, List.not_mem_nil, or_false] at hy; rcases hy with {}; {}); have hle := {h_le} {ws_lit} hnd hmem; simp only [List.length_cons, List.length_nil] at hle; omega",
+                    render_role_app(self.interner, *r, t, "y"),
+                    render_concept_exact(self.interner, self.data_sorts, self.patterns, filler, "y", 1)?,
+                    mem_pats.join(" | "),
+                    mem_branches.join("; ")
+                ));
+            }
+        }
+        // 6. Concrete datatype clashes (`Int`, `DateTime`, `Float`, `Double`, `Decimal`/`Rat`, `Bool`, `String`).
         for ((v1, v2), heq) in &self.data_eqs {
             if v1.is_lit() && v2.is_lit() && v1 != v2 {
                 return match v1 {
@@ -2133,8 +2847,8 @@ impl<'a> ProofState<'a> {
                 .unwrap_or(DataSort::Int);
             let drs: Vec<DataRange> = bounds.iter().map(|(d, _)| d.clone()).collect();
             match sort {
-                DataSort::Int => {
-                    if int_ranges_unsat(&drs) {
+                DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double => {
+                    if ordered_int_ranges_unsat(&drs, sort, self.patterns) {
                         return Some("omega".to_owned());
                     }
                 }
@@ -2144,13 +2858,21 @@ impl<'a> ProofState<'a> {
                     }
                 }
                 DataSort::Bool => {
-                    if let Some(closer) = find_bool_bound_clash(var, bounds) {
+                    if let Some(closer) = find_bool_bound_clash(var, bounds, self.patterns) {
                         return Some(closer);
                     }
                 }
                 DataSort::String => {
                     if string_length_ranges_unsat(&drs) {
                         return Some("omega".to_owned());
+                    }
+                    if let Some((helper, closer)) =
+                        find_string_pattern_clash(var, bounds, self.patterns)
+                    {
+                        self.helper_decls
+                            .borrow_mut()
+                            .insert(helper.clone(), helper);
+                        return Some(closer);
                     }
                 }
             }
@@ -2161,8 +2883,8 @@ impl<'a> ProofState<'a> {
                     && v2.is_lit()
                 {
                     for (dr, hb) in bounds {
-                        if eval_datarange(dr, v2, sort) == Some(false) {
-                            return if sort == DataSort::Int {
+                        if eval_datarange(dr, v2, sort, self.patterns) == Some(false) {
+                            return if sort.is_int_backed() {
                                 Some("omega".to_owned())
                             } else {
                                 Some(format!("rw [{heq}] at {hb}; exact absurd ({hb}) (by decide)"))
@@ -2239,7 +2961,7 @@ impl<'a> ProofState<'a> {
                     self.add_class_fact(w, filler.as_ref().clone(), hf);
                     return Some(true);
                 }
-                Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_EXPORTED_CARDINALITY => {
+                Concept::AtLeast(k, r, filler) if *k >= 2 && *k <= MAX_PAIRWISE_CARDINALITY => {
                     self.expanded_class.insert(key);
                     let k = *k as usize;
                     let mut ws = Vec::with_capacity(k);
@@ -2332,8 +3054,14 @@ impl<'a> ProofState<'a> {
                         for (idx, p) in parts.iter().enumerate() {
                             let hn = self.fresh_hyp("h");
                             let inj = disj_inj("hc", idx, parts.len());
-                            let p_prop =
-                                render_concept_exact(self.interner, self.data_sorts, p, t, 0)?;
+                            let p_prop = render_concept_exact(
+                                self.interner,
+                                self.data_sorts,
+                                self.patterns,
+                                p,
+                                t,
+                                0,
+                            )?;
                             steps.push(BranchStep::Line(format!(
                                 "have {hn} : ¬ {p_prop} := fun hc => {h} ({inj})"
                             )));
@@ -2346,8 +3074,14 @@ impl<'a> ProofState<'a> {
                         self.expanded_class.insert(key);
                         let hall = self.fresh_hyp("hall");
                         let r_app = render_role_app(self.interner, *r, t, "y");
-                        let f_prop =
-                            render_concept_exact(self.interner, self.data_sorts, filler, "y", 1)?;
+                        let f_prop = render_concept_exact(
+                            self.interner,
+                            self.data_sorts,
+                            self.patterns,
+                            filler,
+                            "y",
+                            1,
+                        )?;
                         steps.push(BranchStep::Line(format!(
                             "have {hall} : ∀ y : Dom, {r_app} → ¬ {f_prop} := fun y hr hc => {h} ⟨y, hr, hc⟩"
                         )));
@@ -2365,8 +3099,14 @@ impl<'a> ProofState<'a> {
                         let hr = self.fresh_hyp("hr");
                         let hnf = self.fresh_hyp("hnf");
                         let r_app = render_role_app(self.interner, *r, t, "y");
-                        let f_prop =
-                            render_concept_exact(self.interner, self.data_sorts, filler, "y", 1)?;
+                        let f_prop = render_concept_exact(
+                            self.interner,
+                            self.data_sorts,
+                            self.patterns,
+                            filler,
+                            "y",
+                            1,
+                        )?;
                         steps.push(BranchStep::Line(format!(
                             "have ⟨{w}, {hr}, {hnf}⟩ : ∃ y : Dom, {r_app} ∧ ¬ {f_prop} := Classical.byContradiction (fun hne => {h} (fun y hry => Classical.byContradiction (fun hncy => hne ⟨y, hry, hncy⟩)))"
                         )));
@@ -2492,14 +3232,14 @@ impl<'a> ProofState<'a> {
                                     return Some(true);
                                 }
                             }
-                            lit if eval_datarange(dr, lit, sort) == Some(false) => {
+                            lit if eval_datarange(dr, lit, sort, self.patterns) == Some(false) => {
                                 let hn = self.fresh_hyp("hdr");
                                 let hbot = self.fresh_hyp("hbot");
                                 steps.push(BranchStep::Line(format!(
                                     "have {hn} := {h} {} ({d_hyp})",
                                     lit.render()
                                 )));
-                                let refuter = if sort == DataSort::Int {
+                                let refuter = if sort.is_int_backed() {
                                     "by omega".to_owned()
                                 } else {
                                     format!("absurd ({hn}) (by decide)")
@@ -2795,14 +3535,14 @@ impl<'a> ProofState<'a> {
                                     return Some(true);
                                 }
                             }
-                            lit if eval_datarange(dr, lit, sort) == Some(false) => {
+                            lit if eval_datarange(dr, lit, sort, self.patterns) == Some(false) => {
                                 let hn = self.fresh_hyp("hdr");
                                 let hbot = self.fresh_hyp("hbot");
                                 steps.push(BranchStep::Line(format!(
                                     "have {hn} := ({expr}) {from} {} ({d_hyp})",
                                     lit.render()
                                 )));
-                                let refuter = if sort == DataSort::Int {
+                                let refuter = if sort.is_int_backed() {
                                     "by omega".to_owned()
                                 } else {
                                     format!("absurd ({hn}) (by decide)")
@@ -2893,8 +3633,14 @@ impl<'a> ProofState<'a> {
                 if let Some(h_nr) = self.class_facts.get(&(t.clone(), neg_rhs)).cloned()
                     && !self.class_facts.contains_key(&(t.clone(), neg_lhs.clone()))
                 {
-                    let lhs_prop =
-                        render_concept_exact(self.interner, self.data_sorts, lhs, t, 0)?;
+                    let lhs_prop = render_concept_exact(
+                        self.interner,
+                        self.data_sorts,
+                        self.patterns,
+                        lhs,
+                        t,
+                        0,
+                    )?;
                     let hn = self.fresh_hyp("h");
                     steps.push(BranchStep::Line(format!(
                         "have {hn} : ¬ {lhs_prop} := fun hc => ({h_nr}) (({expr}) {t} hc)"
@@ -2928,7 +3674,14 @@ impl<'a> ProofState<'a> {
             // Transport class facts from `u` to `v`.
             for (t, c, h) in &class_snapshot {
                 if t == u && !self.class_facts.contains_key(&(v.clone(), c.clone())) {
-                    let motive = render_concept_exact(self.interner, self.data_sorts, c, "_t", 0)?;
+                    let motive = render_concept_exact(
+                        self.interner,
+                        self.data_sorts,
+                        self.patterns,
+                        c,
+                        "_t",
+                        0,
+                    )?;
                     let hn = self.fresh_hyp("h");
                     steps.push(BranchStep::Line(format!(
                         "have {hn} := Eq.subst (motive := fun _t => {motive}) ({heq}) ({h})"
@@ -2977,12 +3730,38 @@ impl<'a> ProofState<'a> {
             }
         }
 
-        // E2. Singleton `DataRange::OneOf([lit])` extraction & data-variable `Eq.subst` transport.
+        // E2. Decompose `DataRange::Intersection`, singleton `DataRange::OneOf([lit])`, & data-variable `Eq.subst` transport.
         let bounds_snapshot: Vec<(String, Vec<(DataRange, String)>)> = self
             .data_bounds
             .iter()
             .map(|(v, bs)| (v.clone(), bs.clone()))
             .collect();
+        for (var, bs) in &bounds_snapshot {
+            for (dr, hb) in bs {
+                if let DataRange::Intersection(ds) = dr
+                    && ds.len() >= 2
+                {
+                    let mut added = false;
+                    for (idx, sub) in ds.iter().enumerate() {
+                        let already = self
+                            .data_bounds
+                            .get(var)
+                            .is_some_and(|existing| existing.iter().any(|(d, _)| d == sub));
+                        if !already {
+                            let hn = self.fresh_hyp("hdr");
+                            let proj = conj_proj(hb, idx, ds.len());
+                            steps.push(BranchStep::Line(format!("have {hn} := {proj}")));
+                            self.steps_used += 1;
+                            self.add_data_bound(var.clone(), sub.clone(), hn);
+                            added = true;
+                        }
+                    }
+                    if added {
+                        return Some(true);
+                    }
+                }
+            }
+        }
         for (var, bs) in &bounds_snapshot {
             let sort = self
                 .data_var_sorts
@@ -3020,7 +3799,7 @@ impl<'a> ProofState<'a> {
                         .get(v)
                         .is_some_and(|existing| existing.iter().any(|(d, _)| d == &dr));
                     if !already {
-                        let motive = render_datarange_prop(&dr, "_v", sort)?;
+                        let motive = render_datarange_prop(&dr, "_v", sort, self.patterns)?;
                         let hn = self.fresh_hyp("hdr");
                         steps.push(BranchStep::Line(format!(
                             "have {hn} := Eq.subst (motive := fun _v => {motive}) ({heq}) ({hb})"
@@ -3158,8 +3937,22 @@ impl<'a> ProofState<'a> {
                 } else {
                     Concept::And(parts[1..].to_vec())
                 };
-                let first_prop = render_concept_exact(self.interner, self.data_sorts, first, t, 0)?;
-                let rest_prop = render_concept_exact(self.interner, self.data_sorts, &rest, t, 0)?;
+                let first_prop = render_concept_exact(
+                    self.interner,
+                    self.data_sorts,
+                    self.patterns,
+                    first,
+                    t,
+                    0,
+                )?;
+                let rest_prop = render_concept_exact(
+                    self.interner,
+                    self.data_sorts,
+                    self.patterns,
+                    &rest,
+                    t,
+                    0,
+                )?;
                 let h_pos = self.fresh_hyp("h");
                 let h_neg_rest = self.fresh_hyp("h");
 
@@ -3199,7 +3992,7 @@ impl<'a> ProofState<'a> {
             let Concept::AtMost(k, r, filler) = c else {
                 continue;
             };
-            if *k < 2 || *k > MAX_EXPORTED_CARDINALITY {
+            if *k < 2 || *k > MAX_PAIRWISE_CARDINALITY {
                 continue;
             }
             let need = (*k as usize) + 1;
@@ -3510,6 +4303,7 @@ type LoadedAxiomState = (Vec<ReplayAxiom>, Vec<(usize, String)>, ProofStateSeed)
 fn load_axioms_into_state(
     interner: &Interner,
     data_sorts: &DataSortMap,
+    patterns: &PatternRegistry,
     axioms: &[(usize, &Axiom)],
 ) -> Option<LoadedAxiomState> {
     let mut rendered_params = Vec::with_capacity(axioms.len());
@@ -3517,7 +4311,7 @@ fn load_axioms_into_state(
     let mut seed = ProofStateSeed::default();
 
     for &(ax_idx, ax) in axioms {
-        let prop = render_axiom_exact(interner, data_sorts, ax)?;
+        let prop = render_axiom_exact(interner, data_sorts, patterns, ax)?;
         let ax_name = format!("ax_{ax_idx}");
         rendered_params.push((ax_idx, prop));
 
@@ -3769,9 +4563,12 @@ struct ProofStateSeed {
     data_facts: Vec<(DataPropertyName, String, DataVal, String)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_lean_theorem(
     interner: &Interner,
     data_sorts: &DataSortMap,
+    patterns: &PatternRegistry,
+    helper_decls: &BTreeMap<String, String>,
     theorem_name: &str,
     vocab: &UsedVocab,
     axiom_params: &[(usize, String)],
@@ -3785,6 +4582,12 @@ fn emit_lean_theorem(
         "-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)"
     );
     let _ = writeln!(out, "namespace SroiqKernel_{theorem_name}");
+    if !patterns.dfas.is_empty() {
+        emit_pattern_dfa_defs(patterns, &mut out);
+    }
+    for decl in helper_decls.values() {
+        out.push_str(decl);
+    }
     let _ = writeln!(out, "theorem {theorem_name}");
     let _ = writeln!(out, "    (Dom : Type)");
     for &c in &vocab.concepts {
@@ -3823,7 +4626,7 @@ fn run_replay_for_axioms(
     selected: &[(usize, &Axiom)],
     extra_concepts: &[&Concept],
     extra_vocab: impl FnOnce(&mut UsedVocab),
-    build_goal: impl FnOnce(&DataSortMap) -> Option<String>,
+    build_goal: impl FnOnce(&DataSortMap, &PatternRegistry) -> Option<String>,
     seed_goal: impl FnOnce(&mut ProofState<'_>),
     theorem_name: &str,
     preamble: &[String],
@@ -3834,12 +4637,16 @@ fn run_replay_for_axioms(
     }
     extra_vocab(&mut vocab);
 
-    let data_sorts = infer_data_sorts(selected, extra_concepts, &vocab)?;
-    let goal_type = build_goal(&data_sorts)?;
-    let (replay, axiom_params, seed) = load_axioms_into_state(interner, &data_sorts, selected)?;
+    let (data_sorts, patterns) = infer_data_sorts(selected, extra_concepts, &vocab)?;
+    let goal_type = build_goal(&data_sorts, &patterns)?;
+    let (replay, axiom_params, seed) =
+        load_axioms_into_state(interner, &data_sorts, &patterns, selected)?;
+    let helper_decls = std::cell::RefCell::new(BTreeMap::new());
     let mut state = ProofState {
         interner,
         data_sorts: &data_sorts,
+        patterns: &patterns,
+        helper_decls: &helper_decls,
         axioms: &replay,
         active_terms: BTreeSet::new(),
         class_facts: FxMap::default(),
@@ -3879,9 +4686,12 @@ fn run_replay_for_axioms(
     seed_goal(&mut state);
 
     let body = state.refute(0)?;
+    let helpers = helper_decls.into_inner();
     Some(emit_lean_theorem(
         interner,
         &data_sorts,
+        &patterns,
+        &helpers,
         theorem_name,
         &vocab,
         &axiom_params,
@@ -3919,7 +4729,7 @@ pub fn export_verified_inconsistency_lean4(
         &selected,
         &[],
         |_| {},
-        |_| Some("False".to_owned()),
+        |_, _| Some("False".to_owned()),
         |_| {},
         theorem_name,
         &[],
@@ -3967,9 +4777,9 @@ pub fn export_verified_subsumption_lean4(
             vocab.visit_concept(sub);
             vocab.visit_concept(sup);
         },
-        |data_sorts| {
-            let sub_prop = render_concept_exact(interner, data_sorts, sub, "x0", 0)?;
-            let sup_prop = render_concept_exact(interner, data_sorts, sup, "x0", 0)?;
+        |data_sorts, patterns| {
+            let sub_prop = render_concept_exact(interner, data_sorts, patterns, sub, "x0", 0)?;
+            let sup_prop = render_concept_exact(interner, data_sorts, patterns, sup, "x0", 0)?;
             Some(format!("∀ x0 : Dom, {sub_prop} → {sup_prop}"))
         },
         |state| {
@@ -4022,7 +4832,9 @@ pub fn export_verified_class_assertion_lean4(
             vocab.individuals.insert(ind);
             vocab.visit_concept(concept);
         },
-        |data_sorts| render_concept_exact(interner, data_sorts, concept, &ind_s_for_goal, 0),
+        |data_sorts, patterns| {
+            render_concept_exact(interner, data_sorts, patterns, concept, &ind_s_for_goal, 0)
+        },
         |state| {
             state.add_class_fact(
                 ind_s,

@@ -6199,6 +6199,12 @@ pub(crate) fn check_horn_abox_consistency_with_cancel(
     if prog.bottoms.is_empty() {
         return Ok(Some(true));
     }
+    // Role chains or transitivity combined with inverse roles can derive new
+    // edges whose inverses feed further chains (`r(x,y) ∧ inv(r,s) ⇒ s(y,x) ⇒
+    // (s ∘ r)(y,y)`). Decline cleanly to the complete tableau in that case.
+    if !prog.inverse.is_empty() && (!prog.sub_chain2.is_empty() || !prog.transitive.is_empty()) {
+        return Ok(None);
+    }
     let individual_count = expanded.interner().individual_count();
     let mut parent: Vec<usize> = (0..individual_count).collect();
     fn find(parent: &mut [usize], mut node: usize) -> usize {
@@ -6244,6 +6250,45 @@ pub(crate) fn check_horn_abox_consistency_with_cancel(
     prog.sub_atom_atom.push((domain_root, domain_root));
 
     {
+        // Close inherited named `DataPropertyDomain` axioms so data-property
+        // assertions materialise their required subject domain classes inside
+        // the Horn ABox consistency completion.
+        let dp_count = expanded.interner().data_property_count();
+        let mut dp_supers: Vec<FxSet<sroiq_syntax::DataPropertyName>> = (0..dp_count)
+            .map(|raw| FxSet::from_iter([sroiq_syntax::DataPropertyName::from_raw(raw as u32)]))
+            .collect();
+        let mut dp_changed = true;
+        while dp_changed {
+            dp_changed = false;
+            for (_, axiom) in ontology.axioms() {
+                match axiom {
+                    Axiom::SubDataPropertyOf(sub, sup) => {
+                        let inherited = dp_supers[sup.as_u32() as usize].clone();
+                        let before = dp_supers[sub.as_u32() as usize].len();
+                        dp_supers[sub.as_u32() as usize].extend(inherited);
+                        dp_changed |= dp_supers[sub.as_u32() as usize].len() != before;
+                    }
+                    Axiom::EquivalentDataProperties(props) => {
+                        let union: FxSet<sroiq_syntax::DataPropertyName> = props
+                            .iter()
+                            .flat_map(|p| dp_supers[p.as_u32() as usize].iter().copied())
+                            .collect();
+                        for p in props {
+                            let before = dp_supers[p.as_u32() as usize].len();
+                            dp_supers[p.as_u32() as usize].extend(union.iter().copied());
+                            dp_changed |= dp_supers[p.as_u32() as usize].len() != before;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut dp_domains: Vec<Vec<ConceptName>> = vec![Vec::new(); dp_count];
+        for (_, axiom) in ontology.axioms() {
+            if let Axiom::DataPropertyDomain(prop, Concept::Named(dom)) = axiom {
+                dp_domains[prop.as_u32() as usize].push(*dom);
+            }
+        }
         let mut names = FxMap::default();
         let mut fresh = || {
             let id = ConceptName::from_raw(next_fresh);
@@ -6284,9 +6329,34 @@ pub(crate) fn check_horn_abox_consistency_with_cancel(
                     ));
                 }
                 Axiom::ObjectPropertyAssertion(_, _, _) => return Ok(None),
+                Axiom::DataPropertyAssertion(prop, individual, _) => {
+                    let node = nodes[individual.as_u32() as usize];
+                    for &sup in &dp_supers[prop.as_u32() as usize] {
+                        for &dom in &dp_domains[sup.as_u32() as usize] {
+                            prog.sub_atom_atom.push((node, dom));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    // Seed declared inverses of explicit ABox role assertions so inverse
+    // domains, universals, and role-hierarchy consequences apply to both
+    // endpoints symmetrically.
+    if !prog.inverse.is_empty() && !prog.role_assertions.is_empty() {
+        let mut inv_edges = Vec::new();
+        for &(role, src, dst) in &prog.role_assertions {
+            for &(left, right) in &prog.inverse {
+                if role == left {
+                    inv_edges.push((right, dst, src));
+                } else if role == right {
+                    inv_edges.push((left, dst, src));
+                }
+            }
+        }
+        prog.role_assertions.extend(inv_edges);
     }
 
     let bottoms: FxSet<ConceptName> = prog.bottoms.iter().copied().collect();

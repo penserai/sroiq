@@ -1342,7 +1342,9 @@ pub(crate) fn horn_abox_consistency_extension_admissible(ontology: &Ontology) ->
         match axiom {
             Axiom::ClassAssertion(Concept::Forall(Role::Atomic(_), filler), _)
                 if matches!(filler.as_ref(), Concept::Named(_)) => {}
-            Axiom::DataPropertyAssertion(..) => has_data_assertions = true,
+            Axiom::DataPropertyAssertion(..)
+            | Axiom::DataPropertyRange(..)
+            | Axiom::DataPropertyDomain(_, Concept::Named(_)) => has_data_assertions = true,
             _ => return false,
         }
     }
@@ -2889,6 +2891,274 @@ fn count_non_nominal_generators(concept: &Concept, roles: &FxSet<RoleName>) -> u
 /// has-value/ABox marker completion cannot be altered by functionality, keys,
 /// upper cardinalities, or contradictory explicit identity facts.
 #[must_use]
+/// Certify that a nonfunctional upper-cardinality role overlapping
+/// `ObjectHasValue` cannot trigger any nominal merge or push a non-`Top`
+/// existential filler onto a nominal in any canonical Horn model.
+fn nonfunctional_has_value_overlap_capacity_inert(
+    ontology: &Ontology,
+    upper_role: RoleName,
+    upper_sources: &FxSet<ConceptName>,
+    nominal_names: &FxMap<IndividualName, ConceptName>,
+    supers: &[FxSet<ConceptName>],
+) -> bool {
+    // 1. No projected nominal/ABox individual may reach any upper source.
+    for name in nominal_names.values() {
+        if supers
+            .get(name.as_u32() as usize)
+            .is_some_and(|row| upper_sources.iter().any(|source| row.contains(source)))
+        {
+            return false;
+        }
+    }
+
+    // 2. Compute same-direction sub-role closure of `upper_role`, rejecting any
+    //    inverse, symmetry, transitivity, or role-chain interaction touching it.
+    let role_count = ontology.interner().role_count();
+    let role_supers = same_direction_role_supers(ontology);
+    let sub_roles: FxSet<RoleName> = (0..role_count)
+        .map(|raw| RoleName::from_raw(raw as u32))
+        .filter(|role| role_supers[role.as_u32() as usize].contains(&upper_role))
+        .collect();
+
+    for (_, axiom) in ontology.axioms() {
+        match axiom {
+            Axiom::InverseObjectProperties(left, right) => {
+                if left.name().is_some_and(|role| sub_roles.contains(&role))
+                    || right.name().is_some_and(|role| sub_roles.contains(&role))
+                {
+                    return false;
+                }
+            }
+            Axiom::SymmetricObjectProperty(role) | Axiom::TransitiveObjectProperty(role) => {
+                if role.name().is_some_and(|role| sub_roles.contains(&role)) {
+                    return false;
+                }
+            }
+            Axiom::SubObjectPropertyOf(SubRoleExpression::Chain(chain), rhs) => {
+                if rhs.name().is_some_and(|role| sub_roles.contains(&role))
+                    || chain
+                        .iter()
+                        .any(|member| member.name().is_some_and(|role| sub_roles.contains(&role)))
+                {
+                    return false;
+                }
+            }
+            Axiom::SubObjectPropertyOf(SubRoleExpression::Role(lhs), rhs) => {
+                if (matches!(lhs, Role::Inverse(_)) || matches!(rhs, Role::Inverse(_)))
+                    && (lhs.name().is_some_and(|role| sub_roles.contains(&role))
+                        || rhs.name().is_some_and(|role| sub_roles.contains(&role)))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Collect every upper-cardinality axiom on `upper_role` and every
+    //    named-LHS generator on `sub_roles`. Fail closed on any complex-LHS
+    //    upper bound, complex-LHS generator, or unsupported generator shape.
+    let mut upper_bounds: Vec<(ConceptName, u32)> = Vec::new();
+    let mut has_value_generators: Vec<(ConceptName, IndividualName)> = Vec::new();
+    let mut non_top_existential_generators: Vec<(ConceptName, u32)> = Vec::new();
+    let mut top_min_generators: Vec<(ConceptName, u32)> = Vec::new();
+
+    fn classify_rhs_generators(
+        source: ConceptName,
+        concept: &Concept,
+        upper_role: RoleName,
+        sub_roles: &FxSet<RoleName>,
+        upper_bounds: &mut Vec<(ConceptName, u32)>,
+        has_value_generators: &mut Vec<(ConceptName, IndividualName)>,
+        non_top_existential_generators: &mut Vec<(ConceptName, u32)>,
+        top_min_generators: &mut Vec<(ConceptName, u32)>,
+    ) -> bool {
+        match concept {
+            Concept::And(parts) => parts.iter().all(|part| {
+                classify_rhs_generators(
+                    source,
+                    part,
+                    upper_role,
+                    sub_roles,
+                    upper_bounds,
+                    has_value_generators,
+                    non_top_existential_generators,
+                    top_min_generators,
+                )
+            }),
+            Concept::AtMost(maximum, Role::Atomic(role), _) if *role == upper_role => {
+                if *maximum == 0 {
+                    return false;
+                }
+                upper_bounds.push((source, *maximum));
+                true
+            }
+            Concept::AtMost(_, role, _)
+                if role.name().is_some_and(|role| sub_roles.contains(&role)) =>
+            {
+                false
+            }
+            Concept::Exists(Role::Atomic(role), filler) if sub_roles.contains(role) => {
+                if let Some(individual) = singleton_nominal(filler) {
+                    has_value_generators.push((source, individual));
+                } else if **filler == Concept::Top {
+                    top_min_generators.push((source, 1));
+                } else {
+                    non_top_existential_generators.push((source, 1));
+                }
+                true
+            }
+            Concept::AtLeast(minimum, Role::Atomic(role), filler) if sub_roles.contains(role) => {
+                if *minimum == 0 {
+                    return true;
+                }
+                if **filler == Concept::Top {
+                    top_min_generators.push((source, *minimum));
+                } else {
+                    non_top_existential_generators.push((source, *minimum));
+                }
+                true
+            }
+            Concept::Exists(role, _) | Concept::AtLeast(1.., role, _) | Concept::HasSelf(role)
+                if role.name().is_some_and(|role| sub_roles.contains(&role)) =>
+            {
+                false
+            }
+            Concept::Or(parts) => !parts.iter().any(concept_forces_value),
+            _ => true,
+        }
+    }
+
+    for (_, axiom) in ontology.axioms() {
+        match axiom {
+            Axiom::SubClassOf(Concept::Named(source), rhs) => {
+                if !classify_rhs_generators(
+                    *source,
+                    rhs,
+                    upper_role,
+                    &sub_roles,
+                    &mut upper_bounds,
+                    &mut has_value_generators,
+                    &mut non_top_existential_generators,
+                    &mut top_min_generators,
+                ) {
+                    return false;
+                }
+            }
+            Axiom::SubClassOf(_, rhs) => {
+                let mut touched_upper = FxSet::default();
+                collect_at_most_roles(rhs, &mut touched_upper);
+                if touched_upper.iter().any(|role| sub_roles.contains(role)) {
+                    return false;
+                }
+                if concept_forces_value(rhs) {
+                    let mut obj_roles = Vec::new();
+                    let mut data_props = Vec::new();
+                    let fully_indexed =
+                        collect_unsupported_generator_roles(rhs, &mut obj_roles, &mut data_props);
+                    if !fully_indexed || obj_roles.iter().any(|role| sub_roles.contains(role)) {
+                        return false;
+                    }
+                }
+            }
+            Axiom::EquivalentClasses(parts) => {
+                if parts
+                    .iter()
+                    .filter(|part| !matches!(part, Concept::Named(_)))
+                    .count()
+                    > 1
+                {
+                    let touches_sub_role = parts.iter().any(|part| {
+                        let mut touched_upper = FxSet::default();
+                        collect_at_most_roles(part, &mut touched_upper);
+                        if touched_upper.iter().any(|role| sub_roles.contains(role)) {
+                            return true;
+                        }
+                        if concept_forces_value(part) {
+                            let mut obj_roles = Vec::new();
+                            let mut data_props = Vec::new();
+                            let fully_indexed = collect_unsupported_generator_roles(
+                                part,
+                                &mut obj_roles,
+                                &mut data_props,
+                            );
+                            return !fully_indexed
+                                || obj_roles.iter().any(|role| sub_roles.contains(role));
+                        }
+                        false
+                    });
+                    if touches_sub_role {
+                        return false;
+                    }
+                }
+                for source in parts.iter().filter_map(|part| match part {
+                    Concept::Named(source) => Some(*source),
+                    _ => None,
+                }) {
+                    for consequence in parts {
+                        if !classify_rhs_generators(
+                            source,
+                            consequence,
+                            upper_role,
+                            &sub_roles,
+                            &mut upper_bounds,
+                            &mut has_value_generators,
+                            &mut non_top_existential_generators,
+                            &mut top_min_generators,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if upper_bounds.is_empty() {
+        return false;
+    }
+
+    // 4. Verify every named class inheriting any upper source stays within
+    //    capacity and never mixes a nominal `ObjectHasValue` edge with a
+    //    non-`Top` existential generator on `sub_roles`.
+    for row in supers {
+        let mut min_upper: Option<u32> = None;
+        for &(source, maximum) in &upper_bounds {
+            if row.contains(&source) {
+                min_upper = Some(min_upper.map_or(maximum, |cur| cur.min(maximum)));
+            }
+        }
+        let Some(maximum) = min_upper else {
+            continue;
+        };
+        let mut distinct_has_values: FxSet<IndividualName> = FxSet::default();
+        for &(source, individual) in &has_value_generators {
+            if row.contains(&source) {
+                distinct_has_values.insert(individual);
+            }
+        }
+        let has_value_count = distinct_has_values.len() as u32;
+        let non_top_demand = non_top_existential_generators
+            .iter()
+            .filter(|(source, _)| row.contains(source))
+            .fold(0_u32, |acc, (_, min)| acc.saturating_add(*min));
+        let top_min_demand = top_min_generators
+            .iter()
+            .filter(|(source, _)| row.contains(source))
+            .map(|(_, min)| *min)
+            .max()
+            .unwrap_or(0);
+        if has_value_count.saturating_add(non_top_demand) > maximum
+            || top_min_demand > maximum
+            || (has_value_count > 0 && non_top_demand > 0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn positive_nominal_projection_report(ontology: &Ontology) -> PositiveNominalProjectionReport {
     let relevant = projected_nominal_individuals(ontology);
     let mut report = PositiveNominalProjectionReport {
@@ -3113,9 +3383,8 @@ pub fn positive_nominal_projection_report(ontology: &Ontology) -> PositiveNomina
             let Some(sources) = upper_sources.get(&upper_role) else {
                 continue;
             };
-            if nominal_generated_roles.contains(&upper_role) {
-                continue;
-            }
+            // First check that no projected concrete ABox edge or nominal seed
+            // enters any named source carrying an upper bound on `upper_role`.
             for (_, axiom) in ontology.axioms() {
                 let Axiom::ObjectPropertyAssertion(Role::Atomic(asserted), source, target) = axiom
                 else {
@@ -3139,7 +3408,33 @@ pub fn positive_nominal_projection_report(ontology: &Ontology) -> PositiveNomina
                     }
                 }
             }
-            inactive_nonfunctional_overlaps.insert(upper_role);
+            if !nominal_generated_roles.contains(&upper_role) {
+                inactive_nonfunctional_overlaps.insert(upper_role);
+                continue;
+            }
+            // Even when `upper_role` carries `ObjectHasValue` generators, its
+            // upper cardinality cannot trigger nominal merges or push non-Top
+            // fillers onto nominals when:
+            // 1. `upper_role` has no inverse role and does not appear in any
+            //    role chain;
+            // 2. every upper-cardinality axiom on `upper_role` is named-LHS
+            //    with `maximum >= 1`;
+            // 3. no relevant nominal/ABox individual reaches any upper source;
+            // 4. no complex-LHS forced generator reaches `upper_role`; and
+            // 5. every named class inheriting an upper source has
+            //    `has_value_count + non_top_existential_demand <= max`,
+            //    `top_min_demand <= max`, and whenever `has_value_count > 0`,
+            //    `non_top_existential_demand == 0` (so at most a `>=1 r.Top`
+            //    anchor shares the nominal edge without propagating concepts).
+            if nonfunctional_has_value_overlap_capacity_inert(
+                ontology,
+                upper_role,
+                sources,
+                &nominal_names,
+                &supers,
+            ) {
+                inactive_nonfunctional_overlaps.insert(upper_role);
+            }
         }
     }
     report.inactive_nonfunctional_identity_role_overlaps = inactive_nonfunctional_overlaps.len();
@@ -4277,12 +4572,13 @@ fn inspect_data_restriction(
     concept: &Concept,
     ranges: &[Vec<sroiq_syntax::datatype::DataRange>],
     registry: &sroiq_syntax::datatype::CheckerRegistry,
+    max_min_card: &mut FxMap<DataPropertyName, u32>,
     report: &mut DataProjectionReport,
 ) {
     match concept {
         Concept::And(parts) => {
             for part in parts {
-                inspect_data_restriction(part, ranges, registry, report);
+                inspect_data_restriction(part, ranges, registry, max_min_card, report);
             }
         }
         Concept::DataHasValue(property, literal) => {
@@ -4304,13 +4600,15 @@ fn inspect_data_restriction(
             }
         }
         Concept::DataMinCardinality(
-            1..,
-            _,
+            min @ 1..,
+            property,
             sroiq_syntax::datatype::DataRange::Datatype(
                 sroiq_syntax::datatype::Datatype::RdfsLiteral,
             ),
         ) => {
             report.universal_positive_cardinalities += 1;
+            let entry = max_min_card.entry(*property).or_insert(0);
+            *entry = (*entry).max(*min);
         }
         Concept::DataMaxCardinality(
             _,
@@ -4350,10 +4648,11 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
     };
     let mut functional_values: FxMap<DataPropertyName, FxSet<sroiq_syntax::datatype::Literal>> =
         FxMap::default();
+    let mut max_min_card: FxMap<DataPropertyName, u32> = FxMap::default();
     for (_, axiom) in ontology.axioms() {
         match axiom {
             Axiom::SubClassOf(_, rhs) => {
-                inspect_data_restriction(rhs, &ranges, &registry, &mut report);
+                inspect_data_restriction(rhs, &ranges, &registry, &mut max_min_card, &mut report);
                 let restrictions = count_functional_data_restrictions(rhs, &functional);
                 let recognized = match axiom {
                     Axiom::SubClassOf(
@@ -4374,7 +4673,13 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
             }
             Axiom::EquivalentClasses(parts) => {
                 for part in parts {
-                    inspect_data_restriction(part, &ranges, &registry, &mut report);
+                    inspect_data_restriction(
+                        part,
+                        &ranges,
+                        &registry,
+                        &mut max_min_card,
+                        &mut report,
+                    );
                     report.unsupported_functional_interactions +=
                         count_functional_data_restrictions(part, &functional);
                 }
@@ -4410,11 +4715,14 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
             | Axiom::DataPropertyRange(
                 _,
                 sroiq_syntax::datatype::DataRange::Restriction { .. }
-                | sroiq_syntax::datatype::DataRange::OneOf(_)
                 | sroiq_syntax::datatype::DataRange::Intersection(_)
                 | sroiq_syntax::datatype::DataRange::Union(_)
                 | sroiq_syntax::datatype::DataRange::Complement(_),
             ) => report.unsupported_data_ranges += 1,
+            Axiom::DataPropertyRange(_, sroiq_syntax::datatype::DataRange::OneOf(_)) => {
+                // Validated below across the property's full inherited range
+                // intersection and minimum-cardinality demand.
+            }
             Axiom::FunctionalDataProperty(..) => {}
             Axiom::SubDataPropertyOf(left, right)
                 if functional.contains(left) || functional.contains(right) =>
@@ -4432,6 +4740,56 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
             | Axiom::DisjointDataProperties(..)
             | Axiom::DatatypeDefinition(..) => report.unsupported_data_axioms += 1,
             _ => {}
+        }
+    }
+    // Validate every property whose inherited ranges include a finite
+    // `DataRange::OneOf`: the intersection of all its inherited ranges must
+    // contain at least `max(1, max_min_card[p])` distinct valid canonical
+    // literals, ensuring every `>=n p.rdfs:Literal` and Horn-model extension
+    // can assign values strictly inside the enumerated range.
+    for (raw, property_ranges) in ranges.iter().enumerate() {
+        let Some(first_one_of) = property_ranges.iter().find_map(|range| match range {
+            sroiq_syntax::datatype::DataRange::OneOf(literals) => Some(literals),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let property = DataPropertyName::from_raw(raw as u32);
+        let mut valid_values: FxSet<sroiq_syntax::datatype::Literal> = FxSet::default();
+        for literal in first_one_of {
+            let own_range = sroiq_syntax::datatype::DataRange::Datatype(literal.datatype.clone());
+            let own_ok = match own_range.satisfies(literal, &registry) {
+                Ok(ok) => ok,
+                Err(_) => {
+                    report.checker_errors += 1;
+                    false
+                }
+            };
+            if !own_ok {
+                continue;
+            }
+            let mut all_ok = true;
+            for range in property_ranges {
+                match range.satisfies(literal, &registry) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_ok = false;
+                        break;
+                    }
+                    Err(_) => {
+                        report.checker_errors += 1;
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok {
+                valid_values.insert(registry.canonicalize_value(literal));
+            }
+        }
+        let required = max_min_card.get(&property).copied().unwrap_or(0).max(1) as usize;
+        if valid_values.len() < required {
+            report.unsupported_data_ranges += 1;
         }
     }
     report.functional_distinct_values = functional_values.values().map(FxSet::len).sum();
@@ -9199,16 +9557,19 @@ fn classify_exact_local_rows_opt_with_cancel(
         return Ok(None);
     }
     // Decline when locality decomposition does not meaningfully shrink the
-    // average module: compiling dozens of overlapping large (>33%-size) copies
-    // of a medium/large ontology is strictly slower than classifying the single
-    // complete source ontology once. Keep star-shaped ontologies (1 large root
-    // module + many tiny leaf modules) admitted so independent axes stay fast.
+    // average module: compiling overlapping large copies of a medium/large
+    // ontology is strictly slower than classifying the single complete source
+    // ontology once. Keep star-shaped ontologies (1 large root module + many
+    // tiny leaf modules) admitted so independent axes stay fast.
     let total_axioms = ontology.axioms().count();
     let total_group_axioms: usize = grouped.keys().map(BTreeSet::len).sum();
     if total_axioms >= 200
-        && grouped.len() > 8
-        && total_group_axioms.saturating_mul(3) > total_axioms.saturating_mul(grouped.len())
-        && total_group_axioms > total_axioms.saturating_mul(6)
+        && ((grouped.len() > 8
+            && total_group_axioms.saturating_mul(3) > total_axioms.saturating_mul(grouped.len())
+            && total_group_axioms > total_axioms.saturating_mul(6))
+            || (grouped.len() >= 3
+                && total_group_axioms.saturating_mul(2)
+                    > total_axioms.saturating_mul(grouped.len())))
     {
         return Ok(None);
     }

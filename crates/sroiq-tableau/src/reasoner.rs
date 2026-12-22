@@ -5015,7 +5015,7 @@ impl AlchReasoner {
         self.consistency_report(verdict)
     }
 
-    fn consistency_report(&self, verdict: Consistency) -> ConsistencyReport {
+    pub(crate) fn consistency_report(&self, verdict: Consistency) -> ConsistencyReport {
         let mut incompleteness_reasons = Vec::new();
         if verdict == Consistency::Unknown {
             if self.compiled.builtin_roles.invalid_top_data {
@@ -6118,7 +6118,7 @@ impl AlchReasoner {
         &self,
         full_abox_seeded: bool,
     ) -> Vec<sroiq_syntax::FxSet<ConceptName>> {
-        const MAX_SETS: usize = 64;
+        let max_sets: usize = if full_abox_seeded { 512 } else { 64 };
         const MAX_BLOCKABLE_SCANNED: usize = 64;
         if self.tableau.had_checker_error
             || self.tableau.had_incomplete_datatype_refutation
@@ -6149,9 +6149,9 @@ impl AlchReasoner {
         let def_plan = &self.compiled.definition_plan;
         let mut out: Vec<sroiq_syntax::FxSet<ConceptName>> = Vec::new();
         {
-            let mut seen: Vec<Vec<u32>> = Vec::new();
+            let mut seen: sroiq_syntax::FxSet<Vec<u32>> = sroiq_syntax::FxSet::default();
             let mut collect_node = |node: NodeId| -> bool {
-                if out.len() >= MAX_SETS {
+                if out.len() >= max_sets {
                     return false;
                 }
                 let mut set = sroiq_syntax::FxSet::default();
@@ -6169,11 +6169,10 @@ impl AlchReasoner {
                 }
                 let mut sig: Vec<u32> = set.iter().map(|c| c.as_u32()).collect();
                 sig.sort_unstable();
-                if !seen.contains(&sig) {
-                    seen.push(sig);
+                if seen.insert(sig) {
                     out.push(set);
                 }
-                out.len() < MAX_SETS
+                out.len() < max_sets
             };
             // Non-blockable (named & probe root) nodes first — never blocked.
             let mut has_room = true;
@@ -6279,7 +6278,7 @@ impl AlchReasoner {
     /// Compile the query expression against the original vocabulary and seed
     /// the complete ontology. Keep the reusable template untouched.
     fn check_source_probe(
-        &self,
+        &mut self,
         expression: Concept,
         individual: Option<IndividualName>,
         token: Option<&crate::cancel::CancellationToken>,
@@ -6287,6 +6286,7 @@ impl AlchReasoner {
         if token.is_some_and(|t| t.is_cancelled()) {
             return Err(crate::cancel::Cancelled);
         }
+        let is_tbox_probe = individual.is_none();
         let mut staged = (*self.compiled).clone();
         let individual = individual.unwrap_or_else(|| {
             staged
@@ -6304,10 +6304,35 @@ impl AlchReasoner {
         reasoner.disjunct_order = self.disjunct_order;
         reasoner.agenda_order = self.agenda_order;
         reasoner.iteration_limit = self.iteration_limit;
-        let verdict = match token {
-            Some(token) => reasoner.check_consistency_with_cancel(token),
-            None => Ok(reasoner.check_consistency()),
+        let verdict = if is_tbox_probe
+            && !self.compiled.blocking_backflow.has_nominal_sensitivity()
+            && !reasoner
+                .compiled
+                .blocking_backflow
+                .has_nominal_sensitivity()
+            && self.base_abox_known_consistent
+            && self.compiled.individual_count > 0
+        {
+            // Disjoint-union isolation: the base ABox is already proved
+            // consistent and nominal-free, so a fresh TBox probe individual
+            // cannot interact with existing ABox individuals. Seed only the
+            // newly appended clauses mentioning `individual`.
+            reasoner.base_abox_known_consistent = true;
+            reasoner.check_isolated_fresh_probe_consistency(
+                self.compiled.absorbed.len(),
+                individual,
+                token,
+            )
+        } else {
+            match token {
+                Some(token) => reasoner.check_consistency_with_cancel(token),
+                None => Ok(reasoner.check_consistency()),
+            }
         };
+        if matches!(verdict, Ok(Consistency::Consistent)) {
+            self.last_consistent_label_sets =
+                reasoner.extract_non_blocked_positive_label_sets(!is_tbox_probe);
+        }
         if matches!(verdict, Ok(Consistency::Unknown)) {
             let report = reasoner.consistency_report(Consistency::Unknown);
             tracing::debug!(
@@ -6322,6 +6347,150 @@ impl AlchReasoner {
             );
         }
         verdict
+    }
+
+    /// Disjoint-union-isolated consistency check for a fresh anonymous probe
+    /// individual appended to an already-consistent, nominal-free ontology.
+    /// Seeds only the probe individual and the newly appended clauses starting
+    /// at `base_clause_count`, avoiding O(|ABox|) re-seeding on every
+    /// definition-eliminated TBox probe.
+    fn check_isolated_fresh_probe_consistency(
+        &mut self,
+        base_clause_count: usize,
+        fresh_ind: IndividualName,
+        token: Option<&crate::cancel::CancellationToken>,
+    ) -> Result<Consistency, crate::cancel::Cancelled> {
+        self.active_cancel_token = token.cloned();
+        let mut preparation =
+            joint_datatypes::PreparationBudget::new(self.active_cancel_token.clone());
+        let Some(probe_node) = self.seed_nominal_node(fresh_ind) else {
+            self.active_cancel_token = None;
+            return Ok(Consistency::Unknown);
+        };
+        self.assert_and_propagate_ground(
+            GroundAtom::Nominal {
+                o: fresh_ind,
+                polarity: Polarity::Pos,
+                n: probe_node,
+            },
+            DependencySet::empty(),
+            Justification::Asserted {
+                axiom: self.compiled.synth_axiom,
+            },
+        );
+        let seeds: Vec<sroiq_syntax::ConceptName> = self
+            .compiled
+            .absorption
+            .nominal_seeds(fresh_ind)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        for concept in seeds {
+            if !preparation.charge() {
+                self.bulk_rule_cancelled = true;
+                self.active_cancel_token = None;
+                return Err(crate::cancel::Cancelled);
+            }
+            if self.seed_boundary_exceeded() {
+                self.active_cancel_token = None;
+                return Ok(Consistency::Unknown);
+            }
+            let canonical = self.tableau.abox.canonical(probe_node);
+            let premise = self
+                .tableau
+                .index
+                .nominal_proof(canonical, fresh_ind, Polarity::Pos)
+                .expect("seeded probe nominal retains its proof");
+            let source_axiom = self
+                .compiled
+                .absorption
+                .nominal_source(fresh_ind, concept)
+                .expect("absorbed probe superclass retains its source axiom");
+            self.assert_and_propagate_ground(
+                GroundAtom::Concept {
+                    c: concept,
+                    polarity: Polarity::Pos,
+                    n: canonical,
+                },
+                self.tableau.proof.deps_of(premise),
+                Justification::NominalAbsorption {
+                    source_axiom,
+                    premise,
+                },
+            );
+        }
+        self.inject_reflexive_self_loops_for_node(probe_node);
+        self.inject_universal_unit_clauses_for_node(probe_node);
+        for index in base_clause_count..self.compiled.absorbed.len() {
+            if !preparation.charge() {
+                self.bulk_rule_cancelled = true;
+                self.active_cancel_token = None;
+                return Err(crate::cancel::Cancelled);
+            }
+            if self.seed_boundary_exceeded() {
+                self.active_cancel_token = None;
+                return Ok(Consistency::Unknown);
+            }
+            let clause = {
+                let clause = &self.compiled.absorbed[index];
+                (clause.body.is_empty() && (clause.num_vars == 0 || clause.head.is_empty()))
+                    .then(|| clause.clone())
+            };
+            let Some(clause) = clause else {
+                continue;
+            };
+            if clause.head.len() > 1 {
+                if !self.enqueue_seed_firing(Firing::Clause {
+                    clause_id: clause.id,
+                    substitution: Substitution::EMPTY,
+                    premises: smallvec::smallvec![],
+                }) {
+                    self.active_cancel_token = None;
+                    return Ok(Consistency::Unknown);
+                }
+                continue;
+            }
+            if clause.head.is_empty() {
+                if !self.publish_request_clash(
+                    ClashKind::Bottom,
+                    smallvec::smallvec![],
+                    DependencySet::empty(),
+                    Justification::HyperResolution {
+                        clause: clause.id,
+                        premises: smallvec::smallvec![],
+                    },
+                    "unconditional empty-head clause",
+                    &mut preparation,
+                ) {
+                    self.active_cancel_token = None;
+                    return Ok(Consistency::Unknown);
+                }
+                continue;
+            }
+            for atom in clause.head {
+                if let Some(ground) = self.instantiate_atom(&atom, &Substitution::EMPTY) {
+                    let Some(premises) = self.named_term_premises(std::iter::once(&atom)) else {
+                        self.tableau.had_incomplete_role_provenance = true;
+                        self.active_cancel_token = None;
+                        return Ok(Consistency::Unknown);
+                    };
+                    let deps = self.deps_of_premises(&premises);
+                    if let GroundAtom::Role { r, from, to } = ground {
+                        self.tableau.add_edge(from, r, to);
+                    }
+                    self.assert_and_propagate_ground(
+                        ground,
+                        deps,
+                        Justification::HyperResolution {
+                            clause: clause.id,
+                            premises,
+                        },
+                    );
+                }
+            }
+        }
+        let verdict = self.run_to_saturation(token);
+        self.active_cancel_token = None;
+        verdict.map(|v| self.downgrade_incomplete_verdict(v))
     }
 
     /// Reusable named-satisfiability sibling — same shape as
@@ -7236,6 +7405,82 @@ impl AlchReasoner {
         // before any nominal/key merge. A post-merge equality matcher sees
         // only reflexive endpoints and cannot recover the merge decision's
         // dependencies from its null reflexivity proof.
+        // Compact `DifferentIndividuals` cliques of size >= 3 into one
+        // `DistinctGroup` instead of materialising k*(k-1)/2 explicit pairs
+        // and scanning `distinct_pairs` quadratically during seeding.
+        let mut compact_different_axioms: FxSet<AxiomId> = FxSet::default();
+        let large_different_axioms: Vec<(AxiomId, Vec<IndividualName>)> = self
+            .compiled
+            .source_ontology
+            .axioms()
+            .filter_map(|(axiom_id, axiom)| match axiom {
+                Axiom::DifferentIndividuals(individuals) if individuals.len() >= 3 => {
+                    Some((axiom_id, individuals.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (axiom_id, individuals) in large_different_axioms {
+            if !preparation.charge() {
+                self.bulk_rule_cancelled = true;
+                return;
+            }
+            if self.seed_boundary_exceeded() {
+                return;
+            }
+            let mut members = Vec::with_capacity(individuals.len());
+            let mut seen_nodes: FxSet<NodeId> = FxSet::default();
+            let mut has_duplicate = false;
+            for &ind in &individuals {
+                let Some(node) = self.seed_nominal_node(ind) else {
+                    return;
+                };
+                let canonical = self.tableau.abox.canonical(node);
+                if !seen_nodes.insert(canonical) {
+                    has_duplicate = true;
+                    break;
+                }
+                members.push(canonical);
+            }
+            if has_duplicate {
+                // Fall back to the absorbed pairwise clauses so an already
+                // violated axiom (e.g. `DifferentIndividuals(a, a, b)`) records
+                // the exact same immediate clash.
+                continue;
+            }
+            let outcome = self.tableau.assert_ground(
+                GroundAtom::Nominal {
+                    o: individuals[1],
+                    polarity: Polarity::Neg,
+                    n: members[0],
+                },
+                DependencySet::empty(),
+                Justification::Asserted { axiom: axiom_id },
+            );
+            let proof = outcome.proof_id().or_else(|| {
+                self.tableau
+                    .index
+                    .nominal_proof(members[0], individuals[1], Polarity::Neg)
+            });
+            let Some(proof) = proof else {
+                continue;
+            };
+            if self
+                .tableau
+                .add_distinct_group(
+                    members,
+                    0,
+                    DependencySet::empty(),
+                    proof,
+                    self.active_cancel_token.as_ref(),
+                )
+                .is_err()
+            {
+                self.bulk_rule_cancelled = true;
+                return;
+            }
+            compact_different_axioms.insert(axiom_id);
+        }
         for index in 0..self.compiled.absorbed.len() {
             if !preparation.charge() {
                 self.bulk_rule_cancelled = true;
@@ -7246,7 +7491,9 @@ impl AlchReasoner {
             }
             let inequality = {
                 let clause = &self.compiled.absorbed[index];
-                if !clause.head.is_empty() {
+                if !clause.head.is_empty()
+                    || compact_different_axioms.contains(&clause.source_axiom)
+                {
                     None
                 } else {
                     match clause.body.as_slice() {

@@ -1954,6 +1954,62 @@ impl ElClassifier {
         }
     }
 
+    /// Drop CR3 (`A ⊑ ∃r.B`) rules whose role `r` (and all roles reachable from
+    /// `r` via subroles or chains) has no active consumer in static TBox
+    /// classification (no CR4, forall, domain, range, inverse, functional,
+    /// bottom, or ABox role assertion). Sound because every model of the pruned
+    /// ontology extends conservatively by adding a fresh total witness `w` with
+    /// `(x, w) ∈ r^I'` for all `x` and inert roles `r`.
+    fn without_inert_cr3_roles(mut self) -> Self {
+        if !self.told_bottoms.is_empty() || !self.individual_nodes.is_empty() {
+            return self;
+        }
+        let mut active: FxSet<RoleName> = FxSet::default();
+        active.extend(self.cr4_by_role.keys().copied());
+        active.extend(self.forall_by_role.keys().copied());
+        active.extend(self.domain_by_role.keys().copied());
+        active.extend(self.range_by_role.keys().copied());
+        active.extend(self.inverse_of.keys().copied());
+        active.extend(self.func_supers.keys().copied());
+        active.extend(self.functional.iter().copied());
+        // Backward reachability: if `r ⊑ s` or `r1 ∘ r2 ⊑ s` and `s` is active,
+        // then `r` (or `r1`, `r2`) can feed `s` and is therefore also active.
+        if !active.is_empty() {
+            let mut reverse_edges: FxMap<RoleName, Vec<RoleName>> = FxMap::default();
+            for (&r, supers) in &self.sub_role {
+                for &s in supers {
+                    reverse_edges.entry(s).or_default().push(r);
+                }
+            }
+            for (&r1, pairs) in &self.chain_by_first {
+                for &(r2, s) in pairs {
+                    reverse_edges.entry(s).or_default().push(r1);
+                    reverse_edges.entry(s).or_default().push(r2);
+                }
+            }
+            let mut stack: Vec<RoleName> = active.iter().copied().collect();
+            while let Some(s) = stack.pop() {
+                if let Some(preds) = reverse_edges.get(&s) {
+                    for &p in preds {
+                        if active.insert(p) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if active.is_empty() {
+            for row in &mut self.cr3_by_lhs {
+                row.clear();
+            }
+        } else {
+            for row in &mut self.cr3_by_lhs {
+                row.retain(|(r, _)| active.contains(r));
+            }
+        }
+        self
+    }
+
     /// Extend the rule indexes IN PLACE with the clauses appended to
     /// `prog` since `snap` was captured. Equivalent to rebuilding via
     /// [`Self::new`] and porting the live S/R state over — which the
@@ -5276,7 +5332,9 @@ pub(crate) fn classify_validated_with_cancel(
     let (prog, _next_fresh) = normalize(&expanded);
     let bottoms: FxSet<ConceptName> = prog.bottoms.iter().copied().collect();
 
-    let mut cls = ElClassifier::new(&prog).without_s_inverse();
+    let mut cls = ElClassifier::new(&prog)
+        .without_s_inverse()
+        .without_inert_cr3_roles();
     for &b in &bottoms {
         cls.unsat.insert(b);
     }

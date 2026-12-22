@@ -671,52 +671,106 @@ impl std::error::Error for XmlParseError {}
 /// a [`XmlParseError::Structure`] error rather than being silently
 /// skipped, so unsupported shapes are loud.
 pub fn parse_owlxml(input: &str) -> Result<Ontology, XmlParseError> {
-    let mut tokens = XmlLexer::new(input).tokens()?;
-    // Consume from the END via `pop()` — the parser used to
-    // `remove(0)` per token, shifting the whole remaining buffer left
-    // every time (quadratic: ~75 GB of memcpy on GALEN's 36 MB XML,
-    // ~26% of the end-to-end instruction count; callgrind 2026-06).
-    tokens.reverse();
-    skip_xml_declaration(&mut tokens);
-    skip_whitespace_text(&mut tokens);
-    let mut root = take_element(&mut tokens, "Ontology")?;
+    let mut lexer = XmlLexer::new(input);
+    // Stream top-level children of `<Ontology>` one axiom at a time instead of
+    // tokenizing the entire document into a `Vec<XmlToken>` and materializing a
+    // full-file DOM tree. Peak parser memory stays O(single axiom) even on
+    // multi-hundred-MiB OWL/XML files, and inert annotation axioms are skipped
+    // without allocating any DOM nodes.
+    let root_attrs = loop {
+        match lexer.next_token()? {
+            None => return Err(XmlParseError::Lex("unexpected EOF".into())),
+            Some(XmlToken::ProcessingInstruction) => continue,
+            Some(XmlToken::Text(t)) if t.trim().is_empty() => continue,
+            Some(XmlToken::ElementOpen {
+                name,
+                attrs,
+                self_closing,
+            }) => {
+                if name != "Ontology" {
+                    return Err(XmlParseError::Structure(format!(
+                        "expected <Ontology>, got <{name}>"
+                    )));
+                }
+                if self_closing {
+                    return Ok(Ontology::new());
+                }
+                break attrs;
+            }
+            Some(other) => {
+                return Err(XmlParseError::Lex(format!(
+                    "expected element start, got {other:?}"
+                )));
+            }
+        }
+    };
 
-    // Real-world `.owx` (OWL API / Protégé / ORE) compacts entity IRIs with
-    // `<Prefix>` declarations + `abbreviatedIRI="pfx:Local"` and may use
-    // relative `IRI` against `xml:base`. The rest of the parser only knows
-    // `IRI="..."`, so resolve everything to absolute IRIs up front (one tree
-    // walk) and leave the downstream parse untouched.
-    let prefixes = collect_prefixes(&root);
-    let base = root.attribute("xml:base").map(str::to_string);
-    expand_iris(&mut root, &prefixes, base.as_deref())?;
-
+    let base = root_attrs
+        .iter()
+        .find_map(|(k, v)| (*k == "xml:base").then(|| v.to_string()));
+    let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
     let mut ontology = Ontology::new();
-    for child in root.children {
-        if let XmlNode::Element(elem) = child {
-            parse_top_level(&mut ontology, &elem)?;
-        }
-    }
-    Ok(ontology)
-}
 
-/// Collect `<Prefix name="pfx" IRI="ns"/>` declarations from the ontology
-/// root into a `pfx -> ns` map. The default prefix has `name=""`.
-fn collect_prefixes(root: &XmlElement) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for child in root.children() {
-        if child.name == "Prefix"
-            && let (Some(name), Some(iri)) = (child.attribute("name"), child.attribute("IRI"))
-        {
-            // OWL/XML writes the prefix name without the trailing colon
-            // ("owl"); tolerate a stray trailing colon just in case.
-            map.insert(name.trim_end_matches(':').to_string(), iri.to_string());
+    loop {
+        match lexer.next_token()? {
+            None => return Err(XmlParseError::Lex("unclosed element <Ontology>".into())),
+            Some(XmlToken::ProcessingInstruction) => continue,
+            Some(XmlToken::Text(t)) if t.trim().is_empty() => continue,
+            Some(XmlToken::Text(_)) => continue,
+            Some(XmlToken::ElementClose(close_name)) => {
+                if close_name == "Ontology" {
+                    return Ok(ontology);
+                }
+                return Err(XmlParseError::Lex(format!(
+                    "mismatched close tag </{close_name}> in <Ontology>"
+                )));
+            }
+            Some(XmlToken::ElementOpen {
+                name,
+                attrs,
+                self_closing,
+            }) => match name {
+                "Prefix" => {
+                    let mut pfx_name = None;
+                    let mut pfx_iri = None;
+                    for (k, v) in attrs {
+                        if k == "name" {
+                            pfx_name = Some(v);
+                        } else if k == "IRI" {
+                            pfx_iri = Some(v);
+                        }
+                    }
+                    if let (Some(pname), Some(piri)) = (pfx_name, pfx_iri) {
+                        prefixes.insert(
+                            pname.trim_end_matches(':').to_string(),
+                            piri.into_owned(),
+                        );
+                    }
+                    if !self_closing {
+                        lexer.skip_element_body("Prefix")?;
+                    }
+                }
+                "AnnotationAssertion"
+                | "AnnotationPropertyDomain"
+                | "AnnotationPropertyRange"
+                | "SubAnnotationPropertyOf"
+                | "Annotation" => {
+                    if !self_closing {
+                        lexer.skip_element_body(name)?;
+                    }
+                }
+                _ => {
+                    let mut elem = parse_element_streaming(&mut lexer, name, attrs, self_closing)?;
+                    expand_iris(&mut elem, &prefixes, base.as_deref())?;
+                    parse_top_level(&mut ontology, &elem)?;
+                }
+            },
         }
     }
-    map
 }
 
 /// Resolve `abbreviatedIRI` and base-relative `IRI` attributes to absolute
-/// IRIs across the whole element tree, in place.
+/// IRIs across a single axiom element subtree, in place.
 fn expand_iris(
     elem: &mut XmlElement,
     prefixes: &BTreeMap<String, String>,
@@ -786,22 +840,6 @@ fn resolve_against_base(rel: &str, base: &str) -> String {
         format!("{base_no_frag}#{frag}")
     } else {
         format!("{base}{rel}")
-    }
-}
-
-fn skip_xml_declaration(tokens: &mut Vec<XmlToken>) {
-    if let Some(XmlToken::ProcessingInstruction(_)) = tokens.last() {
-        tokens.pop();
-    }
-}
-
-fn skip_whitespace_text(tokens: &mut Vec<XmlToken>) {
-    while let Some(XmlToken::Text(s)) = tokens.last() {
-        if s.trim().is_empty() {
-            tokens.pop();
-        } else {
-            break;
-        }
     }
 }
 
@@ -1689,78 +1727,64 @@ fn parse_individual(
     }
 }
 
-fn take_element(
-    tokens: &mut Vec<XmlToken>,
-    expected_name: &str,
+fn parse_element_streaming<'a>(
+    lexer: &mut XmlLexer<'a>,
+    name: &'a str,
+    attrs: Vec<(&'a str, std::borrow::Cow<'a, str>)>,
+    self_closing: bool,
 ) -> Result<XmlElement, XmlParseError> {
-    skip_whitespace_text(tokens);
-    let elem = parse_element_from_tokens(tokens)?;
-    if elem.name != expected_name {
-        return Err(XmlParseError::Structure(format!(
-            "expected <{expected_name}>, got <{}>",
-            elem.name
-        )));
-    }
-    Ok(elem)
-}
-
-fn parse_element_from_tokens(tokens: &mut Vec<XmlToken>) -> Result<XmlElement, XmlParseError> {
-    let head = match tokens.pop() {
-        Some(t) => t,
-        None => return Err(XmlParseError::Lex("unexpected EOF".into())),
-    };
-    let (name, attrs, self_closing) = match head {
-        XmlToken::ElementOpen {
-            name,
-            attrs,
-            self_closing,
-        } => (name, attrs, self_closing),
-        other => {
-            return Err(XmlParseError::Lex(format!(
-                "expected element start, got {other:?}"
-            )));
-        }
-    };
+    let owned_attrs: Vec<(String, String)> = attrs
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_owned()))
+        .collect();
     if self_closing {
         return Ok(XmlElement {
-            name,
-            attrs,
+            name: name.to_string(),
+            attrs: owned_attrs,
             children: Vec::new(),
         });
     }
     let mut children: Vec<XmlNode> = Vec::new();
     loop {
-        skip_whitespace_text(tokens);
-        let Some(t) = tokens.last() else {
+        let Some(tok) = lexer.next_token()? else {
             return Err(XmlParseError::Lex(format!("unclosed element <{name}>")));
         };
-        match t {
+        match tok {
             XmlToken::ElementClose(close_name) => {
-                if close_name == &name {
-                    tokens.pop();
+                if close_name == name {
                     return Ok(XmlElement {
-                        name,
-                        attrs,
+                        name: name.to_string(),
+                        attrs: owned_attrs,
                         children,
                     });
-                } else {
-                    return Err(XmlParseError::Lex(format!(
-                        "mismatched close tag </{close_name}> in <{name}>"
-                    )));
                 }
+                return Err(XmlParseError::Lex(format!(
+                    "mismatched close tag </{close_name}> in <{name}>"
+                )));
             }
-            XmlToken::ElementOpen { .. } => {
-                let child = parse_element_from_tokens(tokens)?;
+            XmlToken::ElementOpen {
+                name: child_name,
+                attrs: child_attrs,
+                self_closing: child_self_closing,
+            } => {
+                // Drop semantically inert `<Annotation>` subtrees on the fly
+                // without building intermediate DOM nodes.
+                if child_name == "Annotation" {
+                    if !child_self_closing {
+                        lexer.skip_element_body("Annotation")?;
+                    }
+                    continue;
+                }
+                let child =
+                    parse_element_streaming(lexer, child_name, child_attrs, child_self_closing)?;
                 children.push(XmlNode::Element(child));
             }
-            XmlToken::Text(_) => {
-                if let Some(XmlToken::Text(s)) = tokens.pop() {
-                    children.push(XmlNode::Text(s));
+            XmlToken::Text(s) => {
+                if !s.trim().is_empty() {
+                    children.push(XmlNode::Text(s.into_owned()));
                 }
             }
-            _ => {
-                tokens.pop(); // discard PIs / unknown
-            }
+            XmlToken::ProcessingInstruction => {}
         }
     }
 }
@@ -1815,20 +1839,16 @@ impl XmlElement {
     }
 }
 
-#[derive(Debug, Clone)]
-enum XmlToken {
+#[derive(Debug)]
+enum XmlToken<'a> {
     ElementOpen {
-        name: String,
-        attrs: Vec<(String, String)>,
+        name: &'a str,
+        attrs: Vec<(&'a str, std::borrow::Cow<'a, str>)>,
         self_closing: bool,
     },
-    ElementClose(String),
-    Text(String),
-    /// `<?xml ... ?>` and other XML processing instructions. We
-    /// retain the variant so the lexer can return one and the parser
-    /// can drop it; the body string is only kept for diagnostics.
-    #[allow(dead_code)]
-    ProcessingInstruction(String),
+    ElementClose(&'a str),
+    Text(std::borrow::Cow<'a, str>),
+    ProcessingInstruction,
 }
 
 struct XmlLexer<'a> {
@@ -1841,27 +1861,91 @@ impl<'a> XmlLexer<'a> {
         Self { src, pos: 0 }
     }
 
-    fn tokens(mut self) -> Result<Vec<XmlToken>, XmlParseError> {
-        let mut out = Vec::new();
-        while self.pos < self.src.len() {
+    fn next_token(&mut self) -> Result<Option<XmlToken<'a>>, XmlParseError> {
+        self.skip_comment_or_doctype();
+        if self.pos >= self.src.len() {
+            return Ok(None);
+        }
+        let bytes = self.src.as_bytes();
+        if bytes[self.pos] == b'<' {
+            if self.starts_with("<?") {
+                self.skip_pi()?;
+                Ok(Some(XmlToken::ProcessingInstruction))
+            } else if self.starts_with("</") {
+                Ok(Some(XmlToken::ElementClose(self.read_close_tag()?)))
+            } else {
+                Ok(Some(self.read_open_tag()?))
+            }
+        } else {
+            Ok(Some(XmlToken::Text(self.read_text())))
+        }
+    }
+
+    /// Skip the balanced body of an already-opened element without allocating
+    /// any attribute vectors, unescaped strings, or DOM nodes.
+    fn skip_element_body(&mut self, expected_root: &str) -> Result<(), XmlParseError> {
+        let mut depth: usize = 1;
+        while depth > 0 {
             self.skip_comment_or_doctype();
             if self.pos >= self.src.len() {
-                break;
+                return Err(XmlParseError::Lex(format!(
+                    "unclosed element <{expected_root}>"
+                )));
             }
             let bytes = self.src.as_bytes();
             if bytes[self.pos] == b'<' {
                 if self.starts_with("<?") {
-                    out.push(XmlToken::ProcessingInstruction(self.read_pi()?));
+                    self.skip_pi()?;
                 } else if self.starts_with("</") {
-                    out.push(XmlToken::ElementClose(self.read_close_tag()?));
+                    let close_name = self.read_close_tag()?;
+                    depth -= 1;
+                    if depth == 0 && close_name != expected_root {
+                        return Err(XmlParseError::Lex(format!(
+                            "mismatched close tag </{close_name}> in <{expected_root}>"
+                        )));
+                    }
                 } else {
-                    out.push(self.read_open_tag()?);
+                    let self_closing = self.skip_open_tag()?;
+                    if !self_closing {
+                        depth += 1;
+                    }
                 }
             } else {
-                out.push(XmlToken::Text(self.read_text()));
+                while self.pos < self.src.len() && bytes[self.pos] != b'<' {
+                    self.pos += 1;
+                }
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    fn skip_open_tag(&mut self) -> Result<bool, XmlParseError> {
+        self.pos += 1; // skip '<'
+        let bytes = self.src.as_bytes();
+        while self.pos < self.src.len() {
+            match bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    while self.pos < self.src.len() && bytes[self.pos] != b'"' {
+                        self.pos += 1;
+                    }
+                    if self.pos >= self.src.len() {
+                        return Err(XmlParseError::Lex("unterminated attribute value".into()));
+                    }
+                    self.pos += 1;
+                }
+                b'/' if self.pos + 1 < self.src.len() && bytes[self.pos + 1] == b'>' => {
+                    self.pos += 2;
+                    return Ok(true);
+                }
+                b'>' => {
+                    self.pos += 1;
+                    return Ok(false);
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(XmlParseError::Lex("unterminated element tag".into()))
     }
 
     fn skip_comment_or_doctype(&mut self) {
@@ -1897,17 +1981,16 @@ impl<'a> XmlLexer<'a> {
         }
     }
 
-    fn read_pi(&mut self) -> Result<String, XmlParseError> {
+    fn skip_pi(&mut self) -> Result<(), XmlParseError> {
         // Consume up to '?>'.
-        let start = self.pos;
         let end = self.src[self.pos..]
             .find("?>")
             .ok_or_else(|| XmlParseError::Lex("unterminated processing instruction".into()))?;
         self.pos = self.pos + end + 2;
-        Ok(self.src[start..self.pos].to_string())
+        Ok(())
     }
 
-    fn read_close_tag(&mut self) -> Result<String, XmlParseError> {
+    fn read_close_tag(&mut self) -> Result<&'a str, XmlParseError> {
         // Consume "</name>".
         self.pos += 2; // skip "</"
         let bytes = self.src.as_bytes();
@@ -1918,7 +2001,7 @@ impl<'a> XmlLexer<'a> {
         {
             self.pos += 1;
         }
-        let name = self.src[name_start..self.pos].to_string();
+        let name = &self.src[name_start..self.pos];
         // Skip whitespace and >.
         while self.pos < self.src.len() && bytes[self.pos] != b'>' {
             self.pos += 1;
@@ -1931,7 +2014,7 @@ impl<'a> XmlLexer<'a> {
         Ok(name)
     }
 
-    fn read_open_tag(&mut self) -> Result<XmlToken, XmlParseError> {
+    fn read_open_tag(&mut self) -> Result<XmlToken<'a>, XmlParseError> {
         // Consume "<name attr=\"...\" ... (/?)>".
         self.pos += 1; // skip "<"
         let bytes = self.src.as_bytes();
@@ -1943,7 +2026,7 @@ impl<'a> XmlLexer<'a> {
         {
             self.pos += 1;
         }
-        let name = self.src[name_start..self.pos].to_string();
+        let name = &self.src[name_start..self.pos];
         let mut attrs = Vec::new();
         loop {
             self.skip_whitespace();
@@ -1985,7 +2068,7 @@ impl<'a> XmlLexer<'a> {
                     "malformed attribute in <{name}>"
                 )));
             }
-            let attr_name = self.src[attr_start..self.pos].to_string();
+            let attr_name = &self.src[attr_start..self.pos];
             self.skip_whitespace();
             if self.pos >= self.src.len() || self.src.as_bytes()[self.pos] != b'=' {
                 return Err(XmlParseError::Lex(format!(
@@ -2009,27 +2092,32 @@ impl<'a> XmlLexer<'a> {
                     "unterminated attribute value for `{attr_name}` in <{name}>"
                 )));
             }
-            let raw = self.src[val_start..self.pos].to_string();
+            let raw = &self.src[val_start..self.pos];
             self.pos += 1; // skip closing '"'
-            attrs.push((attr_name, unescape_xml(&raw)));
+            attrs.push((attr_name, unescape_xml_cow(raw)));
         }
     }
 
-    fn read_text(&mut self) -> String {
+    fn read_text(&mut self) -> std::borrow::Cow<'a, str> {
         let start = self.pos;
         while self.pos < self.src.len() && self.src.as_bytes()[self.pos] != b'<' {
             self.pos += 1;
         }
-        unescape_xml(&self.src[start..self.pos])
+        unescape_xml_cow(&self.src[start..self.pos])
     }
 }
 
-fn unescape_xml(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+fn unescape_xml_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('&') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
 }
 
 #[cfg(test)]

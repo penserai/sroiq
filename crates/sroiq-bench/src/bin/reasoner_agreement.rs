@@ -425,6 +425,9 @@ fn load_ontology(path: &std::path::Path) -> Result<Ontology, String> {
     {
         xml::parse_owlxml(&text)
             .map_err(|error| format!("parse OWL/XML {}: {error:?}", path.display()))
+    } else if text.len() >= 5 * 1024 * 1024 && std::env::var("SROIQ_SERIAL_PARSE").is_err() {
+        sroiq_io::parallel::parse(&text)
+            .map_err(|errors| format!("parse OFN {}: {errors:?}", path.display()))
     } else {
         ofn::parse(&text).map_err(|errors| format!("parse OFN {}: {errors:?}", path.display()))
     }

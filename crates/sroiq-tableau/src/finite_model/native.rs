@@ -6,19 +6,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-const OWNERS: usize = 4;
-// Matches four existing 256 MiB native attempts, now including idle owners and
-// overlapping source generations. Reservations bound peak allocator bytes.
-const BYTES: usize = 1024 * 1024 * 1024;
+const OWNERS: usize = 8;
+// Eight 256 MiB native attempts across base + prefix-specialized carriers so
+// prefix retained solvers never evict base-carrier learned state.
+const BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 // Independent sessions previously each received the full lineage allowance,
 // which made aggregate native memory unbounded in a multi-tenant process. Keep
 // the narrow per-lineage cap above and add one process authority for every
 // retained and stateless candidate solver. Admission failure is an optimization
 // miss; the complete tableau remains available to callers.
-const DEFAULT_PROCESS_OWNERS: usize = 8;
+const DEFAULT_PROCESS_OWNERS: usize = 12;
 const MAX_PROCESS_OWNERS: usize = 64;
-const DEFAULT_PROCESS_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const DEFAULT_PROCESS_BYTES: usize = 3 * 1024 * 1024 * 1024;
 const MAX_PROCESS_BYTES_U64: u64 = 16 * 1024 * 1024 * 1024;
 const DEFAULT_PROCESS_WAIT_MS: u64 = 10;
 const MAX_PROCESS_WAIT_MS: u64 = 1_000;
@@ -512,6 +512,30 @@ impl Execution {
         budget: &Budget<'_>,
     ) -> (Result<ModelWitness, CandidateMiss>, bool) {
         let (base_vars, base_clauses, base_literals) = self.program.base_shape();
+        if let Ok((assumptions, n)) = self.program.cell_assumptions(query) {
+            let result = (|| {
+                self.program.check_native_request(source, budget)?;
+                let solving = Instant::now();
+                let assignment = self.solver.solve_overlay(
+                    self.program.base_clauses(),
+                    base_vars,
+                    &[],
+                    base_vars,
+                    &assumptions[..n],
+                    budget,
+                )?;
+                self.program.accept_native_assignment(
+                    source,
+                    query,
+                    &assignment,
+                    base_vars,
+                    base_clauses,
+                    solving.elapsed(),
+                    budget,
+                )
+            })();
+            return (result, false);
+        }
         let next_bound = self
             .variables
             .checked_sub(base_vars)
@@ -585,7 +609,24 @@ struct State {
     source_epoch: Option<u64>,
     program_epoch: u64,
     program: Option<Arc<PreparedCandidate>>,
+    prefix_program: Option<Arc<PreparedCandidate>>,
+    prefix2_program: Option<Arc<PreparedCandidate>>,
     idle: Vec<Execution>,
+}
+impl State {
+    fn matches_program(&self, program: &Arc<PreparedCandidate>) -> bool {
+        self.program
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, program))
+            || self
+                .prefix_program
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, program))
+            || self
+                .prefix2_program
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, program))
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -593,6 +634,8 @@ impl Default for State {
             source_epoch: Some(0),
             program_epoch: 0,
             program: None,
+            prefix_program: None,
+            prefix2_program: None,
             idle: Vec::new(),
         }
     }
@@ -781,6 +824,8 @@ impl NativePool {
             let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
             s.source_epoch = s.source_epoch.and_then(|n| n.checked_add(1));
             s.program = None;
+            s.prefix_program = None;
+            s.prefix2_program = None;
             (
                 std::mem::take(&mut s.idle),
                 s.source_epoch.unwrap_or(u64::MAX),
@@ -800,6 +845,8 @@ impl NativePool {
             } else {
                 s.source_epoch = None;
                 s.program = None;
+                s.prefix_program = None;
+                s.prefix2_program = None;
             }
             std::mem::take(&mut s.idle)
         };
@@ -830,8 +877,82 @@ impl NativePool {
             } else {
                 s.source_epoch = None;
                 s.program = None;
+                s.prefix_program = None;
+                s.prefix2_program = None;
             }
             std::mem::take(&mut s.idle)
+        };
+        drop(old);
+        self.available.notify_all();
+    }
+    pub(crate) fn install_prefix(&self, epoch: u64, program: Option<Arc<PreparedCandidate>>) {
+        let old = {
+            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if s.source_epoch != Some(epoch) {
+                return;
+            }
+            if s.prefix_program
+                .as_ref()
+                .zip(program.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return;
+            }
+            if let Some(next) = s.program_epoch.checked_add(1) {
+                s.program_epoch = next;
+                s.prefix_program = program;
+            } else {
+                s.source_epoch = None;
+                s.program = None;
+                s.prefix_program = None;
+                s.prefix2_program = None;
+            }
+            let mut evicted = Vec::new();
+            let mut i = 0;
+            while i < s.idle.len() {
+                if s.matches_program(&s.idle[i].program) {
+                    i += 1;
+                } else {
+                    evicted.push(s.idle.swap_remove(i));
+                }
+            }
+            evicted
+        };
+        drop(old);
+        self.available.notify_all();
+    }
+    pub(crate) fn install_prefix2(&self, epoch: u64, program: Option<Arc<PreparedCandidate>>) {
+        let old = {
+            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if s.source_epoch != Some(epoch) {
+                return;
+            }
+            if s.prefix2_program
+                .as_ref()
+                .zip(program.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return;
+            }
+            if let Some(next) = s.program_epoch.checked_add(1) {
+                s.program_epoch = next;
+                s.prefix2_program = program;
+            } else {
+                s.source_epoch = None;
+                s.program = None;
+                s.prefix_program = None;
+                s.prefix2_program = None;
+            }
+            let mut evicted = Vec::new();
+            let mut i = 0;
+            while i < s.idle.len() {
+                if s.matches_program(&s.idle[i].program) {
+                    i += 1;
+                } else {
+                    evicted.push(s.idle.swap_remove(i));
+                }
+            }
+            evicted
         };
         drop(old);
         self.available.notify_all();
@@ -1083,11 +1204,9 @@ impl NativePool {
     ) -> Result<((u64, u64), Execution), CandidateMiss> {
         loop {
             budget.check()?;
-            let (key, execution) = {
+            let (key, execution, has_idle) = {
                 let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if s.source_epoch != Some(epoch)
-                    || !s.program.as_ref().is_some_and(|p| Arc::ptr_eq(p, program))
-                {
+                if s.source_epoch != Some(epoch) || !s.matches_program(program) {
                     self.counts.stale.fetch_add(1, Ordering::Relaxed);
                     return Err(CandidateMiss::Unsupported);
                 }
@@ -1099,7 +1218,7 @@ impl NativePool {
                             && e._ticket.bytes == budget.limits.sat_bytes
                     })
                     .map(|i| s.idle.swap_remove(i));
-                ((epoch, s.program_epoch), found)
+                ((epoch, s.program_epoch), found, !s.idle.is_empty())
             };
             if let Some(execution) = execution {
                 self.counts.reused.fetch_add(1, Ordering::Relaxed);
@@ -1113,7 +1232,7 @@ impl NativePool {
                     .unwrap_or_else(|p| p.into_inner());
                 !self.admission.fits(&usage, budget.limits.sat_bytes)
             };
-            if lineage_full {
+            if lineage_full && !has_idle {
                 self.wait_for_lineage(epoch, program)?;
                 continue;
             }
@@ -1162,12 +1281,7 @@ impl NativePool {
         program: &Arc<PreparedCandidate>,
     ) -> Result<(), CandidateMiss> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.source_epoch != Some(epoch)
-            || !state
-                .program
-                .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, program))
-        {
+        if state.source_epoch != Some(epoch) || !state.matches_program(program) {
             self.counts.stale.fetch_add(1, Ordering::Relaxed);
             return Err(CandidateMiss::Unsupported);
         }
@@ -1179,14 +1293,29 @@ impl NativePool {
     }
     fn recycle(&self, key: (u64, u64), execution: Execution) {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let is_prefix = s
+            .prefix_program
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &execution.program))
+            || s.prefix2_program
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &execution.program));
+        let prefix_idle = if is_prefix {
+            s.idle
+                .iter()
+                .filter(|e| Arc::ptr_eq(&e.program, &execution.program))
+                .count()
+        } else {
+            0
+        };
         if s.source_epoch == Some(key.0)
             && s.program_epoch == key.1
-            && s.program
-                .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &execution.program))
+            && s.matches_program(&execution.program)
             && s.idle.len() < OWNERS
         {
-            s.idle.push(execution);
+            if !is_prefix || prefix_idle < 6 {
+                s.idle.push(execution);
+            }
         } else {
             self.counts.stale.fetch_add(1, Ordering::Relaxed);
         }

@@ -143,6 +143,18 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.shared_saturated_abox_harvest_sound
 #print axioms SroiqProofs.isolated_fresh_probe_equisatisfiable
 
+-- Theorem 13: Track 11 Inert RHS Existential Elimination, Positive 1-Element Consistency,
+-- Step-1 Satisfiability Caching & Frontier Pre-Filter Partition, Retained Prefix-Cell
+-- Assumption Witnessing, Signed Equivalence Clause Quotienting, & Streaming XML / Chunked OFN
+#print axioms SroiqProofs.inert_rhs_exists_role_taxonomy_invariant
+#print axioms SroiqProofs.positive_total_one_element_consistent
+#print axioms SroiqProofs.step2_known_satisfiable_shortcut_exact
+#print axioms SroiqProofs.frontier_partition_exact
+#print axioms SroiqProofs.prefix_cell_assumption_refutes_subsumption
+#print axioms SroiqProofs.equiv_clause_reduction_preserves_sat
+#print axioms SroiqProofs.streaming_annotation_filter_models_equiv
+#print axioms SroiqProofs.parallel_chunk_models_equiv
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)

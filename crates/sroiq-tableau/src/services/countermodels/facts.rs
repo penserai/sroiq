@@ -153,13 +153,24 @@ impl CheckedFacts {
     /// class_words), with a fixed work cap; it does not scan all query pairs.
     /// Publish only a completed delta, so cancellation/limits leave no partial
     /// authority. Every input interpretation has already passed source checking.
+    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
         model: &OwnedValidatedModel,
         budget: Option<&Budget<'_>>,
         max_work: usize,
     ) -> Result<(), CandidateMiss> {
-        let result = self.delta(model, budget, max_work);
+        self.observe_from(model, 0, budget, max_work)
+    }
+
+    pub(super) fn observe_from(
+        &mut self,
+        model: &OwnedValidatedModel,
+        start_object: usize,
+        budget: Option<&Budget<'_>>,
+        max_work: usize,
+    ) -> Result<(), CandidateMiss> {
+        let result = self.delta(model, start_object, budget, max_work);
         match result {
             Ok((sat, pairs, work)) => {
                 let mut added = 0u64;
@@ -190,6 +201,7 @@ impl CheckedFacts {
     fn delta(
         &self,
         model: &OwnedValidatedModel,
+        start_object: usize,
         budget: Option<&Budget<'_>>,
         max_work: usize,
     ) -> Result<(Vec<u64>, Vec<u64>, usize), CandidateMiss> {
@@ -220,14 +232,11 @@ impl CheckedFacts {
         let mut sat = zeroes(self.words).ok_or(CandidateMiss::Budget)?;
         let mut pairs = zeroes(self.classes * self.words).ok_or(CandidateMiss::Budget)?;
         let mut positive = zeroes(self.words).ok_or(CandidateMiss::Budget)?;
-        for x in 0..objects {
-            if let Some(b) = budget {
-                b.check()?;
-            }
+        for x in start_object.min(objects)..objects {
+            charge(self.concepts)?;
             positive.fill(0);
             positive[self.concepts / 64] |= 1 << (self.concepts % 64);
             for c in 0..self.concepts {
-                charge(1)?;
                 if self.public[c / 64] & (1 << (c % 64)) != 0
                     && model.class_member(ConceptName::from_raw(c as u32), x)
                 {
@@ -237,10 +246,13 @@ impl CheckedFacts {
             for k in 0..self.words {
                 sat[k] |= positive[k];
                 let mut classes = positive[k];
+                if classes == 0 {
+                    continue;
+                }
+                charge((classes.count_ones() as usize) * self.words)?;
                 while classes != 0 {
                     let a = 64 * k + classes.trailing_zeros() as usize;
                     classes &= classes - 1;
-                    charge(self.words)?;
                     for j in 0..self.words {
                         pairs[a * self.words + j] |= self.public[j] & !positive[j];
                     }

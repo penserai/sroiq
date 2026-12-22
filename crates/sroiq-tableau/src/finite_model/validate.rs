@@ -482,13 +482,16 @@ impl<'a, const SPARSE: bool> Evaluator<'a, '_, Interpretation, SPARSE> {
                     SubRoleExpression::Chain(rs) => {
                         let mut paths = self.relation(rs[0])?;
                         for r in &rs[1..] {
+                            let step = self.relation(*r)?;
+                            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+                            for (y, z) in step {
+                                adj[y].push(z);
+                            }
                             let mut next = BTreeSet::new();
                             for &(x, y) in &paths {
-                                for z in 0..n {
+                                for &z in &adj[y] {
                                     self.budget.tick()?;
-                                    if self.edge(*r, y, z) {
-                                        next.insert((x, z));
-                                    }
+                                    next.insert((x, z));
                                 }
                             }
                             paths = next;
@@ -536,12 +539,18 @@ impl<'a, const SPARSE: bool> Evaluator<'a, '_, Interpretation, SPARSE> {
                 counts.iter().all(|&c| c <= 1)
             }
             Axiom::TransitiveObjectProperty(r) => {
+                let rel = self.relation(*r)?;
+                let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+                for &(x, y) in &rel {
+                    adj[x].push(y);
+                }
                 let mut valid = true;
-                for (x, y) in self.relation(*r)? {
-                    for z in 0..n {
+                'trans: for &(x, y) in &rel {
+                    for &z in &adj[y] {
                         self.budget.tick()?;
-                        if self.edge(*r, y, z) && !self.edge(*r, x, z) {
+                        if !rel.contains(&(x, z)) {
                             valid = false;
+                            break 'trans;
                         }
                     }
                 }

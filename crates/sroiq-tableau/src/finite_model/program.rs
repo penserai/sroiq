@@ -170,6 +170,34 @@ impl PreparedCandidate {
             free_cell: Some(interpretation.objects),
         })
     }
+
+    pub(crate) fn prepare_prefix_with_budget(
+        source: Arc<Ontology>,
+        prefix: &OwnedValidatedModel,
+        additional_objects: usize,
+        budget: &Budget<'_>,
+    ) -> Result<Self, CandidateMiss> {
+        budget.check()?;
+        if !Arc::ptr_eq(prefix.source(), &source) || additional_objects == 0 {
+            return Err(CandidateMiss::Rejected);
+        }
+        let _phase = budget.phase(Phase::Program);
+        let interpretation = prefix.expanded_with_budget(budget)?;
+        let (data, arena) =
+            candidate::prepare_prefix(&source, &interpretation, additional_objects, budget)?;
+        let data = super::specialize::reduce(&data, budget)?;
+        let arena = arena
+            .into_owned(Arc::clone(&source))
+            .map_err(|_| CandidateMiss::Rejected)?;
+        budget.check()?;
+        Ok(Self {
+            arena: Arc::new(arena),
+            data,
+            specialized: true,
+            reduced: true,
+            free_cell: Some(interpretation.objects),
+        })
+    }
     /// Remove only clause-forced values and compact the remaining variables.
     /// Every completion of the candidate space is preserved. This is not an
     /// ontology entailment certificate; all outputs still need source validation.
@@ -214,8 +242,7 @@ impl PreparedCandidate {
             free_cell: self.free_cell,
         })
     }
-    #[cfg(test)]
-    pub(crate) fn cell_assumptions(
+    pub(super) fn cell_assumptions(
         &self,
         query: ModelQuery<'_>,
     ) -> Result<([i32; 2], usize), CandidateMiss> {

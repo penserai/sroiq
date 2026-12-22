@@ -107,10 +107,11 @@ fn main() -> ExitCode {
             .unwrap_or(false)
             || trimmed.starts_with("<?xml")
             || trimmed.starts_with("<Ontology"));
-    // Opt into the parallel parser via env flag — keeps the
-    // sequential path the default while we collect head-to-head
-    // numbers across the corpus.
-    let use_parallel = std::env::var("SROIQ_PARALLEL_PARSE").is_ok();
+    // Automatically use the work-stealing parallel OFN parser on large inputs
+    // (>= 5 MiB) unless `SROIQ_SERIAL_PARSE` is set, keeping small files on the
+    // zero-overhead sequential path.
+    let use_parallel = std::env::var("SROIQ_SERIAL_PARSE").is_err()
+        && (std::env::var("SROIQ_PARALLEL_PARSE").is_ok() || text.len() >= 5 * 1024 * 1024);
     let parse_result = if looks_owlxml {
         eprintln!("syntax:   OWL/XML (sniffed)");
         sroiq_io::xml::parse_owlxml(&text).map_err(|e| vec![format!("{e:?}")])
@@ -490,6 +491,9 @@ fn main() -> ExitCode {
             classify_start.elapsed(),
             last_subs,
         );
+        if std::env::var("SROIQ_COUNTERMODEL_STATS").is_ok() {
+            eprintln!("countermodel-stats: {:#?}", session.countermodel_stats());
+        }
     }
 
     let total = read_start.elapsed();

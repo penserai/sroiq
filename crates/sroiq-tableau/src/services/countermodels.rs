@@ -27,7 +27,7 @@ const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MODELS: usize = 8;
 const MAX_MODEL_CAPACITY: usize = 128;
 const DEFAULT_MODEL_CAPACITY: usize = 128;
-const MAX_SOLVERS: usize = 2;
+const MAX_SOLVERS: usize = 6;
 // One guarded refinement remains small enough to validate cheaply while
 // letting a countermodel discharge several nearby named-class denials.
 const MAX_JOINT_REFINEMENT_TARGETS: usize = 8;
@@ -85,6 +85,7 @@ struct Retained {
     program: Option<Arc<PreparedCandidate>>,
     extended_program: Option<Arc<PreparedCandidate>>,
     unrestricted_extended_program: Option<Arc<PreparedCandidate>>,
+    prefix2_program: Option<Arc<PreparedCandidate>>,
     additional_programs: [Option<Arc<PreparedCandidate>>; MAX_SMALL_FRESH_OBJECTS - 1],
     program_bytes: usize,
 }
@@ -102,6 +103,8 @@ pub(super) struct CountermodelStore {
     model_generation: AtomicU64,
     preparing: AtomicBool,
     prefix_miss: AtomicBool,
+    prefix2_miss: AtomicBool,
+    prefix2_init: Mutex<()>,
     reduction_miss: AtomicBool,
     small_source: OnceLock<bool>,
     quotient_source: OnceLock<bool>,
@@ -113,10 +116,21 @@ pub(super) struct CountermodelStore {
 }
 
 impl CountermodelStore {
+    #[cfg(test)]
     fn remember_checked_facts(
         &self,
         source: &Arc<Ontology>,
         model: &OwnedValidatedModel,
+        budget: Option<&Budget<'_>>,
+    ) {
+        self.remember_checked_facts_from(source, model, 0, budget);
+    }
+
+    fn remember_checked_facts_from(
+        &self,
+        source: &Arc<Ontology>,
+        model: &OwnedValidatedModel,
+        start_object: usize,
         budget: Option<&Budget<'_>>,
     ) {
         if !Arc::ptr_eq(source, model.source()) {
@@ -137,7 +151,7 @@ impl CountermodelStore {
             let _ = facts
                 .lock()
                 .unwrap()
-                .observe(model, budget, facts::MAX_WORK);
+                .observe_from(model, start_object, budget, facts::MAX_WORK);
         }
     }
     #[cfg(test)]
@@ -931,7 +945,15 @@ impl ReasonerSession {
         }
         let _preparing = Preparing(&self.countermodels.preparing);
         let result = (|| {
-            let reduced = Arc::new(original.reduce_clauses_with_budget(budget)?);
+            let reduced_val = match original.reduce_equivalences_with_budget(budget) {
+                Ok(r) => r,
+                Err(CandidateMiss::Cancelled) => return Err(CandidateMiss::Cancelled),
+                Err(_) => {
+                    budget.check()?;
+                    original.reduce_clauses_with_budget(budget)?
+                }
+            };
+            let reduced = Arc::new(reduced_val);
             budget.check()?;
             let mut retained = self.countermodels.retained.lock().unwrap();
             if !retained
@@ -1041,6 +1063,9 @@ impl ReasonerSession {
                 (replaced_bytes, None)
             };
             budget.check()?;
+            self.countermodels
+                .native
+                .install_prefix(self.countermodels.native_epoch, Some(Arc::clone(&specialized)));
             retained.unrestricted_extended_program = unrestricted;
             retained.extended_program = Some(specialized);
             retained.program_bytes = bytes;
@@ -1067,6 +1092,105 @@ impl ReasonerSession {
                 .fetch_add(1, Ordering::Relaxed);
         }
         result
+    }
+
+    fn cached_prefix2_program(&self) -> Option<Arc<PreparedCandidate>> {
+        if !self.complete_model_source() {
+            return None;
+        }
+        let program = self
+            .countermodels
+            .retained
+            .lock()
+            .unwrap()
+            .prefix2_program
+            .clone()?;
+        Arc::ptr_eq(program.source(), &self.compiled().source_ontology).then_some(program)
+    }
+
+    fn prepare_cached_prefix2(
+        &self,
+        budget: &Budget<'_>,
+    ) -> Result<Option<Arc<PreparedCandidate>>, CandidateMiss> {
+        budget.check()?;
+        if !self.positive_implications || !self.complete_model_source() {
+            return Ok(None);
+        }
+        if let Some(p) = self.cached_prefix2_program() {
+            return Ok(Some(p));
+        }
+        if self.countermodels.prefix2_miss.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let source = &self.compiled().source_ontology;
+        if source.len() > 2_048 {
+            self.countermodels
+                .prefix2_miss
+                .store(true, Ordering::Release);
+            return Ok(None);
+        }
+        let _init = self
+            .countermodels
+            .prefix2_init
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        budget.check()?;
+        if let Some(p) = self.cached_prefix2_program() {
+            return Ok(Some(p));
+        }
+        if self.countermodels.prefix2_miss.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(prefix) = self.cached_countermodel() else {
+            return Ok(None);
+        };
+        let prep_limits = CandidateLimits::default();
+        let prep_budget = Budget::new(&prep_limits, budget.token());
+        let build = (|| -> Result<Arc<PreparedCandidate>, CandidateMiss> {
+            let mut specialized = None;
+            for free_cells in [4usize, 3, 2] {
+                let try_budget = Budget::new(&prep_limits, budget.token());
+                match PreparedCandidate::prepare_prefix_with_budget(
+                    Arc::clone(source),
+                    &prefix,
+                    free_cells,
+                    &try_budget,
+                ) {
+                    Ok(p) => {
+                        specialized = Some(Arc::new(p));
+                        break;
+                    }
+                    Err(CandidateMiss::Cancelled) => return Err(CandidateMiss::Cancelled),
+                    Err(_) => continue,
+                }
+            }
+            let specialized = specialized.ok_or(CandidateMiss::Budget)?;
+            prep_budget.check()?;
+            let mut retained = self.countermodels.retained.lock().unwrap();
+            let bytes = retained
+                .program_bytes
+                .checked_add(specialized.estimated_bytes())
+                .ok_or(CandidateMiss::Budget)?;
+            if bytes > MAX_PROGRAM_BYTES {
+                return Err(CandidateMiss::Budget);
+            }
+            self.countermodels
+                .native
+                .install_prefix2(self.countermodels.native_epoch, Some(Arc::clone(&specialized)));
+            retained.prefix2_program = Some(Arc::clone(&specialized));
+            retained.program_bytes = bytes;
+            Ok(specialized)
+        })();
+        match build {
+            Ok(specialized) => Ok(Some(specialized)),
+            Err(CandidateMiss::Cancelled) => Err(CandidateMiss::Cancelled),
+            Err(_) => {
+                self.countermodels
+                    .prefix2_miss
+                    .store(true, Ordering::Release);
+                Ok(None)
+            }
+        }
     }
 
     fn unrestricted_extended_program(
@@ -1112,6 +1236,15 @@ impl ReasonerSession {
         model: Arc<OwnedValidatedModel>,
         budget: Option<&Budget<'_>>,
     ) -> Result<(), ModelRejection> {
+        self.retain_countermodel_with_budget_from(model, 0, budget)
+    }
+
+    fn retain_countermodel_with_budget_from(
+        &self,
+        model: Arc<OwnedValidatedModel>,
+        start_object: usize,
+        budget: Option<&Budget<'_>>,
+    ) -> Result<(), ModelRejection> {
         let compiled = self.compiled();
         if compiled.source_axiom_count as usize != compiled.source_ontology.len()
             || !Arc::ptr_eq(model.source(), &compiled.source_ontology)
@@ -1151,9 +1284,10 @@ impl ReasonerSession {
             installed
         };
         if installed {
-            self.countermodels.remember_checked_facts(
+            self.countermodels.remember_checked_facts_from(
                 &compiled.source_ontology,
                 &fact_model,
+                start_object,
                 budget,
             );
             self.countermodels
@@ -1529,22 +1663,57 @@ impl ReasonerSession {
             if let Some(prefix) = self
                 .cached_program_for(1)
                 .filter(|p| p.is_prefix_specialized())
+                .or_else(|| self.cached_prefix2_program())
             {
+                let using_prefix2_directly = self
+                    .cached_prefix2_program()
+                    .is_some_and(|p2| Arc::ptr_eq(&p2, &prefix));
                 c.conditioned_attempts.fetch_add(1, Ordering::Relaxed);
                 shape.attempts.fetch_add(1, Ordering::Relaxed);
                 if self.retained_sat {
                     budget.native_idle_eviction.set(false);
                 }
                 let result = c.conditioned_by_program[0].measure(&budget, || {
-                    prefix.witness_with_budget(&self.compiled().source_ontology, query, &budget)
+                    if self.retained_sat && !matches!(query, ModelQuery::NotInstance(..)) {
+                        match self.countermodels.native.witness(
+                            self.countermodels.native_epoch,
+                            &prefix,
+                            &self.compiled().source_ontology,
+                            query,
+                            &budget,
+                        ) {
+                            Ok(w) => Ok(w),
+                            Err(CandidateMiss::Cancelled) => Err(CandidateMiss::Cancelled),
+                            Err(CandidateMiss::BoundedUnsat) => Err(CandidateMiss::BoundedUnsat),
+                            Err(_) => {
+                                c.conditioned_attempts.fetch_add(1, Ordering::Relaxed);
+                                shape.attempts.fetch_add(1, Ordering::Relaxed);
+                                prefix.witness_with_budget(
+                                    &self.compiled().source_ontology,
+                                    query,
+                                    &budget,
+                                )
+                            }
+                        }
+                    } else {
+                        prefix.witness_with_budget(&self.compiled().source_ontology, query, &budget)
+                    }
                 });
                 match result {
                     Ok(witness) => {
                         budget.check()?;
                         let witness = self
                             .pack_checked(witness, &budget, |w| w.compact_with_budget(&budget))?;
-                        let _ = self.retain_countermodel_with_budget(
+                        let start_object = if self.countermodels.checked_facts.get().is_some() {
+                            self.cached_countermodel()
+                                .map(|m| m.object_count())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let _ = self.retain_countermodel_with_budget_from(
                             Arc::clone(witness.model()),
+                            start_object,
                             Some(&budget),
                         );
                         if budget.check() == Err(CandidateMiss::Cancelled) {
@@ -1558,6 +1727,78 @@ impl ReasonerSession {
                     Err(CandidateMiss::BoundedUnsat) => {
                         c.bounded_unsat_misses.fetch_add(1, Ordering::Relaxed);
                         shape.bounded_unsat.fetch_add(1, Ordering::Relaxed);
+                        if !using_prefix2_directly
+                            && !matches!(query, ModelQuery::NotInstance(..))
+                            && let Some(prefix2) = self.prepare_cached_prefix2(&budget)?
+                        {
+                            c.conditioned_attempts.fetch_add(1, Ordering::Relaxed);
+                            shape.attempts.fetch_add(1, Ordering::Relaxed);
+                            let res2 = c.conditioned_by_program[0].measure(&budget, || {
+                                if self.retained_sat {
+                                    match self.countermodels.native.witness(
+                                        self.countermodels.native_epoch,
+                                        &prefix2,
+                                        &self.compiled().source_ontology,
+                                        query,
+                                        &budget,
+                                    ) {
+                                        Ok(w) => Ok(w),
+                                        Err(CandidateMiss::Cancelled) => {
+                                            Err(CandidateMiss::Cancelled)
+                                        }
+                                        Err(CandidateMiss::BoundedUnsat) => {
+                                            Err(CandidateMiss::BoundedUnsat)
+                                        }
+                                        Err(_) => prefix2.witness_with_budget(
+                                            &self.compiled().source_ontology,
+                                            query,
+                                            &budget,
+                                        ),
+                                    }
+                                } else {
+                                    prefix2.witness_with_budget(
+                                        &self.compiled().source_ontology,
+                                        query,
+                                        &budget,
+                                    )
+                                }
+                            });
+                            match res2 {
+                                Ok(witness) => {
+                                    budget.check()?;
+                                    let witness = self.pack_checked(witness, &budget, |w| {
+                                        w.compact_with_budget(&budget)
+                                    })?;
+                                    let start_object =
+                                        if self.countermodels.checked_facts.get().is_some() {
+                                            self.cached_countermodel()
+                                                .map(|m| m.object_count())
+                                                .unwrap_or(0)
+                                        } else {
+                                            0
+                                        };
+                                    let _ = self.retain_countermodel_with_budget_from(
+                                        Arc::clone(witness.model()),
+                                        start_object,
+                                        Some(&budget),
+                                    );
+                                    if budget.check() == Err(CandidateMiss::Cancelled) {
+                                        return Err(CandidateMiss::Cancelled);
+                                    }
+                                    self.witness_hit(query);
+                                    c.prefix_witnesses.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(witness);
+                                }
+                                Err(CandidateMiss::Cancelled) => {
+                                    return Err(CandidateMiss::Cancelled);
+                                }
+                                Err(CandidateMiss::BoundedUnsat) => {
+                                    c.bounded_unsat_misses.fetch_add(1, Ordering::Relaxed);
+                                    shape.bounded_unsat.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {}
+                            }
+                        }
                     }
                     Err(miss) => {
                         tracing::debug!(target: "sroiq::query_progress", stage = "prefix_query_miss", ?query, ?miss,
@@ -1985,17 +2226,32 @@ impl ReasonerSession {
             && !self.quotient_model_source()
         {
             let limits = CandidateLimits::default();
-            let budget = Budget::new(&limits, Some(token));
-            if let Err(CandidateMiss::Cancelled) = self.reduce_cached_program(&budget) {
-                return Err(ReasonerError::Cancelled);
+            let prefer_multi_cell_prefix = self.cached_countermodel().is_some_and(|m| {
+                m.object_count() >= 32
+                    && m.object_count() + 4 <= limits.objects
+                    && self.compiled().source_ontology.len() <= 2_048
+            });
+            if !prefer_multi_cell_prefix {
+                let budget = Budget::new(&limits, Some(token));
+                if let Err(CandidateMiss::Cancelled) = self.reduce_cached_program(&budget) {
+                    return Err(ReasonerError::Cancelled);
+                }
             }
-            let budget = Budget::new(&limits, Some(token));
-            if let Err(CandidateMiss::Cancelled) = self.candidate_program(&budget, 1) {
-                return Err(ReasonerError::Cancelled);
+            if prefer_multi_cell_prefix {
+                let budget = Budget::new(&limits, Some(token));
+                if let Err(CandidateMiss::Cancelled) = self.prepare_cached_prefix2(&budget) {
+                    return Err(ReasonerError::Cancelled);
+                }
             }
-            let budget = Budget::new(&limits, Some(token));
-            if let Err(CandidateMiss::Cancelled) = self.specialize_cached_prefix(&budget) {
-                return Err(ReasonerError::Cancelled);
+            if self.cached_prefix2_program().is_none() {
+                let budget = Budget::new(&limits, Some(token));
+                if let Err(CandidateMiss::Cancelled) = self.candidate_program(&budget, 1) {
+                    return Err(ReasonerError::Cancelled);
+                }
+                let budget = Budget::new(&limits, Some(token));
+                if let Err(CandidateMiss::Cancelled) = self.specialize_cached_prefix(&budget) {
+                    return Err(ReasonerError::Cancelled);
+                }
             }
         }
         tracing::debug!(target: "sroiq::query_progress", stage = "query_program_warm", stats = ?self.countermodel_stats());
@@ -2061,6 +2317,108 @@ impl ReasonerSession {
                 .conditioned_miss_streak_ns
                 .load(Ordering::Relaxed)
                 >= CONDITIONED_CIRCUIT_BREAKER_MIN_NS
+    }
+
+    pub(super) fn has_prefix_program(&self) -> bool {
+        self.cached_prefix2_program().is_some()
+            || self
+                .cached_program_for(1)
+                .is_some_and(|p| p.is_prefix_specialized())
+    }
+
+    pub(super) fn checked_facts_contains(&self, query: ModelQuery<'_>) -> bool {
+        self.countermodels
+            .checked_facts
+            .get()
+            .is_some_and(|f| f.lock().unwrap().contains(&self.compiled().source_ontology, query))
+    }
+
+    pub(super) fn preharvest_prefix_non_subsumptions(
+        &self,
+        pairs: &[(ConceptName, ConceptName)],
+        token: Option<&CancellationToken>,
+    ) -> Result<Vec<(ConceptName, ConceptName)>, ReasonerError> {
+        use rayon::prelude::*;
+        if pairs.is_empty() || !self.conditioned_models || !self.complete_model_source() {
+            return Ok(Vec::new());
+        }
+        let Some(prefix) = self
+            .cached_program_for(1)
+            .filter(|p| p.is_prefix_specialized())
+            .or_else(|| self.cached_prefix2_program())
+        else {
+            return Ok(Vec::new());
+        };
+        let source = &self.compiled().source_ontology;
+        let start_object = self
+            .cached_countermodel()
+            .map(|m| m.object_count())
+            .unwrap_or(0);
+        let limits = CandidateLimits::default();
+        let cancelled = AtomicBool::new(false);
+        let misses: Vec<(ConceptName, ConceptName)> = pairs
+            .par_iter()
+            .filter_map(|&(sub, sup)| {
+                if cancelled.load(Ordering::Relaxed)
+                    || token.is_some_and(CancellationToken::is_cancelled)
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                let sub_c = Concept::Named(sub);
+                let sup_c = Concept::Named(sup);
+                let query = ModelQuery::NotSubsumed(&sub_c, &sup_c);
+                if self.checked_facts_contains(query) {
+                    return None;
+                }
+                let budget =
+                    Budget::new(&limits, token).with_native_pool(&self.countermodels.native);
+                let Ok(_solver) = self.countermodels.solver_waiting(&budget) else {
+                    return Some((sub, sup));
+                };
+                if self.checked_facts_contains(query) {
+                    return None;
+                }
+                let res = if self.retained_sat {
+                    self.countermodels.native.witness(
+                        self.countermodels.native_epoch,
+                        &prefix,
+                        source,
+                        query,
+                        &budget,
+                    )
+                } else {
+                    prefix.witness_with_budget(source, query, &budget)
+                };
+                match res {
+                    Ok(witness) => {
+                        if let Ok(witness) =
+                            self.pack_checked(witness, &budget, |w| w.compact_with_budget(&budget))
+                        {
+                            let _ = self.retain_countermodel_with_budget_from(
+                                Arc::clone(witness.model()),
+                                if self.countermodels.checked_facts.get().is_some() {
+                                    start_object
+                                } else {
+                                    0
+                                },
+                                Some(&budget),
+                            );
+                        }
+                        None
+                    }
+                    Err(CandidateMiss::Cancelled) => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        None
+                    }
+                    Err(_) => Some((sub, sup)),
+                }
+            })
+            .collect();
+        if cancelled.load(Ordering::Relaxed) || token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ReasonerError::Cancelled);
+        }
+        Ok(misses)
     }
 
     pub(crate) fn conditioned_model_selected(&self) -> bool {

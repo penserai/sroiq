@@ -317,7 +317,7 @@ impl<'a> Budget<'a> {
     pub fn tick(&self) -> Result<(), CandidateMiss> {
         let n = self.work.get().saturating_add(1);
         self.work.set(n);
-        if n & 255 == 0 || n > self.limits.operations {
+        if n & 4095 == 0 || n > self.limits.operations {
             self.check()?;
         }
         Ok(())

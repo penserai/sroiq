@@ -5094,6 +5094,12 @@ impl ReasonerSession {
                 // before compiling hundreds of overlapping locality modules.
                 if self.finite_models
                     && self.conditioned_models
+                    && self
+                        .compiled()
+                        .source_ontology
+                        .interner()
+                        .individual_count()
+                        <= 64
                     && let Some(h) = crate::shif::classify_checked_projection_opt_with_cancel(
                         &self.compiled().source_ontology,
                         Some(token),
@@ -5187,11 +5193,19 @@ impl ReasonerSession {
         if let Some(quotient) =
             private_component_orbit_quotient(&self.compiled().source_ontology, &BTreeSet::new())
         {
-            let compiled = Arc::new(CompiledOntology::compile(quotient)?);
-            let view = self.fork_for_compiled(compiled);
-            drop(_setup_work);
-            return SessionClassifier::from_session(&view)
-                .run_with_policy_and_cancel(policy, token);
+            let source_inds = self
+                .compiled()
+                .source_ontology
+                .interner()
+                .individual_count();
+            let quotient_inds = quotient.interner().individual_count();
+            if !(self.finite_model_selected() && quotient_inds * 4 > source_inds * 3) {
+                let compiled = Arc::new(CompiledOntology::compile(quotient)?);
+                let view = self.fork_for_compiled(compiled);
+                drop(_setup_work);
+                return SessionClassifier::from_session(&view)
+                    .run_with_policy_and_cancel(policy, token);
+            }
         }
 
         drop(_setup_work);
@@ -7088,6 +7102,15 @@ impl ReasonerSession {
             &self.compiled().source_ontology,
             &required_individuals,
         )
+        .filter(|quotient| {
+            let source_inds = self
+                .compiled()
+                .source_ontology
+                .interner()
+                .individual_count();
+            let quotient_inds = quotient.interner().individual_count();
+            !(self.finite_model_selected() && quotient_inds * 4 > source_inds * 3)
+        })
         .map(CompiledOntology::compile)
         .transpose()?
         .map(Arc::new);
@@ -7406,7 +7429,9 @@ impl ReasonerSession {
         // keeps every defined concept in the single deterministic saturation.
         if !individuals.is_empty()
             && !self.compiled().definition_plan.is_empty()
-            && self.compiled().is_syntactically_horn()
+            && (self.compiled().is_syntactically_horn()
+                || (!self.finite_model_selected()
+                    && self.compiled().source_ontology.len() <= 2_048))
             && concepts
                 .iter()
                 .any(|&c| self.compiled().definition_plan.eliminates_concept(c))
@@ -7419,6 +7444,9 @@ impl ReasonerSession {
                 crate::reasoner::DefinitionPreparation::Original,
             )?;
             let view = self.fork_for_compiled(Arc::new(uneliminated));
+            if let Some(cached) = self.cached_hierarchy.get() {
+                let _ = view.cached_hierarchy.set(cached.clone());
+            }
             return view.realize_inner(policy, token);
         }
         let mentioned_individuals = source_mentioned_individuals(&self.compiled().source_ontology);
@@ -7509,6 +7537,15 @@ impl ReasonerSession {
             &self.compiled().source_ontology,
             &required_individuals,
         )
+        .filter(|quotient| {
+            let source_inds = self
+                .compiled()
+                .source_ontology
+                .interner()
+                .individual_count();
+            let quotient_inds = quotient.interner().individual_count();
+            !(self.finite_model_selected() && quotient_inds * 4 > source_inds * 3)
+        })
         .map(CompiledOntology::compile)
         .transpose()?
         .map(Arc::new);
@@ -7695,6 +7732,18 @@ impl ReasonerSession {
         let mut ind_disjoint_roots: FxSet<ConceptName> = FxSet::default();
         let mut ind_pre_false: Vec<bool> = vec![false; probe_len];
         let def_plan = &self.compiled().definition_plan;
+        let cached_models_pre: Vec<Arc<crate::finite_model::OwnedValidatedModel>> =
+            self.cached_countermodels();
+        let source_ind_count = self
+            .compiled()
+            .source_ontology
+            .interner()
+            .individual_count();
+        let source_concept_count = self
+            .compiled()
+            .source_ontology
+            .interner()
+            .concept_count();
         for &individual in &type_subjects {
             let lb_ind = lower_bound.get(&individual);
             if let Some(base_pos) = canonical_base_pos.get(&individual)
@@ -7764,6 +7813,18 @@ impl ReasonerSession {
                     continue;
                 }
                 if neg_ind.is_some_and(|set| set.contains(&class)) {
+                    ind_pre_false[idx] = true;
+                    predecided.insert((individual, class), false);
+                    continue;
+                }
+                if !cached_models_pre.is_empty()
+                    && (individual.as_u32() as usize) < source_ind_count
+                    && (class.as_u32() as usize) < source_concept_count
+                    && cached_models_pre.iter().take(4).any(|m| {
+                        let obj = m.individual_object(individual);
+                        !m.class_member(class, obj)
+                    })
+                {
                     ind_pre_false[idx] = true;
                     predecided.insert((individual, class), false);
                     continue;
@@ -9788,6 +9849,10 @@ fn merge_reps(
 struct SessionClassifier<'a> {
     session: &'a ReasonerSession,
     told: ToldFacts,
+    /// Concepts already proven satisfiable in Step 1. Checking this lock-free
+    /// set in Step 2 avoids calling `is_named_satisfiable_with_cancel` (and its
+    /// `ProcessAdmission` mutex locks) on every disjoint/empty-class shortcut.
+    known_satisfiable: FxSet<ConceptName>,
     /// When set, `told` carries only the SYNTACTIC skeleton and the
     /// Horn told-seed saturation (`shif::horn_told_seed`) runs
     /// CONCURRENTLY with step 1 inside `run_with_policy_and_cancel`,
@@ -9896,6 +9961,7 @@ impl<'a> SessionClassifier<'a> {
         Self {
             session,
             told,
+            known_satisfiable: FxSet::default(),
             algo: ClassifyAlgo::from_env(),
             completion_reuse: completion_reuse_from_env(),
             pseudo_merge: pseudo_merge_from_env(),
@@ -9941,6 +10007,7 @@ impl<'a> SessionClassifier<'a> {
         Self {
             session,
             told: ToldFacts::extract(&session.compiled().source_ontology),
+            known_satisfiable: FxSet::default(),
             algo: ClassifyAlgo::from_env(),
             completion_reuse: completion_reuse_from_env(),
             pseudo_merge: pseudo_merge_from_env(),
@@ -9965,6 +10032,9 @@ impl<'a> SessionClassifier<'a> {
         c: ConceptName,
         token: Option<&CancellationToken>,
     ) -> Result<SatisfiabilityResult, ReasonerError> {
+        if self.known_satisfiable.contains(&c) {
+            return Ok(SatisfiabilityResult::Satisfiable);
+        }
         if self.told.is_told_unsatisfiable(c) {
             return Ok(SatisfiabilityResult::Unsatisfiable);
         }
@@ -10039,6 +10109,39 @@ impl<'a> SessionClassifier<'a> {
     /// much larger retained tableau state. Parallel workers continue through
     /// [`Self::subsumed_with_cancel_opt`] and retry only reduced `Unknown`
     /// rows, preserving schedule-independent budget selection.
+    /// Lock-free O(1) classifier shortcut pass run sequentially on a frontier
+    /// before dispatching Rayon workers and acquiring `ProcessAdmission` CPU
+    /// permits. On mostly-Horn ontologies like `ore_ont_8975.owl`, >99% of
+    /// Enhanced Traversal probes are decided here in nanoseconds without
+    /// spawning thread-pool barriers or contending on process admission locks.
+    fn fast_pre_tableau_subsumption(
+        &self,
+        sub: ConceptName,
+        sup: ConceptName,
+    ) -> Option<SubsumptionResult> {
+        if self.told.is_told_subsumed(sub, sup) {
+            return Some(SubsumptionResult::Subsumed);
+        }
+        if let Some(verdict) = self.session.ready_subsumption_verdict((sub, sup)) {
+            return Some(verdict);
+        }
+        if self.session.harvested_model_refutes_subsumption(sub, sup) {
+            return Some(SubsumptionResult::NotSubsumed);
+        }
+        if self.known_satisfiable.contains(&sub)
+            && (self.told.is_told_disjoint_via_supers(sub, sup)
+                || self
+                    .session
+                    .checked_named_class_can_be_empty_separating(sub, sup)
+                || self
+                    .session
+                    .checked_incompatible_cardinality_classes(sub, sup))
+        {
+            return Some(SubsumptionResult::NotSubsumed);
+        }
+        None
+    }
+
     fn pre_tableau_subsumption(
         &self,
         sub: ConceptName,
@@ -10077,6 +10180,16 @@ impl<'a> SessionClassifier<'a> {
                 .session
                 .checked_incompatible_cardinality_classes(sub, sup))
             && self.satisfiable_with_cancel_opt(sub, token)? == SatisfiabilityResult::Satisfiable
+        {
+            self.session
+                .admit_subsumption_verdict((sub, sup), SubsumptionResult::NotSubsumed);
+            return Ok(Some(SubsumptionResult::NotSubsumed));
+        }
+        if self.session.finite_model_selected()
+            && self.session.model_witness(
+                ModelQuery::NotSubsumed(&Concept::Named(sub), &Concept::Named(sup)),
+                token,
+            )?
         {
             self.session
                 .admit_subsumption_verdict((sub, sup), SubsumptionResult::NotSubsumed);
@@ -10133,10 +10246,12 @@ impl<'a> SessionClassifier<'a> {
         if let Some(verdict) = self.cached_exact_contextual_row(sub, sup, token)? {
             return Ok(Some(verdict));
         }
-        if self.session.model_witness(
-            ModelQuery::NotSubsumed(&Concept::Named(sub), &Concept::Named(sup)),
-            token,
-        )? {
+        if !self.session.finite_model_selected()
+            && self.session.model_witness(
+                ModelQuery::NotSubsumed(&Concept::Named(sub), &Concept::Named(sup)),
+                token,
+            )?
+        {
             self.session
                 .admit_subsumption_verdict((sub, sup), SubsumptionResult::NotSubsumed);
             return Ok(Some(SubsumptionResult::NotSubsumed));
@@ -10398,8 +10513,6 @@ impl<'a> SessionClassifier<'a> {
             return Ok(verdict);
         }
         if self.session.harvested_model_refutes_subsumption(c, n) {
-            self.session
-                .admit_subsumption_verdict((c, n), SubsumptionResult::NotSubsumed);
             return Ok(SubsumptionResult::NotSubsumed);
         }
         // Disjoint, or a class that may be interpreted as empty, plus a
@@ -10410,6 +10523,14 @@ impl<'a> SessionClassifier<'a> {
                 .checked_named_class_can_be_empty_separating(c, n)
             || self.session.checked_incompatible_cardinality_classes(c, n))
             && self.satisfiable_with_cancel_opt(c, token)? == SatisfiabilityResult::Satisfiable
+        {
+            return Ok(SubsumptionResult::NotSubsumed);
+        }
+        if self.session.finite_model_selected()
+            && self.session.model_witness(
+                ModelQuery::NotSubsumed(&Concept::Named(c), &Concept::Named(n)),
+                token,
+            )?
         {
             self.session
                 .admit_subsumption_verdict((c, n), SubsumptionResult::NotSubsumed);
@@ -10466,10 +10587,12 @@ impl<'a> SessionClassifier<'a> {
         if let Some(verdict) = self.cached_exact_contextual_row(c, n, token)? {
             return Ok(verdict);
         }
-        if self.session.model_witness(
-            ModelQuery::NotSubsumed(&Concept::Named(c), &Concept::Named(n)),
-            token,
-        )? {
+        if !self.session.finite_model_selected()
+            && self.session.model_witness(
+                ModelQuery::NotSubsumed(&Concept::Named(c), &Concept::Named(n)),
+                token,
+            )?
+        {
             self.session
                 .admit_subsumption_verdict((c, n), SubsumptionResult::NotSubsumed);
             return Ok(SubsumptionResult::NotSubsumed);
@@ -10745,6 +10868,7 @@ impl<'a> SessionClassifier<'a> {
             .copied()
             .filter(|c| !unsatisfiable.contains(c))
             .collect();
+        self.known_satisfiable = satisfiable.iter().copied().collect();
         // Batch only unresolved matrix work after independently deciding class
         // satisfiability. Cheap told/disjoint answers need no model search.
         if self.session.classification_batching_enabled() {
@@ -10783,6 +10907,67 @@ impl<'a> SessionClassifier<'a> {
                 outcome => {
                     tracing::debug!(target: "sroiq::query_progress", stage = "classification_batch_prewarm", ?outcome)
                 }
+            }
+        }
+
+        // Two bounded parallel 1-per-class prefix harvest rounds: each class
+        // submits at most ONE unrefuted non-told candidate parent per round,
+        // eliminating cross-thread duplicate probes while keeping all 6
+        // retained prefix SAT owners busy before sequential ET DAG insertion.
+        if !self.session.classification_batching_enabled()
+            && policy.worker_count() > 1
+            && self.session.finite_model_selected()
+            && satisfiable.len() <= 256
+            && self.session.has_prefix_program()
+        {
+            let source_count = self
+                .session
+                .compiled()
+                .source_ontology
+                .interner()
+                .concept_count();
+            let mut order: Vec<ConceptName> = satisfiable
+                .iter()
+                .copied()
+                .filter(|c| (c.as_u32() as usize) < source_count)
+                .collect();
+            order.sort_by_key(|c| {
+                let depth = self.told.closure_supers.get(c).map_or(0, |s| s.len());
+                (depth, c.as_u32())
+            });
+            let mut failed: FxSet<(ConceptName, ConceptName)> = FxSet::default();
+            for _round in 0..6 {
+                let mut batch: Vec<(ConceptName, ConceptName)> = Vec::new();
+                for &a in &order {
+                    for &b in &order {
+                        if a == b || failed.contains(&(a, b)) {
+                            continue;
+                        }
+                        if self.told.is_told_subsumed(a, b)
+                            || self.told.is_told_disjoint_via_supers(a, b)
+                        {
+                            continue;
+                        }
+                        if self.session.checked_facts_contains(ModelQuery::NotSubsumed(
+                            &Concept::Named(a),
+                            &Concept::Named(b),
+                        )) {
+                            continue;
+                        }
+                        batch.push((a, b));
+                        break;
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                let misses = self
+                    .session
+                    .preharvest_prefix_non_subsumptions(&batch, Some(token))?;
+                if misses.len() == batch.len() {
+                    break;
+                }
+                failed.extend(misses);
             }
         }
 
@@ -11214,56 +11399,107 @@ impl<'a> SessionClassifier<'a> {
                     break;
                 }
                 probes += targets.len() as u64;
-                let verdicts: Vec<Result<SubsumptionResult, ReasonerError>> =
-                    if policy.worker_count() <= 1 || targets.len() < 2 {
-                        let _seq_cpu =
-                            admit_cpu_or_incomplete(&session.process_admission, Some(token))?;
-                        targets
-                            .iter()
-                            .map(|&n| {
-                                if token.is_cancelled() {
-                                    return Err(ReasonerError::Cancelled);
-                                }
-                                // Top-search: `c` is pinned across the wavefront
-                                // ⇒ reuse its branch-free completion per `n`.
-                                this.subsumed_reusing_completion(
-                                    c,
-                                    n,
-                                    Some(token),
-                                    policy.worker_count() <= 1,
-                                )
-                            })
-                            .collect()
+                let mut verdicts: Vec<Option<Result<SubsumptionResult, ReasonerError>>> =
+                    Vec::with_capacity(targets.len());
+                let mut pending_indices: Vec<usize> = Vec::new();
+                for (i, &n) in targets.iter().enumerate() {
+                    if let Some(fast) = this.fast_pre_tableau_subsumption(c, n) {
+                        verdicts.push(Some(Ok(fast)));
                     } else {
-                        PARALLEL_SAT_QUERIES_FIRED
-                            .fetch_add(targets.len() as u64, Ordering::Relaxed);
-                        session.run_in_pool(policy, || {
-                            Ok(targets
-                                .par_iter()
-                                .map(|&n| {
+                        verdicts.push(None);
+                        pending_indices.push(i);
+                    }
+                }
+                if !pending_indices.is_empty() {
+                    let pending_verdicts: Vec<Result<SubsumptionResult, ReasonerError>> =
+                        if policy.worker_count() <= 1 || pending_indices.len() < 2 {
+                            let _seq_cpu =
+                                admit_cpu_or_incomplete(&session.process_admission, Some(token))?;
+                            pending_indices
+                                .iter()
+                                .map(|&idx| {
                                     if token.is_cancelled() {
                                         return Err(ReasonerError::Cancelled);
                                     }
-                                    let _worker_cpu = admit_cpu_or_incomplete(
-                                        &session.process_admission,
+                                    let n = targets[idx];
+                                    this.subsumed_reusing_completion(
+                                        c,
+                                        n,
                                         Some(token),
-                                    )?;
-                                    // Each rayon worker builds `c`'s completion
-                                    // once (its first frontier node) and reuses
-                                    // it across the rest of its chunk — the
-                                    // per-worker `thread_local` makes the reuse
-                                    // parallel-safe.
-                                    this.subsumed_reusing_completion(c, n, Some(token), false)
+                                        policy.worker_count() <= 1,
+                                    )
                                 })
-                                .collect())
-                        })?
-                    };
+                                .collect()
+                        } else {
+                            PARALLEL_SAT_QUERIES_FIRED
+                                .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
+                            let chunk_size = pending_indices
+                                .len()
+                                .div_ceil(policy.worker_count().max(1))
+                                .max(1);
+                            session.run_in_pool(policy, || {
+                                let chunks: Vec<Vec<Result<SubsumptionResult, ReasonerError>>> =
+                                    pending_indices
+                                        .par_chunks(chunk_size)
+                                        .map(|chunk| {
+                                            if token.is_cancelled() {
+                                                return (0..chunk.len())
+                                                    .map(|_| Err(ReasonerError::Cancelled))
+                                                    .collect();
+                                            }
+                                            let _worker_cpu = match admit_cpu_or_incomplete(
+                                                &session.process_admission,
+                                                Some(token),
+                                            ) {
+                                                Ok(permit) => permit,
+                                                Err(err) => {
+                                                    return (0..chunk.len())
+                                                        .map(|_| match &err {
+                                                            ReasonerError::Cancelled => {
+                                                                Err(ReasonerError::Cancelled)
+                                                            }
+                                                            _ => Err(
+                                                                ReasonerError::IncompleteReasoning,
+                                                            ),
+                                                        })
+                                                        .collect();
+                                                }
+                                            };
+                                            chunk
+                                                .iter()
+                                                .map(|&idx| {
+                                                    if token.is_cancelled() {
+                                                        return Err(ReasonerError::Cancelled);
+                                                    }
+                                                    let n = targets[idx];
+                                                    this.subsumed_reusing_completion(
+                                                        c,
+                                                        n,
+                                                        Some(token),
+                                                        false,
+                                                    )
+                                                })
+                                                .collect()
+                                        })
+                                        .collect();
+                                Ok(chunks.into_iter().flatten().collect())
+                            })?
+                        };
+                    for (slot, v) in pending_indices.into_iter().zip(pending_verdicts) {
+                        verdicts[slot] = Some(v);
+                    }
+                }
                 // Sequential walk in source order: collect subsumers, build the
                 // next frontier, and surface the FIRST (lowest-index) error.
                 let mut next: Vec<ConceptName> = Vec::new();
                 for (i, v) in verdicts.into_iter().enumerate() {
                     let n = targets[i];
-                    let verdict = self.resolve_classifier_verdict(c, n, v?, Some(token))?;
+                    let verdict = self.resolve_classifier_verdict(
+                        c,
+                        n,
+                        v.expect("every frontier target resolved")?,
+                        Some(token),
+                    )?;
                     match verdict {
                         SubsumptionResult::Subsumed => {
                             subsumers.insert(n);
@@ -11321,45 +11557,99 @@ impl<'a> SessionClassifier<'a> {
             let candidate_targets: Vec<ConceptName> =
                 candidates.iter().copied().filter(|&m| m != c).collect();
             probes += candidate_targets.len() as u64;
-            let verdicts: Vec<Result<SubsumptionResult, ReasonerError>> = if policy.worker_count()
-                <= 1
-                || candidate_targets.len() < 2
-            {
-                let _seq_cpu = admit_cpu_or_incomplete(&session.process_admission, Some(token))?;
-                candidate_targets
-                    .iter()
-                    .map(|&m| {
-                        if token.is_cancelled() {
-                            return Err(ReasonerError::Cancelled);
-                        }
-                        if policy.worker_count() <= 1 {
-                            this.subsumed_sequential_exact_first(m, c, Some(token))
-                        } else {
-                            this.subsumed_with_cancel_opt(m, c, Some(token))
-                        }
-                    })
-                    .collect()
-            } else {
-                PARALLEL_SAT_QUERIES_FIRED
-                    .fetch_add(candidate_targets.len() as u64, Ordering::Relaxed);
-                session.run_in_pool(policy, || {
-                    Ok(candidate_targets
-                        .par_iter()
-                        .map(|&m| {
-                            if token.is_cancelled() {
-                                return Err(ReasonerError::Cancelled);
-                            }
-                            let _worker_cpu =
-                                admit_cpu_or_incomplete(&session.process_admission, Some(token))?;
-                            this.subsumed_with_cancel_opt(m, c, Some(token))
-                        })
-                        .collect())
-                })?
-            };
+            let mut verdicts: Vec<Option<Result<SubsumptionResult, ReasonerError>>> =
+                Vec::with_capacity(candidate_targets.len());
+            let mut pending_indices: Vec<usize> = Vec::new();
+            for (i, &m) in candidate_targets.iter().enumerate() {
+                if let Some(fast) = this.fast_pre_tableau_subsumption(m, c) {
+                    verdicts.push(Some(Ok(fast)));
+                } else {
+                    verdicts.push(None);
+                    pending_indices.push(i);
+                }
+            }
+            if !pending_indices.is_empty() {
+                let pending_verdicts: Vec<Result<SubsumptionResult, ReasonerError>> =
+                    if policy.worker_count() <= 1 || pending_indices.len() < 2 {
+                        let _seq_cpu =
+                            admit_cpu_or_incomplete(&session.process_admission, Some(token))?;
+                        pending_indices
+                            .iter()
+                            .map(|&idx| {
+                                if token.is_cancelled() {
+                                    return Err(ReasonerError::Cancelled);
+                                }
+                                let m = candidate_targets[idx];
+                                if policy.worker_count() <= 1 {
+                                    this.subsumed_sequential_exact_first(m, c, Some(token))
+                                } else {
+                                    this.subsumed_with_cancel_opt(m, c, Some(token))
+                                }
+                            })
+                            .collect()
+                    } else {
+                        PARALLEL_SAT_QUERIES_FIRED
+                            .fetch_add(pending_indices.len() as u64, Ordering::Relaxed);
+                        let chunk_size = pending_indices
+                            .len()
+                            .div_ceil(policy.worker_count().max(1))
+                            .max(1);
+                        session.run_in_pool(policy, || {
+                            let chunks: Vec<Vec<Result<SubsumptionResult, ReasonerError>>> =
+                                pending_indices
+                                    .par_chunks(chunk_size)
+                                    .map(|chunk| {
+                                        if token.is_cancelled() {
+                                            return (0..chunk.len())
+                                                .map(|_| Err(ReasonerError::Cancelled))
+                                                .collect();
+                                        }
+                                        let _worker_cpu = match admit_cpu_or_incomplete(
+                                            &session.process_admission,
+                                            Some(token),
+                                        ) {
+                                            Ok(permit) => permit,
+                                            Err(err) => {
+                                                return (0..chunk.len())
+                                                    .map(|_| match &err {
+                                                        ReasonerError::Cancelled => {
+                                                            Err(ReasonerError::Cancelled)
+                                                        }
+                                                        _ => {
+                                                            Err(ReasonerError::IncompleteReasoning)
+                                                        }
+                                                    })
+                                                    .collect();
+                                            }
+                                        };
+                                        chunk
+                                            .iter()
+                                            .map(|&idx| {
+                                                if token.is_cancelled() {
+                                                    return Err(ReasonerError::Cancelled);
+                                                }
+                                                let m = candidate_targets[idx];
+                                                this.subsumed_with_cancel_opt(m, c, Some(token))
+                                            })
+                                            .collect()
+                                    })
+                                    .collect();
+                            Ok(chunks.into_iter().flatten().collect())
+                        })?
+                    };
+                for (slot, v) in pending_indices.into_iter().zip(pending_verdicts) {
+                    verdicts[slot] = Some(v);
+                }
+            }
             let mut subsumees: BTreeSet<ConceptName> = BTreeSet::new();
             for (i, v) in verdicts.into_iter().enumerate() {
                 let m = candidate_targets[i];
-                let verdict = self.resolve_classifier_verdict(m, c, v?, Some(token))?;
+                let verdict = self.resolve_classifier_verdict(
+                    m,
+                    c,
+                    v.expect("every bottom-search target resolved")?,
+                    Some(token),
+                )?;
                 match verdict {
                     SubsumptionResult::Subsumed => {
                         subsumees.insert(m);

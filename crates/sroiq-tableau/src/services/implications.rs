@@ -3,11 +3,12 @@ use super::*;
 use crate::implication::{
     CheckedProgram, ImplicationCertificate, ImplicationLimits, ImplicationMiss, ImplicationStats,
 };
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Default, Debug)]
 pub(super) struct ImplicationStore {
-    published: Mutex<Option<Arc<CheckedProgram>>>,
+    published: OnceLock<Arc<CheckedProgram>>,
     building: AtomicBool,
     bounded_miss: AtomicBool,
     builds: AtomicU64,
@@ -45,13 +46,7 @@ impl ReasonerSession {
         self
     }
     pub fn positive_query_stats(&self) -> PositiveQueryStats {
-        let program = self
-            .implications
-            .published
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|p| p.stats());
+        let program = self.implications.published.get().map(|p| p.stats());
         PositiveQueryStats {
             builds: self.implications.builds.load(Ordering::Relaxed),
             hits: self.implications.hits.load(Ordering::Relaxed),
@@ -74,7 +69,7 @@ impl ReasonerSession {
         {
             return Ok(None);
         }
-        if let Some(p) = self.implications.published.lock().unwrap().as_ref() {
+        if let Some(p) = self.implications.published.get() {
             return Ok(Arc::ptr_eq(p.source(), &compiled.source_ontology).then(|| Arc::clone(p)));
         }
         if self.implications.bounded_miss.load(Ordering::Acquire)
@@ -88,7 +83,7 @@ impl ReasonerSession {
         }
         let _lease = BuildLease(&self.implications.building);
         // A racing predecessor may have published between our lookup and lease.
-        if let Some(p) = self.implications.published.lock().unwrap().as_ref() {
+        if let Some(p) = self.implications.published.get() {
             return Ok(Some(Arc::clone(p)));
         }
         match CheckedProgram::build(
@@ -101,7 +96,7 @@ impl ReasonerSession {
                     return Err(ReasonerError::Cancelled);
                 }
                 self.implications.builds.fetch_add(1, Ordering::Relaxed);
-                *self.implications.published.lock().unwrap() = Some(Arc::clone(&p));
+                let _ = self.implications.published.set(Arc::clone(&p));
                 Ok(Some(p))
             }
             Err(ImplicationMiss::Cancelled) => Err(ReasonerError::Cancelled),

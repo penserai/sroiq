@@ -24,19 +24,68 @@ const TOP: &str = "http://www.w3.org/2002/07/owl#topObjectProperty";
 const BOTTOM: &str = "http://www.w3.org/2002/07/owl#bottomObjectProperty";
 
 struct Graph<'a> {
-    rows: Vec<BTreeSet<(usize, usize)>>,
+    bits: Vec<Vec<u64>>,
+    words: usize,
     objects: usize,
     edges: usize,
     source: &'a Ontology,
 }
 impl<'a> Graph<'a> {
     fn new(source: &'a Ontology, objects: usize) -> Self {
+        let words = objects.div_ceil(64).max(1);
+        let role_count = source.interner().role_count();
         Self {
-            rows: vec![BTreeSet::new(); source.interner().role_count()],
+            bits: vec![vec![0u64; objects * words]; role_count],
+            words,
             objects,
             edges: 0,
             source,
         }
+    }
+    fn resize(&mut self, new_objects: usize) {
+        if new_objects == self.objects {
+            return;
+        }
+        let new_words = new_objects.div_ceil(64).max(1);
+        let old_objects = self.objects;
+        let old_words = self.words;
+        for row in &mut self.bits {
+            let mut next = vec![0u64; new_objects * new_words];
+            for x in 0..old_objects.min(new_objects) {
+                next[x * new_words..x * new_words + old_words.min(new_words)]
+                    .copy_from_slice(&row[x * old_words..x * old_words + old_words.min(new_words)]);
+            }
+            *row = next;
+        }
+        self.objects = new_objects;
+        self.words = new_words;
+    }
+    #[inline]
+    fn contains_pair(&self, r: usize, x: usize, y: usize) -> bool {
+        if x >= self.objects || y >= self.objects {
+            return false;
+        }
+        (self.bits[r][x * self.words + (y >> 6)] & (1u64 << (y & 63))) != 0
+    }
+    fn row_is_empty(&self, r: usize) -> bool {
+        self.bits[r].iter().all(|&w| w == 0)
+    }
+    fn iter_row(&self, r: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let row = &self.bits[r];
+        let words = self.words;
+        for x in 0..self.objects {
+            let base = x * words;
+            for w in 0..words {
+                let mut mask = row[base + w];
+                while mask != 0 {
+                    let tz = mask.trailing_zeros() as usize;
+                    out.push((x, (w << 6) + tz));
+                    mask &= mask - 1;
+                }
+            }
+        }
+        out
     }
     fn builtin(&self, r: Role) -> Option<bool> {
         match r {
@@ -59,11 +108,14 @@ impl<'a> Graph<'a> {
             };
         }
         match r {
-            Role::Atomic(n) => self.rows[n.as_u32() as usize].iter().copied().collect(),
-            Role::Inverse(n) => self.rows[n.as_u32() as usize]
-                .iter()
-                .map(|&(x, y)| (y, x))
-                .collect(),
+            Role::Atomic(n) => self.iter_row(n.as_u32() as usize),
+            Role::Inverse(n) => {
+                let mut out = self.iter_row(n.as_u32() as usize);
+                for p in &mut out {
+                    *p = (p.1, p.0);
+                }
+                out
+            }
             Role::Top => unreachable!(),
         }
     }
@@ -82,19 +134,22 @@ impl<'a> Graph<'a> {
                 Err(CandidateMiss::BoundedUnsat)
             };
         }
-        let (name, pair) = match r {
+        let (name, (px, py)) = match r {
             Role::Atomic(n) => (n, (x, y)),
             Role::Inverse(n) => (n, (y, x)),
             Role::Top => unreachable!(),
         };
-        if self.rows[name.as_u32() as usize].contains(&pair) {
+        let r_idx = name.as_u32() as usize;
+        let idx = px * self.words + (py >> 6);
+        let bit = 1u64 << (py & 63);
+        if (self.bits[r_idx][idx] & bit) != 0 {
             return Ok(false);
         }
         if self.edges >= budget.limits.edges {
             return Err(CandidateMiss::Budget);
         }
         budget.allocate(128)?;
-        self.rows[name.as_u32() as usize].insert(pair);
+        self.bits[r_idx][idx] |= bit;
         self.edges += 1;
         Ok(true)
     }
@@ -112,26 +167,39 @@ impl<'a> Graph<'a> {
                 }
             }
             for (sub, sup) in rules {
-                let mut paths = self.pairs(sub[0]);
-                if sub.len() == 2 {
+                if sub.len() == 1 {
+                    for (x, y) in self.pairs(sub[0]) {
+                        changed |= self.add(*sup, x, y, budget)?;
+                    }
+                } else if sub.len() == 2 {
+                    let paths0 = self.pairs(sub[0]);
                     let mut by = vec![vec![]; self.objects];
                     for (y, z) in self.pairs(sub[1]) {
                         by[y].push(z);
                     }
-                    let mut joined = BTreeSet::new();
-                    for (x, y) in paths {
+                    let mut joined = Vec::new();
+                    for (x, y) in paths0 {
                         for &z in &by[y] {
                             budget.tick()?;
-                            joined.insert((x, z));
-                            if joined.len() > budget.limits.edges {
-                                return Err(CandidateMiss::Budget);
+                            if let Some(top) = self.builtin(*sup) {
+                                if !top {
+                                    return Err(CandidateMiss::BoundedUnsat);
+                                }
+                                continue;
+                            }
+                            let (s_idx, px, pz) = match *sup {
+                                Role::Atomic(n) => (n.as_u32() as usize, x, z),
+                                Role::Inverse(n) => (n.as_u32() as usize, z, x),
+                                Role::Top => unreachable!(),
+                            };
+                            if !self.contains_pair(s_idx, px, pz) {
+                                joined.push((x, z));
                             }
                         }
                     }
-                    paths = joined.into_iter().collect();
-                }
-                for (x, y) in paths {
-                    changed |= self.add(*sup, x, y, budget)?;
+                    for (x, z) in joined {
+                        changed |= self.add(*sup, x, z, budget)?;
+                    }
                 }
             }
             if !changed {
@@ -530,7 +598,22 @@ pub(super) fn prepare<'a>(
     budget: &Budget<'_>,
     additional_objects: usize,
 ) -> Result<(ProgramData, ExprArena<'a>), CandidateMiss> {
-    prepare_impl(source, budget, additional_objects, None)
+    prepare_impl(source, budget, additional_objects, None, None)
+}
+
+pub(super) fn prepare_prefix<'a>(
+    source: &'a Ontology,
+    prefix: &super::Interpretation,
+    additional_objects: usize,
+    budget: &Budget<'_>,
+) -> Result<(ProgramData, ExprArena<'a>), CandidateMiss> {
+    prepare_impl(
+        source,
+        budget,
+        additional_objects,
+        Some((&prefix.individuals, prefix.objects)),
+        Some(prefix),
+    )
 }
 
 pub(super) fn prepare_mapped<'a>(
@@ -545,6 +628,7 @@ pub(super) fn prepare_mapped<'a>(
         budget,
         additional_objects,
         Some((individuals, named_objects)),
+        None,
     )
 }
 
@@ -553,6 +637,7 @@ fn prepare_impl<'a>(
     budget: &Budget<'_>,
     additional_objects: usize,
     proposed: Option<(&[usize], usize)>,
+    fixed_prefix: Option<&super::Interpretation>,
 ) -> Result<(ProgramData, ExprArena<'a>), CandidateMiss> {
     let started = Instant::now();
     check_source(source, budget).map_err(|e| match e {
@@ -714,15 +799,15 @@ fn prepare_impl<'a>(
     }
     // No vocabulary extension or asserted disequality. Only the original
     // source's reflexivity axioms force reflexive edges on these objects.
-    mandatory.objects = n;
+    mandatory.resize(n);
     mandatory.close(&rules, &reflexive, budget)?;
     let mut role_targets = BTreeMap::<Role, BTreeSet<usize>>::new();
-    for (r, pairs) in mandatory.rows.iter().enumerate() {
-        if !pairs.is_empty() {
+    for r in 0..mandatory.bits.len() {
+        if !mandatory.row_is_empty(r) {
             role_targets
                 .entry(Role::Atomic(RoleName::from_raw(r as u32)))
                 .or_default()
-                .extend(pairs.iter().map(|&(_, y)| y));
+                .extend(mandatory.iter_row(r).into_iter().map(|(_, y)| y));
         }
     }
     for (_, ax) in source.axioms() {
@@ -731,29 +816,63 @@ fn prepare_impl<'a>(
         }
     }
     let mut graph = Graph::new(source, n);
-    for (r, mut targets) in role_targets {
-        if targets.is_empty() {
-            targets.insert(0);
+    if let Some(prefix) = fixed_prefix {
+        // Seed all fixed-prefix true edges so RBox closure and universal
+        // restrictions see the exact fixed base model without allocating
+        // dead variables on the O(m^2) false fixed-to-fixed pairs.
+        for (r, pairs) in prefix.roles.iter().enumerate() {
+            let role = Role::Atomic(RoleName::from_raw(r as u32));
+            for &(x, y) in pairs {
+                graph.add(role, x, y, budget)?;
+            }
         }
-        targets.extend(named_objects..n);
-        for x in 0..n {
-            for &y in &targets {
-                graph.add(r, x, y, budget)?;
+        for (r, mut targets) in role_targets {
+            if targets.is_empty() {
+                targets.insert(0);
+            }
+            targets.extend(named_objects..n);
+            for x in 0..n {
+                for &y in &targets {
+                    if x >= prefix.objects || y >= prefix.objects {
+                        graph.add(r, x, y, budget)?;
+                    }
+                }
+            }
+        }
+    } else {
+        for (r, mut targets) in role_targets {
+            if targets.is_empty() {
+                targets.insert(0);
+            }
+            targets.extend(named_objects..n);
+            for x in 0..n {
+                for &y in &targets {
+                    graph.add(r, x, y, budget)?;
+                }
             }
         }
     }
     // Include all required facts even when no restriction mentions their role.
-    for (r, pairs) in mandatory.rows.iter().enumerate() {
-        for &(x, y) in pairs {
+    for r in 0..mandatory.bits.len() {
+        for (x, y) in mandatory.iter_row(r) {
             graph.add(Role::Atomic(RoleName::from_raw(r as u32)), x, y, budget)?;
         }
     }
     graph.close(&rules, &reflexive, budget)?;
     let mut cnf = Cnf::new(budget)?;
     let mut edges = FxMap::default();
-    for (r, pairs) in graph.rows.iter().enumerate() {
-        for &(x, y) in pairs {
-            let v = if mandatory.rows[r].contains(&(x, y)) {
+    for r in 0..graph.bits.len() {
+        for (x, y) in graph.iter_row(r) {
+            let v = if let Some(prefix) = fixed_prefix
+                && x < prefix.objects
+                && y < prefix.objects
+            {
+                if prefix.roles.get(r).is_some_and(|row| row.contains(&(x, y))) {
+                    1
+                } else {
+                    -1
+                }
+            } else if mandatory.contains_pair(r, x, y) {
                 1
             } else {
                 cnf.fresh()?
@@ -841,9 +960,25 @@ fn prepare_impl<'a>(
             .map_err(|_| CandidateMiss::Budget)?;
         for x in 0..n {
             budget.tick()?;
-            let v = match builtin {
-                Some(v) => v,
-                None => cnf.fresh()?,
+            let v = if let Some(prefix) = fixed_prefix
+                && x < prefix.objects
+            {
+                if prefix
+                    .classes
+                    .get(k)
+                    .and_then(|r| r.get(x))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    1
+                } else {
+                    -1
+                }
+            } else {
+                match builtin {
+                    Some(v) => v,
+                    None => cnf.fresh()?,
+                }
             };
             atomic.insert((name, x), v);
             row.push(v);

@@ -215,7 +215,7 @@ pub(super) fn prefix(
     budget: &Budget<'_>,
 ) -> Result<ProgramData, CandidateMiss> {
     budget.check()?;
-    if m.objects.checked_add(1) != Some(d.objects)
+    if m.objects >= d.objects
         || d.individuals != m.individuals
         || d.classes.len() != m.classes.len()
         || m.classes.iter().any(|row| row.len() != m.objects)

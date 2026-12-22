@@ -1040,10 +1040,11 @@ fn exact_program_owner_and_request_budget_precede_c_work() {
 
 #[test]
 fn guarded_slot_and_private_variable_caps_rebuild_without_leaking_owners() {
-    let (source, program, a) = fixture();
+    let (source, _prefix, a) = fixture();
+    let l = CandidateLimits::default();
+    let program = Arc::new(PreparedCandidate::prepare(Arc::clone(&source), &l, None).unwrap());
     let pool = NativePool::default();
     pool.install(0, Some(Arc::clone(&program)));
-    let l = CandidateLimits::default();
     for _ in 0..129 {
         pool.witness(
             0,

@@ -259,7 +259,9 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
     // the same nominal adjacency. This avoids copying a not-yet-expanded
     // fixed endpoint while allowing recurring, already-rooted SHOI types to
     // terminate.
-    let nominal_sensitive = t.blocking_backflow.is_nominal_sensitive(t, canonical, &n_pos);
+    let nominal_sensitive = t
+        .blocking_backflow
+        .is_nominal_sensitive(t, canonical, &n_pos);
     let n_nominal_edges = nominal_sensitive.then(|| nominal_edge_signature(t, canonical));
     if n_nominal_edges.as_ref().is_some_and(BTreeSet::is_empty) {
         return None;
@@ -313,9 +315,7 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
         }
         // Fast reject via `L⁺(pred n) ⊆ L⁺(pred m)` BEFORE scanning `m`'s
         // incoming/outgoing edges whenever `m` has a recorded tree parent.
-        if !nominal_sensitive
-            && let Some(m_parent) = m_node.tree_parent
-        {
+        if !nominal_sensitive && let Some(m_parent) = m_node.tree_parent {
             let m_pred = t.abox.canonical(m_parent);
             if m_pred == m {
                 continue;
@@ -326,20 +326,24 @@ pub fn blocked_by(t: &Tableau, node: NodeId) -> Option<NodeId> {
                 }
             }
         }
-        if nominal_sensitive && positive_concept_labels(t, m) != n_pos {
+        // 3. Identical predecessor-edge label (zero-alloc stack SmallVec).
+        // Checking this before `nominal_edge_signature` avoids allocating a
+        // `BTreeSet` for candidates whose predecessor role already disagrees.
+        let Some(m_edge) = unique_predecessor_of(t, m) else {
+            continue;
+        };
+        if m_edge.label != n_edge.label {
+            continue;
+        }
+        // When `nominal_sensitive` holds, lines 309-313 already verified
+        // `n_pos ⊆ L⁺(m)`, so `L⁺(m) == n_pos` iff `|L⁺(m)| == |n_pos|`.
+        if nominal_sensitive && !has_exact_positive_concept_count(t, m, n_pos.len()) {
             continue;
         }
         if n_nominal_edges
             .as_ref()
             .is_some_and(|signature| nominal_edge_signature(t, m) != *signature)
         {
-            continue;
-        }
-        // 3. Identical predecessor-edge label (zero-alloc stack SmallVec).
-        let Some(m_edge) = unique_predecessor_of(t, m) else {
-            continue;
-        };
-        if m_edge.label != n_edge.label {
             continue;
         }
         // 2. Fallback L⁺(pred n) ⊆ L⁺(pred m) when `m` had no recorded `tree_parent`.
@@ -683,6 +687,23 @@ fn positive_concept_labels(t: &Tableau, node: NodeId) -> BTreeSet<ConceptName> {
             }
         })
         .collect()
+}
+
+/// Count positive concept labels on `node` without allocating, returning
+/// `false` as soon as the count exceeds `expected`. Combined with an
+/// already-verified subset check `n_pos ⊆ L⁺(node)`, this decides
+/// `L⁺(node) == n_pos` in zero allocations.
+fn has_exact_positive_concept_count(t: &Tableau, node: NodeId, expected: usize) -> bool {
+    let mut count = 0usize;
+    for (_, polarity, _) in t.index.concept_labels_for(node) {
+        if polarity == Polarity::Pos {
+            count += 1;
+            if count > expected {
+                return false;
+            }
+        }
+    }
+    count == expected
 }
 
 fn nominal_edge_signature(t: &Tableau, node: NodeId) -> BTreeSet<(bool, Role, IndividualName)> {
@@ -1092,7 +1113,10 @@ mod tests {
 
         let compiled = crate::CompiledOntology::compile(o.clone()).expect("compile");
         assert!(
-            !compiled.blocking_backflow.nominal_sensitive.contains(&broad),
+            !compiled
+                .blocking_backflow
+                .nominal_sensitive
+                .contains(&broad),
             "Broad alone must not be tainted as unary nominal-sensitive"
         );
         assert!(

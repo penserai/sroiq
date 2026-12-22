@@ -13,7 +13,9 @@ import argparse
 import csv
 import gzip
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -129,18 +131,28 @@ def parse_agreement_output(stdout: str, stderr: str, returncode: int) -> dict[st
 
 def run_one(exe: Path, ontology_path: Path, timeout: float) -> dict[str, object]:
     t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [str(exe), str(ontology_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            [str(exe), str(ontology_path)],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        res = parse_agreement_output(proc.stdout, proc.stderr, proc.returncode)
+        stdout, stderr = proc.communicate(timeout=timeout)
+        res = parse_agreement_output(stdout, stderr, proc.returncode)
         res["wall_s"] = round(time.monotonic() - t0, 3)
         return res
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         return {"status": "timeout", "wall_s": round(time.monotonic() - t0, 3)}
 
 

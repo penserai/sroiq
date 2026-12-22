@@ -83,6 +83,13 @@
 'SroiqProofs.branch_strengthening_models_disjunction' depends on axioms: [propext]
 'SroiqProofs.horn_strengthening_sandwich_exact' depends on axioms: [propext]
 'SroiqProofs.redundant_local_filler_skip_exact' does not depend on any axioms
+'SroiqProofs.different_individuals_clique_group_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SroiqProofs.inconsistent_ontology_all_concepts_unsatisfiable' depends on axioms: [propext]
+'SroiqProofs.nonempty_data_oneof_range_conservative' does not depend on any axioms
+'SroiqProofs.capacity_inert_has_value_upper_bound_no_merge' depends on axioms: [propext]
+'SroiqProofs.nodup_subset_length_eq_iff' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.shared_saturated_abox_harvest_sound' depends on axioms: [propext]
+'SroiqProofs.isolated_fresh_probe_equisatisfiable' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]

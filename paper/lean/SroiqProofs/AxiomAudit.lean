@@ -131,6 +131,18 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.horn_strengthening_sandwich_exact
 #print axioms SroiqProofs.redundant_local_filler_skip_exact
 
+-- Theorem 12: Compact DifferentIndividuals Clique Group, Inconsistent Taxonomy
+-- Short-Circuit, Finite DataOneOf Conservative Extension, Capacity-Inert
+-- HasValue Upper-Bound Non-Merge, Zero-Alloc Subset+Card Label Equality,
+-- Session-Shared Saturated Base Harvesting, & Isolated Fresh TBox Probe
+#print axioms SroiqProofs.different_individuals_clique_group_equiv
+#print axioms SroiqProofs.inconsistent_ontology_all_concepts_unsatisfiable
+#print axioms SroiqProofs.nonempty_data_oneof_range_conservative
+#print axioms SroiqProofs.capacity_inert_has_value_upper_bound_no_merge
+#print axioms SroiqProofs.nodup_subset_length_eq_iff
+#print axioms SroiqProofs.shared_saturated_abox_harvest_sound
+#print axioms SroiqProofs.isolated_fresh_probe_equisatisfiable
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)

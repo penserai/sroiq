@@ -14,7 +14,9 @@ import csv
 import gzip
 import json
 import math
+import os
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -40,6 +42,36 @@ ALL_SIX_TRACKS = (
 )
 
 
+def _run_pg(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+    """Run *cmd* in its own process group and SIGKILL the entire group on timeout.
+
+    Prevents timed-out wrapper binaries (e.g. `reasoner-agreement` spawning a
+    `HermitDriver` JVM) from leaving orphaned child processes burning CPU
+    during subsequent tracks.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
+
+
 def run_classify_agreement(
     exe: Path,
     ont_path: Path,
@@ -57,13 +89,7 @@ def run_classify_agreement(
         cmd.extend(["--require-reference", r])
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        proc = _run_pg(cmd, timeout_s)
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "elapsed_s": round(time.monotonic() - t0, 3)}
     elapsed = round(time.monotonic() - t0, 3)
@@ -100,17 +126,14 @@ def run_sroiq_consistency(
 ) -> tuple[str, float | None]:
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = _run_pg(
             [
                 str(time_classify_bin),
                 str(ont_path),
                 "--consistency-only",
                 "--skip-projection-reports",
             ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+            timeout_s,
         )
     except subprocess.TimeoutExpired:
         return ("timeout", None)
@@ -128,12 +151,9 @@ def run_konclude_consistency(
 ) -> tuple[str, float | None]:
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = _run_pg(
             [str(konclude_bin), "consistency", "-i", str(ont_path), "-w", "AUTO"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+            timeout_s,
         )
     except subprocess.TimeoutExpired:
         return ("timeout", None)
@@ -176,12 +196,9 @@ def run_consistency_agreement(
 def time_konclude_classify(konclude_bin: Path, ont_path: Path, timeout_s: float) -> float | None:
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = _run_pg(
             [str(konclude_bin), "classification", "-i", str(ont_path), "-w", "AUTO"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+            timeout_s,
         )
         if proc.returncode == 0:
             return round(time.monotonic() - t0, 4)
@@ -193,12 +210,9 @@ def time_konclude_classify(konclude_bin: Path, ont_path: Path, timeout_s: float)
 def time_sroiq_classify(time_classify_bin: Path, ont_path: Path, timeout_s: float) -> float | None:
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
+        proc = _run_pg(
             [str(time_classify_bin), str(ont_path), "--skip-projection-reports"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+            timeout_s,
         )
         if proc.returncode == 0:
             return round(time.monotonic() - t0, 4)

@@ -1043,6 +1043,7 @@ struct SharedClassifyTemplate {
     population_reasoning: bool,
     reasoning_limits: ReasoningLimits,
     admission_id: u64,
+    saturated_base: Arc<AlchReasoner>,
     template: Arc<AlchReasoner>,
     base_verdict: Consistency,
 }
@@ -1723,6 +1724,14 @@ impl ReasonerSession {
     /// Profile engines do not decide every concrete-domain constraint.
     /// A complete service result requires a decided datatype preflight.
     fn ensure_decided_datatypes(&self, token: &CancellationToken) -> Result<(), ReasonerError> {
+        let _ = self.ensure_decided_datatypes_status(token)?;
+        Ok(())
+    }
+
+    fn ensure_decided_datatypes_status(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<Consistency, ReasonerError> {
         self.ensure_normalized()?;
         if self
             .compiled()
@@ -1739,8 +1748,9 @@ impl ReasonerSession {
             let consistency = self.check_consistency_with_cancel(token)?;
             tracing::debug!(target: "sroiq::query_progress", stage = "datatype_base_finished", ?consistency);
             consistency.try_is_inconsistent()?;
+            return Ok(consistency);
         }
-        Ok(())
+        Ok(Consistency::Consistent)
     }
 
     fn ensure_normalized(&self) -> Result<(), ReasonerError> {
@@ -2283,6 +2293,34 @@ impl ReasonerSession {
             }
         }
         drop(_shortcut_mem);
+        // When individuals exist and normalization succeeded, try the single
+        // seeded saturation first and cache the saturated base `AlchReasoner`
+        // so subsequent `classify` / `realize` / lower-bound phases on the
+        // same session reuse it with zero re-saturation. Only fall back to the
+        // multi-order portfolio if single-order saturation returns `Unknown`.
+        if self
+            .compiled()
+            .source_ontology
+            .interner()
+            .individual_count()
+            > 0
+            && self
+                .compiled()
+                .clausifier_state
+                .normalization_error
+                .is_none()
+            && self.parallel_tableau_depth == 0
+        {
+            let (base_arc, _, verdict) =
+                self.get_or_build_saturated_base(token)
+                    .map_err(|err| match err {
+                        ReasonerError::Cancelled => crate::Cancelled,
+                        _ => unreachable!("saturated base only returns Cancelled"),
+                    })?;
+            if verdict != Consistency::Unknown {
+                return Ok(base_arc.consistency_report(verdict));
+            }
+        }
         let mut reasoner = AlchReasoner::for_compiled(self.compiled().clone())
             .with_forall_mode(self.forall_mode)
             .with_population_reasoning(self.population_reasoning)
@@ -3797,70 +3835,123 @@ impl ReasonerSession {
     /// saturate the full ABox once so subsequent named probes can reuse the
     /// branch-free fixpoint without cloning `CompiledOntology` or re-seeding
     /// the ABox.
-    fn build_classify_template_reasoner(
+    /// Obtain (or build once per session) the full-ABox saturated base
+    /// reasoner and its derived classify-probe template. Sharing this snapshot
+    /// across `check_consistency_portfolio`, `build_classify_template_reasoner`,
+    /// `saturated_label_bounds_with_cancel`, and `realize_inner` eliminates
+    /// up to 3 redundant full-ABox saturations on large ABoxes.
+    fn get_or_build_saturated_base(
         &self,
         token: Option<&CancellationToken>,
-    ) -> Result<(AlchReasoner, Consistency), ReasonerError> {
+    ) -> Result<(Arc<AlchReasoner>, Arc<AlchReasoner>, Consistency), ReasonerError> {
         let compiled = self.compiled();
-        if compiled.blocking_backflow.has_nominal_sensitivity() {
-            if token.is_some_and(CancellationToken::is_cancelled) {
-                return Err(ReasonerError::Cancelled);
-            }
-            let compiled_id = compiled.compiled_id;
-            let admission_id = self.process_admission.id();
-            let mut cache = self
+        if token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ReasonerError::Cancelled);
+        }
+        let compiled_id = compiled.compiled_id;
+        let admission_id = self.process_admission.id();
+        let cached = {
+            let cache = self
                 .shared_classify_template
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if token.is_some_and(CancellationToken::is_cancelled) {
                 return Err(ReasonerError::Cancelled);
             }
-            if let Some(entry) = cache.as_ref()
-                && entry.compiled_id == compiled_id
-                && entry.forall_mode == self.forall_mode
-                && entry.population_reasoning == self.population_reasoning
-                && entry.reasoning_limits == self.reasoning_limits
-                && entry.admission_id == admission_id
-                && entry.base_verdict != Consistency::Unknown
-            {
-                return Ok(((*entry.template).clone(), entry.base_verdict));
-            }
-            let (reasoner, verdict) = AlchReasoner::seeded_to_saturation_configured(
-                Arc::clone(compiled),
-                self.forall_mode,
-                self.population_reasoning,
-                self.reasoning_limits,
-                Arc::clone(&self.process_admission),
-                token,
-            )
-            .map_err(|_| ReasonerError::Cancelled)?;
-            let template = if verdict == Consistency::Consistent
-                && !reasoner.is_abox_saturated_branch_free()
-                && compiled.disjoint_union_nominal_safe()
-            {
+            cache.as_ref().and_then(|entry| {
+                (entry.compiled_id == compiled_id
+                    && entry.forall_mode == self.forall_mode
+                    && entry.population_reasoning == self.population_reasoning
+                    && entry.reasoning_limits == self.reasoning_limits
+                    && entry.admission_id == admission_id
+                    && entry.base_verdict != Consistency::Unknown)
+                    .then(|| {
+                        (
+                            Arc::clone(&entry.saturated_base),
+                            Arc::clone(&entry.template),
+                            entry.base_verdict,
+                        )
+                    })
+            })
+        };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let mut cache = self
+            .shared_classify_template
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ReasonerError::Cancelled);
+        }
+        if let Some(entry) = cache.as_ref()
+            && entry.compiled_id == compiled_id
+            && entry.forall_mode == self.forall_mode
+            && entry.population_reasoning == self.population_reasoning
+            && entry.reasoning_limits == self.reasoning_limits
+            && entry.admission_id == admission_id
+            && entry.base_verdict != Consistency::Unknown
+        {
+            return Ok((
+                Arc::clone(&entry.saturated_base),
+                Arc::clone(&entry.template),
+                entry.base_verdict,
+            ));
+        }
+        let (reasoner, verdict) = AlchReasoner::seeded_to_saturation_configured(
+            Arc::clone(compiled),
+            self.forall_mode,
+            self.population_reasoning,
+            self.reasoning_limits,
+            Arc::clone(&self.process_admission),
+            token,
+        )
+        .map_err(|_| ReasonerError::Cancelled)?;
+        if verdict == Consistency::Consistent {
+            let harvested = reasoner.extract_non_blocked_positive_label_sets(true);
+            self.admit_harvested_model_label_sets(harvested);
+        }
+        let use_empty_template = verdict == Consistency::Consistent
+            && !reasoner.is_abox_saturated_branch_free()
+            && compiled.disjoint_union_nominal_safe();
+        let det_prefix = use_empty_template.then(|| reasoner.det_seed_prefix_clone());
+        let saturated_base = Arc::new(reasoner);
+        let template = if let Some(prefix) = det_prefix {
+            Arc::new(
                 AlchReasoner::empty_seeded(Arc::clone(compiled))
                     .with_forall_mode(self.forall_mode)
                     .with_population_reasoning(self.population_reasoning)
                     .with_reasoning_limits(self.reasoning_limits)
                     .with_process_admission(Arc::clone(&self.process_admission))
                     .with_base_abox_known_consistent(true)
-                    .with_det_seed_prefix(reasoner.det_seed_prefix_clone())
-            } else {
-                reasoner
-            };
-            if verdict != Consistency::Unknown {
-                let cached_template = Arc::new(template.clone());
-                *cache = Some(SharedClassifyTemplate {
-                    compiled_id,
-                    forall_mode: self.forall_mode,
-                    population_reasoning: self.population_reasoning,
-                    reasoning_limits: self.reasoning_limits,
-                    admission_id,
-                    template: cached_template,
-                    base_verdict: verdict,
-                });
-            }
-            return Ok((template, verdict));
+                    .with_det_seed_prefix(prefix),
+            )
+        } else {
+            Arc::clone(&saturated_base)
+        };
+        if verdict != Consistency::Unknown {
+            *cache = Some(SharedClassifyTemplate {
+                compiled_id,
+                forall_mode: self.forall_mode,
+                population_reasoning: self.population_reasoning,
+                reasoning_limits: self.reasoning_limits,
+                admission_id,
+                saturated_base: Arc::clone(&saturated_base),
+                template: Arc::clone(&template),
+                base_verdict: verdict,
+            });
+        }
+        Ok((saturated_base, template, verdict))
+    }
+
+    fn build_classify_template_reasoner(
+        &self,
+        token: Option<&CancellationToken>,
+    ) -> Result<(AlchReasoner, Consistency), ReasonerError> {
+        let compiled = self.compiled();
+        if compiled.blocking_backflow.has_nominal_sensitivity() {
+            let (_, template_arc, verdict) = self.get_or_build_saturated_base(token)?;
+            return Ok(((*template_arc).clone(), verdict));
         }
         // Empty-seeded probes omit ABox assertions (sound by disjoint-union
         // isolation ONLY when the full ontology including its ABox is
@@ -4901,7 +4992,20 @@ impl ReasonerSession {
             return Ok(prog.classify_now(original_concept_count));
         }
 
-        self.ensure_decided_datatypes(token)?;
+        if self.ensure_decided_datatypes_status(token)? == Consistency::Inconsistent {
+            let interner = self.compiled().source_ontology.interner();
+            let concepts: Vec<ConceptName> = (0..interner.concept_count())
+                .map(|raw| ConceptName::from_raw(raw as u32))
+                .filter(|&c| interner.is_public_concept(c))
+                .collect();
+            let unsatisfiable: BTreeSet<ConceptName> = concepts.iter().copied().collect();
+            return Ok(ClassHierarchy {
+                concepts,
+                direct_subsumptions: BTreeSet::new(),
+                unsatisfiable,
+                equivalence_classes: Vec::new(),
+            });
+        }
 
         if crate::el::classify_supported_validated(&self.compiled().source_ontology) {
             // Re-check after the (cheap) detection walk in case the
@@ -5249,15 +5353,7 @@ impl ReasonerSession {
             .normalization_error
             .is_none()
         {
-            let (seeded, verdict) = AlchReasoner::seeded_to_saturation_configured(
-                self.compiled().clone(),
-                self.forall_mode,
-                self.population_reasoning,
-                self.reasoning_limits,
-                Arc::clone(&self.process_admission),
-                token,
-            )
-            .map_err(|_| ReasonerError::Cancelled)?;
+            let (seeded_arc, _, verdict) = self.get_or_build_saturated_base(token)?;
             if verdict == Consistency::Unknown {
                 let mut portfolio = AlchReasoner::for_compiled(self.compiled().clone())
                     .with_forall_mode(self.forall_mode)
@@ -5270,9 +5366,9 @@ impl ReasonerSession {
                         .map_err(|_| ReasonerError::Cancelled)?,
                     None => portfolio.check_consistency(),
                 };
-                (portfolio, pv)
+                (Arc::new(portfolio), pv)
             } else {
-                (seeded, verdict)
+                (seeded_arc, verdict)
             }
         } else {
             let mut portfolio = AlchReasoner::for_compiled(self.compiled().clone())
@@ -5286,7 +5382,7 @@ impl ReasonerSession {
                     .map_err(|_| ReasonerError::Cancelled)?,
                 None => portfolio.check_consistency(),
             };
-            (portfolio, pv)
+            (Arc::new(portfolio), pv)
         };
         if consistency.try_is_inconsistent()? {
             // Inconsistent base ontology: realize reports no
@@ -7558,15 +7654,7 @@ impl ReasonerSession {
             && (self.compiled().is_syntactically_horn()
                 || !(self.conditioned_models && self.finite_model_selected()))
         {
-            let (base_reasoner, base_verdict) = AlchReasoner::seeded_to_saturation_configured(
-                Arc::clone(self.compiled()),
-                self.forall_mode,
-                self.population_reasoning,
-                self.reasoning_limits,
-                Arc::clone(&self.process_admission),
-                Some(token),
-            )
-            .map_err(|_| ReasonerError::Cancelled)?;
+            let (base_reasoner, _, base_verdict) = self.get_or_build_saturated_base(Some(token))?;
             if base_verdict == Consistency::Consistent
                 && !base_reasoner.tableau.had_datatype_choice
                 && !base_reasoner.tableau.had_checker_error
@@ -7709,7 +7797,11 @@ impl ReasonerSession {
 
         phase_started = std::time::Instant::now();
         let mut finite_batch_available = false;
-        if self.batched_countermodels && !skip_sat_prewarm {
+        if self.batched_countermodels
+            && !skip_sat_prewarm
+            && !unresolved.is_empty()
+            && (canonical_base_pos.is_empty() || unresolved.len() > 16)
+        {
             // Selection, all speculative solves and all source/query checking
             // share one bounded allowance. Every ordinary query still checks
             // its own witness; a failed conjunction proves nothing.

@@ -11,5 +11,6 @@ import SroiqProofs.Track6Frontiers
 import SroiqProofs.Track7Frontiers
 import SroiqProofs.Track8Frontiers
 import SroiqProofs.Track9Frontiers
+import SroiqProofs.Track10Frontiers
 import SroiqProofs.WcojSoundness
 import SroiqProofs.ExportedCertificates

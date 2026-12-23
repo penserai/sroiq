@@ -1344,7 +1344,8 @@ pub(crate) fn horn_abox_consistency_extension_admissible(ontology: &Ontology) ->
                 if matches!(filler.as_ref(), Concept::Named(_)) => {}
             Axiom::DataPropertyAssertion(..)
             | Axiom::DataPropertyRange(..)
-            | Axiom::DataPropertyDomain(_, Concept::Named(_)) => has_data_assertions = true,
+            | Axiom::DataPropertyDomain(_, Concept::Named(_))
+            | Axiom::FunctionalDataProperty(_) => has_data_assertions = true,
             _ => return false,
         }
     }
@@ -4627,6 +4628,125 @@ fn inspect_data_restriction(
     }
 }
 
+/// Soundness guard proving that no axiom in `ontology` can equate two distinct
+/// named individuals in the canonical model (no `SameIndividual`, `HasKey`,
+/// `InverseFunctionalObjectProperty`, `Nominal`/`OneOf`, `AtMost`, or active
+/// `FunctionalObjectProperty` merges). When this holds, conflict-free ABox
+/// `DataPropertyAssertion`s on `FunctionalDataProperty` roles cannot collide
+/// via individual merging.
+fn no_individual_equality_merges(ontology: &Ontology) -> bool {
+    let mut functional_obj_roles: FxSet<RoleName> = FxSet::default();
+    for (_, axiom) in ontology.axioms() {
+        match axiom {
+            Axiom::SameIndividual(inds) if inds.len() >= 2 => return false,
+            Axiom::HasKey(..)
+            | Axiom::InverseFunctionalObjectProperty(_)
+            | Axiom::DlSafeRule(..) => return false,
+            Axiom::FunctionalObjectProperty(Role::Atomic(r)) => {
+                functional_obj_roles.insert(*r);
+            }
+            Axiom::FunctionalObjectProperty(_) => return false,
+            _ => {}
+        }
+    }
+
+    fn concept_has_equality_or_func_gen(c: &Concept, func_roles: &FxSet<RoleName>) -> bool {
+        match c {
+            Concept::Nominal(_) | Concept::AtMost(..) => true,
+            Concept::Exists(role, inner) | Concept::AtLeast(1.., role, inner) => {
+                role.name().is_some_and(|r| func_roles.contains(&r))
+                    || concept_has_equality_or_func_gen(inner, func_roles)
+            }
+            Concept::Not(inner)
+            | Concept::Forall(_, inner)
+            | Concept::AtLeast(0, _, inner) => concept_has_equality_or_func_gen(inner, func_roles),
+            Concept::And(parts) | Concept::Or(parts) => parts
+                .iter()
+                .any(|p| concept_has_equality_or_func_gen(p, func_roles)),
+            _ => false,
+        }
+    }
+
+    let mut func_targets: FxMap<(RoleName, IndividualName), IndividualName> = FxMap::default();
+    for (_, axiom) in ontology.axioms() {
+        match axiom {
+            Axiom::SubClassOf(lhs, rhs) => {
+                if concept_has_equality_or_func_gen(lhs, &functional_obj_roles)
+                    || concept_has_equality_or_func_gen(rhs, &functional_obj_roles)
+                {
+                    return false;
+                }
+            }
+            Axiom::EquivalentClasses(parts) | Axiom::DisjointClasses(parts) => {
+                if parts
+                    .iter()
+                    .any(|p| concept_has_equality_or_func_gen(p, &functional_obj_roles))
+                {
+                    return false;
+                }
+            }
+            Axiom::ObjectPropertyDomain(_, c)
+            | Axiom::ObjectPropertyRange(_, c)
+            | Axiom::DataPropertyDomain(_, c)
+            | Axiom::ClassAssertion(c, _) => {
+                if concept_has_equality_or_func_gen(c, &functional_obj_roles) {
+                    return false;
+                }
+            }
+            Axiom::SubObjectPropertyOf(_, sup) if !functional_obj_roles.is_empty() => {
+                if sup.name().is_some_and(|r| functional_obj_roles.contains(&r)) {
+                    return false;
+                }
+            }
+            Axiom::EquivalentObjectProperties(roles) if !functional_obj_roles.is_empty() => {
+                if roles
+                    .iter()
+                    .any(|role| role.name().is_some_and(|r| functional_obj_roles.contains(&r)))
+                {
+                    return false;
+                }
+            }
+            Axiom::InverseObjectProperties(a, b) if !functional_obj_roles.is_empty() => {
+                if a.name().is_some_and(|r| functional_obj_roles.contains(&r))
+                    || b.name().is_some_and(|r| functional_obj_roles.contains(&r))
+                {
+                    return false;
+                }
+            }
+            Axiom::SymmetricObjectProperty(role)
+            | Axiom::TransitiveObjectProperty(role)
+            | Axiom::ReflexiveObjectProperty(role)
+                if !functional_obj_roles.is_empty() =>
+            {
+                if role
+                    .name()
+                    .is_some_and(|r| functional_obj_roles.contains(&r))
+                {
+                    return false;
+                }
+            }
+            Axiom::ObjectPropertyAssertion(Role::Atomic(r), subj, obj)
+                if functional_obj_roles.contains(r) =>
+            {
+                if let Some(&prev) = func_targets.get(&(*r, *subj)) {
+                    if prev != *obj {
+                        return false;
+                    }
+                } else {
+                    func_targets.insert((*r, *subj), *obj);
+                }
+            }
+            Axiom::ObjectPropertyAssertion(Role::Inverse(r), _, _)
+                if functional_obj_roles.contains(r) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Validate the datatype slice discarded by the Horn projection. Domains are
 /// materialised separately; this gate checks that concrete values satisfy all
 /// inherited ranges and rejects datatype constructs whose equality or
@@ -4648,6 +4768,12 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
     };
     let mut functional_values: FxMap<DataPropertyName, FxSet<sroiq_syntax::datatype::Literal>> =
         FxMap::default();
+    let mut asserted_func_values: FxMap<
+        (DataPropertyName, IndividualName),
+        sroiq_syntax::datatype::Literal,
+    > = FxMap::default();
+    let mut func_dp_with_assertions: FxSet<DataPropertyName> = FxSet::default();
+    let mut func_dp_with_tbox_restrictions: FxSet<DataPropertyName> = FxSet::default();
     let mut max_min_card: FxMap<DataPropertyName, u32> = FxMap::default();
     for (_, axiom) in ontology.axioms() {
         match axiom {
@@ -4660,6 +4786,7 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
                         Concept::DataHasValue(property, literal),
                     ) if functional.contains(property) => {
                         report.functional_has_value_restrictions += 1;
+                        func_dp_with_tbox_restrictions.insert(*property);
                         functional_values
                             .entry(*property)
                             .or_default()
@@ -4684,7 +4811,7 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
                         count_functional_data_restrictions(part, &functional);
                 }
             }
-            Axiom::DataPropertyAssertion(property, _, literal) => {
+            Axiom::DataPropertyAssertion(property, individual, literal) => {
                 report.property_assertions += 1;
                 report.checked_literal_range_memberships += 1;
                 let own_range =
@@ -4703,7 +4830,15 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
                     }
                 }
                 if functional.contains(property) {
-                    report.unsupported_functional_interactions += 1;
+                    func_dp_with_assertions.insert(*property);
+                    let canon = registry.canonicalize_value(literal);
+                    if let Some(prev) = asserted_func_values.get(&(*property, *individual)) {
+                        if *prev != canon {
+                            report.unsupported_functional_interactions += 1;
+                        }
+                    } else {
+                        asserted_func_values.insert((*property, *individual), canon);
+                    }
                 }
             }
             Axiom::DataPropertyRange(
@@ -4792,6 +4927,14 @@ pub fn data_projection_report(ontology: &Ontology) -> DataProjectionReport {
             report.unsupported_data_ranges += 1;
         }
     }
+    if !func_dp_with_assertions.is_empty()
+        && (!no_individual_equality_merges(ontology)
+            || func_dp_with_assertions
+                .iter()
+                .any(|prop| func_dp_with_tbox_restrictions.contains(prop)))
+    {
+        report.unsupported_functional_interactions += func_dp_with_assertions.len();
+    }
     report.functional_distinct_values = functional_values.values().map(FxSet::len).sum();
     report.certified_taxonomy_safe = report.invalid_literal_range_memberships == 0
         && report.checker_errors == 0
@@ -4827,9 +4970,23 @@ pub struct UniversalWitnessProjectionReport {
 /// Composition and equality interactions remain fail-closed; inverse roles are
 /// admitted only after exact local closure proves every return obligation is
 /// already present on the source row (or the source is already unsatisfiable).
+type SharedProjectionSat = (
+    crate::el::SaturatedProjection,
+    Vec<FxSet<ConceptName>>,
+    FxSet<ConceptName>,
+    Vec<(RoleName, ConceptName, ConceptName)>,
+);
+
 #[must_use]
 pub fn universal_witness_projection_report(
     ontology: &Ontology,
+) -> UniversalWitnessProjectionReport {
+    universal_witness_projection_report_with_shared_sat(ontology, None)
+}
+
+fn universal_witness_projection_report_with_shared_sat(
+    ontology: &Ontology,
+    shared_sat: Option<(&Ontology, &mut SharedProjectionSat)>,
 ) -> UniversalWitnessProjectionReport {
     let supported_universal_filler = |filler: &Concept| {
         matches!(filler, Concept::Named(_))
@@ -4854,7 +5011,22 @@ pub fn universal_witness_projection_report(
     if !has_named_universal {
         return UniversalWitnessProjectionReport::default();
     }
-    let projection = in_fragment_projection(ontology);
+    let mut owned_proj_and_sat: Option<(Ontology, SharedProjectionSat)>;
+    let (projection, (sat, supers, base_unsat, edges)) = if let Some((proj, shared)) = shared_sat {
+        (proj, shared)
+    } else {
+        let projection = in_fragment_projection(ontology);
+        let Some(sat) = crate::el::SaturatedProjection::saturate_with_cancel(&projection, None)
+        else {
+            return UniversalWitnessProjectionReport::default();
+        };
+        let supers = sat.supers_fx();
+        let base_unsat = sat.unsat().clone();
+        let edges = sat.edges();
+        owned_proj_and_sat = Some((projection, (sat, supers, base_unsat, edges)));
+        let (proj, shared) = owned_proj_and_sat.as_mut().expect("just inserted");
+        (&*proj, shared)
+    };
     let resolve_filler_branches = |filler: &Concept| -> Option<Vec<ConceptName>> {
         match filler {
             Concept::Named(name) => Some(vec![*name]),
@@ -4874,22 +5046,12 @@ pub fn universal_witness_projection_report(
             _ => None,
         }
     };
-    let Some((supers, base_unsat, edges)) =
-        crate::el::classify_s_edges_with_cancel(&projection, None)
-    else {
-        return UniversalWitnessProjectionReport::default();
-    };
     let mut edges_by_role: FxMap<RoleName, Vec<(ConceptName, ConceptName)>> = FxMap::default();
-    let mut roles_by_pair: FxMap<(ConceptName, ConceptName), FxSet<RoleName>> = FxMap::default();
-    for &(role, source, target) in &edges {
+    for &(role, source, target) in edges.iter() {
         edges_by_role
             .entry(role)
             .or_default()
             .push((source, target));
-        roles_by_pair
-            .entry((source, target))
-            .or_default()
-            .insert(role);
     }
     let mut composition_sensitive_roles = FxSet::default();
     let mut inverse_sensitive_roles = FxSet::default();
@@ -4949,7 +5111,9 @@ pub fn universal_witness_projection_report(
     close_across_inverse(&mut composition_sensitive_roles, &inverse_role_neighbors);
     close_across_inverse(&mut functional_sensitive_roles, &inverse_role_neighbors);
     let mut report = UniversalWitnessProjectionReport::default();
-    let mut inverse_cases = FxSet::default();
+    type UnsatisfiedAxiomEntry = (FxSet<(ConceptName, ConceptName)>, Vec<ConceptName>);
+    let mut active_axiom_unsatisfied: Vec<UnsatisfiedAxiomEntry> = Vec::new();
+    let mut needed_pairs: FxSet<(ConceptName, ConceptName)> = FxSet::default();
     for (_, axiom) in ontology.axioms() {
         let Axiom::SubClassOf(Concept::Named(lhs), Concept::Forall(Role::Atomic(role), filler)) =
             axiom
@@ -4985,32 +5149,50 @@ pub fn universal_witness_projection_report(
             } else {
                 report.unsatisfied_witness_edges += 1;
                 unsatisfied_pairs.insert((source, target));
+                needed_pairs.insert((source, target));
             }
         }
         if required == 0 {
             report.source_inactive_axioms += 1;
         } else {
             report.source_active_axioms += 1;
-            // Only witnesses whose target row still lacks the filler need
-            // edge-local completion. A sensitive role on an already-closed
-            // witness cannot interact with that completion and must not make
-            // an otherwise exact certificate fail.
-            let active_edge_roles: FxSet<RoleName> = unsatisfied_pairs
-                .iter()
-                .filter_map(|pair| roles_by_pair.get(pair))
-                .flat_map(|roles| roles.iter().copied())
-                .collect();
-            report.composition_sensitive_axioms +=
-                usize::from(!active_edge_roles.is_disjoint(&composition_sensitive_roles));
-            report.inverse_sensitive_axioms +=
-                usize::from(!active_edge_roles.is_disjoint(&inverse_sensitive_roles));
-            report.functional_sensitive_axioms +=
-                usize::from(!active_edge_roles.is_disjoint(&functional_sensitive_roles));
-            for &(source, target) in &unsatisfied_pairs {
-                for &edge_role in roles_by_pair.get(&(source, target)).into_iter().flatten() {
-                    if inverse_sensitive_roles.contains(&edge_role) {
-                        inverse_cases.insert((source, target, edge_role, filler_branches.clone()));
-                    }
+            if !unsatisfied_pairs.is_empty() {
+                active_axiom_unsatisfied.push((unsatisfied_pairs, filler_branches));
+            }
+        }
+    }
+    let mut roles_by_pair: FxMap<(ConceptName, ConceptName), FxSet<RoleName>> = FxMap::default();
+    if !needed_pairs.is_empty() {
+        for &(role, source, target) in edges.iter() {
+            if needed_pairs.contains(&(source, target)) {
+                roles_by_pair
+                    .entry((source, target))
+                    .or_default()
+                    .insert(role);
+            }
+        }
+    }
+    let mut inverse_cases = FxSet::default();
+    for (unsatisfied_pairs, filler_branches) in active_axiom_unsatisfied {
+        // Only witnesses whose target row still lacks the filler need
+        // edge-local completion. A sensitive role on an already-closed
+        // witness cannot interact with that completion and must not make
+        // an otherwise exact certificate fail.
+        let active_edge_roles: FxSet<RoleName> = unsatisfied_pairs
+            .iter()
+            .filter_map(|pair| roles_by_pair.get(pair))
+            .flat_map(|roles| roles.iter().copied())
+            .collect();
+        report.composition_sensitive_axioms +=
+            usize::from(!active_edge_roles.is_disjoint(&composition_sensitive_roles));
+        report.inverse_sensitive_axioms +=
+            usize::from(!active_edge_roles.is_disjoint(&inverse_sensitive_roles));
+        report.functional_sensitive_axioms +=
+            usize::from(!active_edge_roles.is_disjoint(&functional_sensitive_roles));
+        for &(source, target) in &unsatisfied_pairs {
+            for &edge_role in roles_by_pair.get(&(source, target)).into_iter().flatten() {
+                if inverse_sensitive_roles.contains(&edge_role) {
+                    inverse_cases.insert((source, target, edge_role, filler_branches.clone()));
                 }
             }
         }
@@ -5019,10 +5201,21 @@ pub fn universal_witness_projection_report(
         let mut inverse_cases: Vec<_> = inverse_cases.into_iter().collect();
         inverse_cases.sort_unstable();
         report.inverse_sensitive_witnesses = inverse_cases.len();
-        let requests: Vec<_> = inverse_cases
-            .iter()
-            .map(|(_, target, _, filler_branches)| (*target, filler_branches.clone()))
-            .collect();
+        // Deduplicate `(target, filler_branches)` across different `(source, edge_role)`
+        // witnesses so large ontologies with tens of thousands of inverse witnesses
+        // compute each unique local union closure only once.
+        let mut unique_requests: Vec<(ConceptName, Vec<ConceptName>)> = Vec::new();
+        let mut request_index: FxMap<(ConceptName, Vec<ConceptName>), usize> = FxMap::default();
+        let mut case_req_indices: Vec<usize> = Vec::with_capacity(inverse_cases.len());
+        for (_, target, _, filler_branches) in &inverse_cases {
+            let key = (*target, filler_branches.clone());
+            let idx = *request_index.entry(key).or_insert_with(|| {
+                let next = unique_requests.len();
+                unique_requests.push((*target, filler_branches.clone()));
+                next
+            });
+            case_req_indices.push(idx);
+        }
         let mut universals_by_guard: FxMap<ConceptName, Vec<(RoleName, Vec<ConceptName>)>> =
             FxMap::default();
         for (_, axiom) in ontology.axioms() {
@@ -5040,9 +5233,12 @@ pub fn universal_witness_projection_report(
         }
         if let (Ok(rbox), Some(closures)) = (
             compile_rbox(ontology),
-            crate::el::classify_local_union_cases_with_cancel(&projection, &requests, None),
+            sat.classify_local_union_cases_with_cancel(&unique_requests, None),
         ) {
-            for ((source, _, edge_role, _), closure) in inverse_cases.into_iter().zip(closures) {
+            for ((source, _, edge_role, _), req_idx) in
+                inverse_cases.into_iter().zip(case_req_indices)
+            {
+                let closure = &closures[req_idx];
                 if closure.compatible_branches.is_empty() {
                     report.inverse_return_obligations += 1;
                     if base_unsat.contains(&source) {
@@ -5052,9 +5248,9 @@ pub fn universal_witness_projection_report(
                     }
                     continue;
                 }
-                for local_type in closure.common_types {
+                for local_type in &closure.common_types {
                     for (returning_role, results) in
-                        universals_by_guard.get(&local_type).into_iter().flatten()
+                        universals_by_guard.get(local_type).into_iter().flatten()
                     {
                         if !rbox.closure.is_super(
                             Role::Atomic(*returning_role),
@@ -5344,6 +5540,16 @@ fn sound_projection_certified_with_cancel(
     ontology: &Ontology,
     cancel: Option<&crate::cancel::CancellationToken>,
 ) -> Result<bool, crate::cancel::Cancelled> {
+    sound_projection_certified_refined_with_cancel(ontology, cancel).map(|opt| opt.is_some())
+}
+
+/// Like [`sound_projection_certified_with_cancel`], but returns any already-refined
+/// Horn projection (`Some(Some(projection))`) so callers can reuse it directly
+/// without running `in_fragment_projection` + `refine_projected_union_cases` twice.
+fn sound_projection_certified_refined_with_cancel(
+    ontology: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+) -> Result<Option<Option<Ontology>>, crate::cancel::Cancelled> {
     let no_inverse_ifp = ifp_roles_without_declared_inverse(ontology);
     let mut residue = 0;
     let mut has_union_projection = false;
@@ -5354,7 +5560,7 @@ fn sound_projection_certified_with_cancel(
         }
         residue += 1;
         if !supported_sound_projection_residue(axiom) {
-            return Ok(false);
+            return Ok(None);
         }
         has_union_projection |= match axiom {
             Axiom::ObjectPropertyDomain(Role::Atomic(_), Concept::Or(_))
@@ -5370,31 +5576,49 @@ fn sound_projection_certified_with_cancel(
         };
     }
     if residue == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     check_cancel(cancel)?;
     if !positive_nominal_projection_report(ontology).certified_identity_safe {
-        return Ok(false);
+        return Ok(None);
     }
     check_cancel(cancel)?;
     if !cardinality_projection_report(ontology).certified_multiplicity_safe {
-        return Ok(false);
+        return Ok(None);
     }
     check_cancel(cancel)?;
     if !data_projection_report(ontology).certified_taxonomy_safe {
-        return Ok(false);
+        return Ok(None);
     }
-    if has_union_projection {
+    let mut shared_sat: Option<SharedProjectionSat> = None;
+    let refined_projection = if has_union_projection {
         let mut projection = in_fragment_projection_with_cancel(ontology, cancel)?;
-        let union_projection = refine_projected_union_cases(&mut projection, ontology, cancel)?;
+        let union_projection = refine_projected_union_cases_with_shared_sat(
+            &mut projection,
+            ontology,
+            cancel,
+            Some(&mut shared_sat),
+        )?;
         if !union_projection.certified_case_closed {
-            return Ok(false);
+            return Ok(None);
         }
+        Some(projection)
+    } else {
+        None
+    };
+    check_cancel(cancel)?;
+    let universals = match (&refined_projection, &mut shared_sat) {
+        (Some(proj), Some(shared)) => {
+            universal_witness_projection_report_with_shared_sat(ontology, Some((proj, shared)))
+        }
+        _ => universal_witness_projection_report(ontology),
+    };
+    check_cancel(cancel)?;
+    if universals.named_universal_axioms == 0 || universals.certified_edge_local_completion {
+        Ok(Some(refined_projection))
+    } else {
+        Ok(None)
     }
-    check_cancel(cancel)?;
-    let universals = universal_witness_projection_report(ontology);
-    check_cancel(cancel)?;
-    Ok(universals.named_universal_axioms == 0 || universals.certified_edge_local_completion)
 }
 
 /// Admit a large monotone source whose non-Horn TBox residue is covered by
@@ -6704,6 +6928,15 @@ fn refine_projected_union_cases(
     source: &Ontology,
     cancel: Option<&crate::cancel::CancellationToken>,
 ) -> Result<UnionProjectionRefinementReport, crate::cancel::Cancelled> {
+    refine_projected_union_cases_with_shared_sat(projection, source, cancel, None)
+}
+
+fn refine_projected_union_cases_with_shared_sat(
+    projection: &mut Ontology,
+    source: &Ontology,
+    cancel: Option<&crate::cancel::CancellationToken>,
+    out_shared_sat: Option<&mut Option<SharedProjectionSat>>,
+) -> Result<UnionProjectionRefinementReport, crate::cancel::Cancelled> {
     check_cancel(cancel)?;
 
     // Close named finite unions over the semantic Horn completion, not only
@@ -6769,11 +7002,15 @@ fn refine_projected_union_cases(
         report.certified_case_closed = data_union_domain_assertions == 0;
         return Ok(report);
     }
-    let Some((mut s, mut unsat, edges)) =
-        crate::el::classify_s_edges_with_cancel(projection, cancel)
+    let Some(mut sat) = crate::el::SaturatedProjection::saturate_with_cancel(projection, cancel)
     else {
         return Err(crate::cancel::Cancelled);
     };
+    let mut s = sat.supers_fx();
+    let mut unsat = sat.unsat().clone();
+    let edges = sat.edges();
+    let synthetic_defs = sat.synthetic_defs.clone();
+    let proj_concept_count = sat.concept_count;
 
     let mut inferred_union_supers: FxSet<(ConceptName, ConceptName)> = FxSet::default();
     let mut changed = true;
@@ -6860,7 +7097,8 @@ fn refine_projected_union_cases(
     let mut domains: FxMap<RoleName, Vec<ConceptName>> = FxMap::default();
     let mut ranges: FxMap<RoleName, Vec<ConceptName>> = FxMap::default();
     let mut inverses: FxMap<RoleName, Vec<RoleName>> = FxMap::default();
-    let mut universals = Vec::<(ConceptName, RoleName, ConceptName)>::new();
+    let mut universals_by_role: FxMap<RoleName, FxMap<ConceptName, Vec<ConceptName>>> =
+        FxMap::default();
     for (_, axiom) in projection.axioms() {
         match axiom {
             Axiom::ObjectPropertyDomain(Role::Atomic(role), Concept::Named(proxy))
@@ -6883,7 +7121,12 @@ fn refine_projected_union_cases(
                 let Concept::Named(proxy) = filler.as_ref() else {
                     unreachable!()
                 };
-                universals.push((*lhs, *role, *proxy));
+                universals_by_role
+                    .entry(*role)
+                    .or_default()
+                    .entry(*lhs)
+                    .or_default()
+                    .push(*proxy);
             }
             _ => {}
         }
@@ -6913,8 +7156,10 @@ fn refine_projected_union_cases(
             }
         }
     }
-    for (role, source, target) in edges {
-        check_cancel(cancel)?;
+    for (edge_idx, &(role, source, target)) in edges.iter().enumerate() {
+        if edge_idx & 0x3fff == 0 {
+            check_cancel(cancel)?;
+        }
         for &proxy in domains.get(&role).into_iter().flatten() {
             active_by_union.entry(proxy).or_default().insert(source);
         }
@@ -6929,12 +7174,25 @@ fn refine_projected_union_cases(
                 active_by_union.entry(proxy).or_default().insert(target);
             }
         }
-        for &(lhs, universal_role, proxy) in &universals {
-            if role == universal_role
-                && s.get(source.as_u32() as usize)
-                    .is_some_and(|row| row.contains(&lhs))
-            {
-                active_by_union.entry(proxy).or_default().insert(target);
+        if let Some(by_lhs) = universals_by_role.get(&role)
+            && let Some(row) = s.get(source.as_u32() as usize)
+        {
+            if row.len() <= by_lhs.len() {
+                for lhs in row {
+                    if let Some(proxies) = by_lhs.get(lhs) {
+                        for &proxy in proxies {
+                            active_by_union.entry(proxy).or_default().insert(target);
+                        }
+                    }
+                }
+            } else {
+                for (lhs, proxies) in by_lhs {
+                    if row.contains(lhs) {
+                        for &proxy in proxies {
+                            active_by_union.entry(proxy).or_default().insert(target);
+                        }
+                    }
+                }
             }
         }
     }
@@ -6953,6 +7211,68 @@ fn refine_projected_union_cases(
         })
     };
     let mut additions = Vec::new();
+    let mut seen_additions: FxSet<(Vec<Concept>, Option<ConceptName>)> = FxSet::default();
+    let mut has_unmaterializable_synthetic = false;
+    let build_lhs_parts = |candidate: ConceptName, proxy: ConceptName| -> Option<Vec<Concept>> {
+        let mut parts: Vec<Concept> = Vec::new();
+        if (candidate.as_u32() as usize) < proj_concept_count {
+            parts.push(Concept::named(candidate));
+        } else {
+            let def = synthetic_defs.get(&candidate)?;
+            if let Concept::And(inner) = def {
+                parts.extend(inner.iter().cloned());
+            } else {
+                parts.push(def.clone());
+            }
+        }
+        let proxy_concept = Concept::named(proxy);
+        if !parts.contains(&proxy_concept) {
+            parts.push(proxy_concept);
+        }
+        // Deduplicate while keeping deterministic order.
+        let mut unique: Vec<Concept> = Vec::with_capacity(parts.len());
+        for part in parts {
+            if !unique.contains(&part) {
+                unique.push(part);
+            }
+        }
+        (!unique.is_empty()).then_some(unique)
+    };
+    let mut push_addition =
+        |candidate: ConceptName, proxy: ConceptName, target: Option<ConceptName>| -> bool {
+            if let Some(t) = target
+                && (t.as_u32() as usize) >= proj_concept_count
+            {
+                return false;
+            }
+            let Some(parts) = build_lhs_parts(candidate, proxy) else {
+                return false;
+            };
+            if let Some(t) = target
+                && parts.contains(&Concept::named(t))
+            {
+                return true;
+            }
+            if !seen_additions.insert((parts.clone(), target)) {
+                return true;
+            }
+            match target {
+                None => {
+                    if parts.len() == 2
+                        && matches!(parts[0], Concept::Named(_))
+                        && matches!(parts[1], Concept::Named(_))
+                    {
+                        additions.push(Axiom::DisjointClasses(parts));
+                    } else {
+                        additions.push(Axiom::SubClassOf(Concept::and(parts), Concept::Bottom));
+                    }
+                }
+                Some(t) => {
+                    additions.push(Axiom::SubClassOf(Concept::and(parts), Concept::named(t)));
+                }
+            }
+            true
+        };
     let mut exact_cases = Vec::<(ConceptName, ConceptName, Vec<ConceptName>, usize)>::new();
     for (&proxy, candidates) in &active_by_union {
         check_cancel(cancel)?;
@@ -6978,18 +7298,14 @@ fn refine_projected_union_cases(
             match compatible.as_slice() {
                 [] => {
                     report.no_compatible_branches += 1;
-                    additions.push(Axiom::DisjointClasses(vec![
-                        Concept::named(candidate),
-                        Concept::named(proxy),
-                    ]));
+                    if !push_addition(candidate, proxy, None) {
+                        has_unmaterializable_synthetic = true;
+                    }
                 }
                 [survivor] => {
                     report.singleton_compatible_branches += 1;
-                    if *survivor != candidate {
-                        additions.push(Axiom::SubClassOf(
-                            Concept::and([Concept::named(candidate), Concept::named(proxy)]),
-                            Concept::named(*survivor),
-                        ));
+                    if *survivor != candidate && !push_addition(candidate, proxy, Some(*survivor)) {
+                        has_unmaterializable_synthetic = true;
                     }
                 }
                 _ => {
@@ -7006,9 +7322,7 @@ fn refine_projected_union_cases(
             .collect();
         report.exact_compatibility_pairs =
             requests.iter().map(|(_, branches)| branches.len()).sum();
-        let Some(closures) =
-            crate::el::classify_local_union_cases_with_cancel(projection, &requests, cancel)
-        else {
+        let Some(closures) = sat.classify_local_union_cases_with_cancel(&requests, cancel) else {
             return Err(crate::cancel::Cancelled);
         };
         for ((proxy, candidate, branches, live_branch_count), closure) in
@@ -7019,18 +7333,14 @@ fn refine_projected_union_cases(
             match closure.compatible_branches.as_slice() {
                 [] => {
                     report.no_compatible_branches += 1;
-                    additions.push(Axiom::DisjointClasses(vec![
-                        Concept::named(candidate),
-                        Concept::named(proxy),
-                    ]));
+                    if !push_addition(candidate, proxy, None) {
+                        has_unmaterializable_synthetic = true;
+                    }
                 }
                 [survivor] => {
                     report.singleton_compatible_branches += 1;
-                    if *survivor != candidate {
-                        additions.push(Axiom::SubClassOf(
-                            Concept::and([Concept::named(candidate), Concept::named(proxy)]),
-                            Concept::named(*survivor),
-                        ));
+                    if *survivor != candidate && !push_addition(candidate, proxy, Some(*survivor)) {
+                        has_unmaterializable_synthetic = true;
                     }
                 }
                 _ => {
@@ -7038,15 +7348,15 @@ fn refine_projected_union_cases(
                     common.retain(|consequence| {
                         *consequence != candidate
                             && *consequence != proxy
+                            && (consequence.as_u32() as usize) < proj_concept_count
                             && !s[candidate.as_u32() as usize].contains(consequence)
                             && !s[proxy.as_u32() as usize].contains(consequence)
                     });
                     for consequence in common {
                         report.multiple_branch_common_consequences += 1;
-                        additions.push(Axiom::SubClassOf(
-                            Concept::and([Concept::named(candidate), Concept::named(proxy)]),
-                            Concept::named(consequence),
-                        ));
+                        if !push_addition(candidate, proxy, Some(consequence)) {
+                            has_unmaterializable_synthetic = true;
+                        }
                     }
                     if closure.compatible_branches.len() == live_branch_count {
                         report.all_live_branches_compatible += 1;
@@ -7084,7 +7394,13 @@ fn refine_projected_union_cases(
     // Horn conjunction oracle. The projection now contains every type common
     // to those compatible branches; zero/singleton cases were materialized
     // directly. Reaching this point is therefore the case-closure receipt.
-    report.certified_case_closed = report.data_union_domain_assertions == 0;
+    if let Some(slot) = out_shared_sat
+        && named_unions.is_empty()
+    {
+        *slot = Some((sat, s, unsat, edges));
+    }
+    report.certified_case_closed =
+        report.data_union_domain_assertions == 0 && !has_unmaterializable_synthetic;
     Ok(report)
 }
 
@@ -9836,11 +10152,12 @@ pub(crate) fn classify_sound_projection_validated_opt_with_cancel(
         .map(Some);
     }
     let horn_abox_taxonomy = horn_abox_taxonomy_extension_admissible(ontology);
-    let sound_projection = if horn_abox_taxonomy {
-        false
+    let sound_projection_refined = if horn_abox_taxonomy {
+        None
     } else {
-        sound_projection_certified_with_cancel(ontology, cancel)?
+        sound_projection_certified_refined_with_cancel(ontology, cancel)?
     };
+    let sound_projection = sound_projection_refined.is_some();
     if horn_abox_taxonomy || sound_projection {
         let session = match crate::services::ReasonerSession::from_ontology(ontology.clone()) {
             Ok(session) => session,
@@ -9851,10 +10168,15 @@ pub(crate) fn classify_sound_projection_validated_opt_with_cancel(
             None => session.check_consistency(),
         };
         if consistency == crate::reasoner::Consistency::Consistent {
-            let mut projection = in_fragment_projection_with_cancel(ontology, cancel)?;
-            if sound_projection {
-                refine_projected_union_cases(&mut projection, ontology, cancel)?;
-            }
+            let projection = if let Some(Some(refined)) = sound_projection_refined {
+                refined
+            } else {
+                let mut projection = in_fragment_projection_with_cancel(ontology, cancel)?;
+                if sound_projection {
+                    refine_projected_union_cases(&mut projection, ontology, cancel)?;
+                }
+                projection
+            };
             let projection = if horn_abox_taxonomy {
                 positive_horn_abox_free_projection_with_cancel(&projection, cancel)?
                     .unwrap_or(projection)
@@ -16189,9 +16511,28 @@ mod tests {
             sroiq_syntax::datatype::Literal::int_literal("1"),
         ));
         constrained_data.add_axiom(Axiom::FunctionalDataProperty(property));
-        assert!(!horn_abox_consistency_extension_admissible(
+        assert!(horn_abox_consistency_extension_admissible(
             &constrained_data
         ));
+
+        // Adding a conflicting distinct literal on the same functional data
+        // property must fail closed to the full tableau.
+        let mut conflicting_data = constrained_data.clone();
+        conflicting_data.add_axiom(Axiom::DataPropertyAssertion(
+            property,
+            source,
+            sroiq_syntax::datatype::Literal::int_literal("2"),
+        ));
+        assert!(!horn_abox_consistency_extension_admissible(
+            &conflicting_data
+        ));
+
+        // Adding an equality merge that could identify individuals carrying
+        // functional data property values must also fail closed.
+        let mut merged_data = constrained_data;
+        let other = merged_data.interner_mut().intern_individual("other");
+        merged_data.add_axiom(Axiom::SameIndividual(vec![source, other]));
+        assert!(!horn_abox_consistency_extension_admissible(&merged_data));
     }
 
     #[test]
@@ -16372,5 +16713,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn synthetic_range_filler_union_refinement_never_emits_dangling_ids() {
+        let mut o = Ontology::new();
+        let bad_owner = o.interner_mut().intern_concept("BadOwner");
+        let good_owner = o.interner_mut().intern_concept("GoodOwner");
+        let bad_filler = o.interner_mut().intern_concept("BadFiller");
+        let good_filler = o.interner_mut().intern_concept("GoodFiller");
+        let range_class = o.interner_mut().intern_concept("RangeClass");
+        let u1 = o.interner_mut().intern_concept("U1");
+        let u2 = o.interner_mut().intern_concept("U2");
+        let r = o.interner_mut().intern_role("r");
+        let s = o.interner_mut().intern_role("s");
+        o.add_axiom(Axiom::ObjectPropertyRange(
+            Role::Atomic(r),
+            Concept::named(range_class),
+        ));
+        o.add_axiom(Axiom::ObjectPropertyRange(
+            Role::Atomic(s),
+            Concept::named(range_class),
+        ));
+        o.add_axiom(Axiom::DisjointClasses(vec![
+            Concept::named(bad_filler),
+            Concept::named(u1),
+        ]));
+        o.add_axiom(Axiom::DisjointClasses(vec![
+            Concept::named(bad_filler),
+            Concept::named(u2),
+        ]));
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(good_owner),
+            Concept::exists(Role::Atomic(s), Concept::named(good_filler)),
+        ));
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(bad_owner),
+            Concept::exists(Role::Atomic(r), Concept::named(bad_filler)),
+        ));
+        o.add_axiom(Axiom::SubClassOf(
+            Concept::named(bad_owner),
+            Concept::forall(
+                Role::Atomic(r),
+                Concept::or([Concept::named(u1), Concept::named(u2)]),
+            ),
+        ));
+
+        let report = sound_projection_certificate_report(&o);
+        assert!(report.certified, "{report:#?}");
+        let mut proj = in_fragment_projection(&o);
+        let ref_report = refine_projected_union_cases(&mut proj, &o, None).unwrap();
+        assert!(ref_report.certified_case_closed, "{ref_report:#?}");
+        assert!(
+            crate::input_validation::validate_ontology_references(&proj).is_ok(),
+            "refined projection must never contain dangling un-interned ConceptName IDs"
+        );
+        let session = crate::services::ReasonerSession::from_ontology(o.clone()).unwrap();
+        let h = session.classify().unwrap();
+        assert!(h.unsatisfiable.contains(&bad_owner));
+        assert!(!h.unsatisfiable.contains(&good_owner));
+        assert_coupled_matches_matrix(&o);
     }
 }

@@ -155,6 +155,19 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.streaming_annotation_filter_models_equiv
 #print axioms SroiqProofs.parallel_chunk_models_equiv
 
+-- Theorem 14: Track 12 Mixed Zoned/Unzoned DateTime (±14h), Binary Datatypes,
+-- Cyclic Multi-Pattern + Bounded-Length DP, Rolling BufRead Streaming,
+-- Linear-Bitset Hasse Reduction, & Equality-Free Functional Data Assertions
+#print axioms SroiqProofs.datetime_partial_tz_split_unsat
+#print axioms SroiqProofs.datetime_partial_mixed_sat_witness
+#print axioms SroiqProofs.binary_length_interval_unsat
+#print axioms SroiqProofs.binary_canonical_decode_equiv
+#print axioms SroiqProofs.cyclic_product_len_dp_unsat
+#print axioms SroiqProofs.wave_parallel_ofn_models_equiv
+#print axioms SroiqProofs.rolling_xml_skip_annotations_models_equiv
+#print axioms SroiqProofs.hasse_bitset_marking_iff_intermediate
+#print axioms SroiqProofs.functional_data_assertions_conflict_free_models
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)
@@ -187,3 +200,9 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqKernel_string_pattern_oneof_clash.string_pattern_oneof_clash
 #print axioms SroiqKernel_string_pattern_disjoint_clash.string_pattern_disjoint_clash
 #print axioms SroiqKernel_string_pattern_minlen_clash.string_pattern_minlen_clash
+#print axioms SroiqKernel_datetime_unzoned_partial_clash.datetime_unzoned_partial_clash
+#print axioms SroiqKernel_hex_binary_oneof_len_clash.hex_binary_oneof_len_clash
+#print axioms SroiqKernel_base64_binary_func_clash.base64_binary_func_clash
+#print axioms SroiqKernel_cyclic_multi_pattern_len_clash.cyclic_multi_pattern_len_clash
+#print axioms SroiqKernel_population_cancellation_empty_e.population_cancellation_empty_e
+#print axioms SroiqKernel_fibre_divisibility_5_mod_2.fibre_divisibility_5_mod_2

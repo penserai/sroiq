@@ -661,6 +661,497 @@ impl std::fmt::Display for XmlParseError {
 
 impl std::error::Error for XmlParseError {}
 
+/// Parse an OWL/XML document from any [`std::io::BufRead`] stream without
+/// reading the entire document into memory.
+///
+/// Peak raw-XML buffer usage stays bounded at $O(\text{single axiom} + 256\text{ KiB})$
+/// even on multi-hundred-MiB / multi-GiB files, and top-level annotation blocks
+/// (`<AnnotationAssertion>`, `<Annotation>`, etc.) are skipped directly from
+/// the rolling byte stream with zero DOM allocation.
+pub fn parse_owlxml_reader<R: std::io::BufRead>(reader: R) -> Result<Ontology, XmlParseError> {
+    let mut stream = RollingXmlStream::new(reader);
+    stream.skip_bom()?;
+
+    // 1. Locate and parse the root `<Ontology ...>` open tag.
+    let mut tag_buf = Vec::with_capacity(4096);
+    let root_tag_bytes = loop {
+        stream.skip_ws_and_misc()?;
+        let Some(b) = stream.peek_byte()? else {
+            return Err(XmlParseError::Lex("unexpected EOF".into()));
+        };
+        if b != b'<' {
+            // Skip stray text outside the root element (matches parse_owlxml on whitespace).
+            let mut txt = Vec::new();
+            stream.read_text_until_lt(&mut txt)?;
+            let s = std::str::from_utf8(&txt)
+                .map_err(|e| XmlParseError::Lex(format!("invalid UTF-8: {e}")))?;
+            if !s.trim().is_empty() {
+                return Err(XmlParseError::Lex(format!(
+                    "expected element start, got Text({s:?})"
+                )));
+            }
+            continue;
+        }
+        tag_buf.clear();
+        stream.capture_tag(&mut tag_buf)?;
+        break std::str::from_utf8(&tag_buf)
+            .map_err(|e| XmlParseError::Lex(format!("invalid UTF-8: {e}")))?;
+    };
+
+    let mut root_lexer = XmlLexer::new(root_tag_bytes);
+    let (base, root_self_closing) = match root_lexer.next_token()? {
+        Some(XmlToken::ElementOpen {
+            name,
+            attrs,
+            self_closing,
+        }) => {
+            if name != "Ontology" {
+                return Err(XmlParseError::Structure(format!(
+                    "expected <Ontology>, got <{name}>"
+                )));
+            }
+            let base = attrs
+                .iter()
+                .find_map(|(k, v)| (*k == "xml:base").then(|| v.to_string()));
+            (base, self_closing)
+        }
+        other => {
+            return Err(XmlParseError::Lex(format!(
+                "expected element start, got {other:?}"
+            )));
+        }
+    };
+    if root_self_closing {
+        return Ok(Ontology::new());
+    }
+
+    let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
+    let mut ontology = Ontology::new();
+    let mut elem_buf: Vec<u8> = Vec::with_capacity(8192);
+
+    // 2. Stream top-level children of `<Ontology>` one element at a time.
+    loop {
+        stream.skip_ws_and_misc()?;
+        let Some(b) = stream.peek_byte()? else {
+            return Err(XmlParseError::Lex("unclosed element <Ontology>".into()));
+        };
+        if b != b'<' {
+            stream.skip_text_until_lt()?;
+            continue;
+        }
+        elem_buf.clear();
+        let (is_close, self_closing) = stream.capture_tag(&mut elem_buf)?;
+        let tag_str = std::str::from_utf8(&elem_buf)
+            .map_err(|e| XmlParseError::Lex(format!("invalid UTF-8: {e}")))?;
+
+        if is_close {
+            let mut close_lexer = XmlLexer::new(tag_str);
+            match close_lexer.next_token()? {
+                Some(XmlToken::ElementClose("Ontology")) => return Ok(ontology),
+                Some(XmlToken::ElementClose(other)) => {
+                    return Err(XmlParseError::Lex(format!(
+                        "mismatched close tag </{other}> in <Ontology>"
+                    )));
+                }
+                other => {
+                    return Err(XmlParseError::Lex(format!(
+                        "unexpected close token {other:?} in <Ontology>"
+                    )));
+                }
+            }
+        }
+
+        let local_name = extract_tag_local_name(tag_str)
+            .ok_or_else(|| XmlParseError::Lex("malformed opening tag".into()))?
+            .to_owned();
+
+        match local_name.as_str() {
+            "AnnotationAssertion"
+            | "AnnotationPropertyDomain"
+            | "AnnotationPropertyRange"
+            | "SubAnnotationPropertyOf"
+            | "Annotation" => {
+                if !self_closing {
+                    stream.skip_balanced_element(&local_name)?;
+                }
+            }
+            "Prefix" => {
+                let mut pfx_lexer = XmlLexer::new(tag_str);
+                if let Some(XmlToken::ElementOpen { attrs, .. }) = pfx_lexer.next_token()? {
+                    let mut pfx_name = None;
+                    let mut pfx_iri = None;
+                    for (k, v) in attrs {
+                        if k == "name" {
+                            pfx_name = Some(v);
+                        } else if k == "IRI" {
+                            pfx_iri = Some(v);
+                        }
+                    }
+                    if let (Some(pname), Some(piri)) = (pfx_name, pfx_iri) {
+                        prefixes.insert(pname.trim_end_matches(':').to_string(), piri.into_owned());
+                    }
+                }
+                if !self_closing {
+                    stream.skip_balanced_element("Prefix")?;
+                }
+            }
+            _ => {
+                if !self_closing {
+                    stream.capture_balanced_body(&local_name, &mut elem_buf)?;
+                }
+                let elem_str = std::str::from_utf8(&elem_buf)
+                    .map_err(|e| XmlParseError::Lex(format!("invalid UTF-8: {e}")))?;
+                let mut lexer = XmlLexer::new(elem_str);
+                match lexer.next_token()? {
+                    Some(XmlToken::ElementOpen {
+                        name,
+                        attrs,
+                        self_closing: sc,
+                    }) => {
+                        let mut elem = parse_element_streaming(&mut lexer, name, attrs, sc)?;
+                        expand_iris(&mut elem, &prefixes, base.as_deref())?;
+                        parse_top_level(&mut ontology, &elem)?;
+                    }
+                    other => {
+                        return Err(XmlParseError::Lex(format!(
+                            "unexpected element token {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract the namespace-stripped local name from `<ns:Tag ...>` or `<Tag/>`.
+fn extract_tag_local_name(tag: &str) -> Option<&str> {
+    let rest = tag.strip_prefix('<')?;
+    let end = rest
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(rest.len());
+    let raw = &rest[..end];
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.rsplit_once(':').map_or(raw, |(_, local)| local))
+}
+
+/// Rolling byte buffer over `R: BufRead` for bounded-memory streaming XML.
+struct RollingXmlStream<R> {
+    reader: R,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl<R: std::io::BufRead> RollingXmlStream<R> {
+    const REFILL_TARGET: usize = 256 * 1024;
+    const COMPACT_THRESHOLD: usize = 128 * 1024;
+
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::with_capacity(Self::REFILL_TARGET),
+            pos: 0,
+            eof: false,
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos >= Self::COMPACT_THRESHOLD {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn ensure(&mut self, needed: usize) -> Result<bool, XmlParseError> {
+        self.compact_if_needed();
+        while self.buf.len() - self.pos < needed && !self.eof {
+            let chunk = self
+                .reader
+                .fill_buf()
+                .map_err(|e| XmlParseError::Lex(format!("I/O read error: {e}")))?;
+            if chunk.is_empty() {
+                self.eof = true;
+                break;
+            }
+            let take = chunk.len();
+            self.buf.extend_from_slice(chunk);
+            self.reader.consume(take);
+        }
+        Ok(self.buf.len() - self.pos >= needed)
+    }
+
+    fn peek_byte(&mut self) -> Result<Option<u8>, XmlParseError> {
+        if !self.ensure(1)? {
+            return Ok(None);
+        }
+        Ok(Some(self.buf[self.pos]))
+    }
+
+    fn starts_with(&mut self, prefix: &[u8]) -> Result<bool, XmlParseError> {
+        if !self.ensure(prefix.len())? {
+            return Ok(false);
+        }
+        Ok(&self.buf[self.pos..self.pos + prefix.len()] == prefix)
+    }
+
+    fn skip_bom(&mut self) -> Result<(), XmlParseError> {
+        if self.starts_with(&[0xEF, 0xBB, 0xBF])? {
+            self.pos += 3;
+        }
+        Ok(())
+    }
+
+    fn skip_until_bytes(&mut self, needle: &[u8], err_msg: &str) -> Result<(), XmlParseError> {
+        loop {
+            if self.starts_with(needle)? {
+                self.pos += needle.len();
+                return Ok(());
+            }
+            if !self.ensure(1)? {
+                return Err(XmlParseError::Lex(err_msg.into()));
+            }
+            self.pos += 1;
+            self.compact_if_needed();
+        }
+    }
+
+    fn skip_doctype(&mut self) -> Result<(), XmlParseError> {
+        // Consume `<!DOCTYPE` then scan to matching `>`, respecting `[...]` subset and quotes.
+        self.pos += 9;
+        let mut bracket_depth: usize = 0;
+        let mut quote: Option<u8> = None;
+        loop {
+            let Some(b) = self.peek_byte()? else {
+                return Err(XmlParseError::Lex("unterminated DOCTYPE".into()));
+            };
+            self.pos += 1;
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    b'>' if bracket_depth == 0 => return Ok(()),
+                    _ => {}
+                }
+            }
+            self.compact_if_needed();
+        }
+    }
+
+    fn skip_ws_and_misc(&mut self) -> Result<(), XmlParseError> {
+        loop {
+            while let Some(b) = self.peek_byte()? {
+                if b.is_ascii_whitespace() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.starts_with(b"<!--")? {
+                self.pos += 4;
+                self.skip_until_bytes(b"-->", "unterminated XML comment")?;
+            } else if self.starts_with(b"<?")? {
+                self.pos += 2;
+                self.skip_until_bytes(b"?>", "unterminated processing instruction")?;
+            } else if self.starts_with(b"<!DOCTYPE")? {
+                self.skip_doctype()?;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn read_text_until_lt(&mut self, out: &mut Vec<u8>) -> Result<(), XmlParseError> {
+        while let Some(b) = self.peek_byte()? {
+            if b == b'<' {
+                break;
+            }
+            out.push(b);
+            self.pos += 1;
+            self.compact_if_needed();
+        }
+        Ok(())
+    }
+
+    fn skip_text_until_lt(&mut self) -> Result<(), XmlParseError> {
+        while let Some(b) = self.peek_byte()? {
+            if b == b'<' {
+                break;
+            }
+            self.pos += 1;
+            self.compact_if_needed();
+        }
+        Ok(())
+    }
+
+    /// Capture a single `<...>` tag into `out` (which must start at `<`).
+    /// Returns `(is_close_tag, is_self_closing)`.
+    fn capture_tag(&mut self, out: &mut Vec<u8>) -> Result<(bool, bool), XmlParseError> {
+        let is_close = self.starts_with(b"</")?;
+        let mut quote: Option<u8> = None;
+        let mut prev: u8 = 0;
+        loop {
+            let Some(b) = self.peek_byte()? else {
+                return Err(XmlParseError::Lex("unterminated element tag".into()));
+            };
+            self.pos += 1;
+            out.push(b);
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'>' => {
+                        let self_closing = !is_close && prev == b'/';
+                        return Ok((is_close, self_closing));
+                    }
+                    _ => {}
+                }
+            }
+            prev = b;
+            self.compact_if_needed();
+        }
+    }
+
+    /// Skip an entire balanced element body straight from the rolling buffer
+    /// (zero full-element buffering).
+    fn skip_balanced_element(&mut self, expected_root: &str) -> Result<(), XmlParseError> {
+        let mut depth: usize = 1;
+        let mut close_tag = Vec::with_capacity(64);
+        while depth > 0 {
+            let Some(b) = self.peek_byte()? else {
+                return Err(XmlParseError::Lex(format!(
+                    "unclosed element <{expected_root}>"
+                )));
+            };
+            if b != b'<' {
+                self.skip_text_until_lt()?;
+                continue;
+            }
+            if self.starts_with(b"<!--")? {
+                self.pos += 4;
+                self.skip_until_bytes(b"-->", "unterminated XML comment")?;
+            } else if self.starts_with(b"<![CDATA[")? {
+                self.pos += 9;
+                self.skip_until_bytes(b"]]>", "unterminated CDATA section")?;
+            } else if self.starts_with(b"<?")? {
+                self.pos += 2;
+                self.skip_until_bytes(b"?>", "unterminated processing instruction")?;
+            } else if self.starts_with(b"</")? {
+                close_tag.clear();
+                self.capture_tag(&mut close_tag)?;
+                depth -= 1;
+                if depth == 0 {
+                    let s = std::str::from_utf8(&close_tag)
+                        .map_err(|e| XmlParseError::Lex(format!("invalid UTF-8: {e}")))?;
+                    let mut close_lexer = XmlLexer::new(s);
+                    match close_lexer.next_token()? {
+                        Some(XmlToken::ElementClose(name)) if name == expected_root => {}
+                        Some(XmlToken::ElementClose(other)) => {
+                            return Err(XmlParseError::Lex(format!(
+                                "mismatched close tag </{other}> in <{expected_root}>"
+                            )));
+                        }
+                        _ => {
+                            return Err(XmlParseError::Lex(format!(
+                                "malformed close tag in <{expected_root}>"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                // Skip open tag without allocating.
+                let mut quote: Option<u8> = None;
+                let mut prev: u8 = 0;
+                loop {
+                    let Some(tb) = self.peek_byte()? else {
+                        return Err(XmlParseError::Lex("unterminated element tag".into()));
+                    };
+                    self.pos += 1;
+                    if let Some(q) = quote {
+                        if tb == q {
+                            quote = None;
+                        }
+                    } else {
+                        match tb {
+                            b'"' | b'\'' => quote = Some(tb),
+                            b'>' => {
+                                if prev != b'/' {
+                                    depth += 1;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    prev = tb;
+                    self.compact_if_needed();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append the balanced body + closing tag of one top-level element into `out`.
+    fn capture_balanced_body(
+        &mut self,
+        expected_root: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<(), XmlParseError> {
+        let mut depth: usize = 1;
+        while depth > 0 {
+            let Some(b) = self.peek_byte()? else {
+                return Err(XmlParseError::Lex(format!(
+                    "unclosed element <{expected_root}>"
+                )));
+            };
+            if b != b'<' {
+                self.read_text_until_lt(out)?;
+                continue;
+            }
+            if self.starts_with(b"<!--")? {
+                self.pos += 4;
+                self.skip_until_bytes(b"-->", "unterminated XML comment")?;
+            } else if self.starts_with(b"<![CDATA[")? {
+                self.pos += 9;
+                out.extend_from_slice(b"<![CDATA[");
+                loop {
+                    if self.starts_with(b"]]>")? {
+                        self.pos += 3;
+                        out.extend_from_slice(b"]]>");
+                        break;
+                    }
+                    let Some(cb) = self.peek_byte()? else {
+                        return Err(XmlParseError::Lex("unterminated CDATA section".into()));
+                    };
+                    self.pos += 1;
+                    out.push(cb);
+                    self.compact_if_needed();
+                }
+            } else if self.starts_with(b"<?")? {
+                self.pos += 2;
+                self.skip_until_bytes(b"?>", "unterminated processing instruction")?;
+            } else {
+                let (is_close, self_closing) = self.capture_tag(out)?;
+                if is_close {
+                    depth -= 1;
+                } else if !self_closing {
+                    depth += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parse an OWL/XML document into an [`Ontology`]. Mirror of
 /// [`emit_owlxml`]; see that function for the supported shapes.
 ///
@@ -2538,5 +3029,39 @@ mod tests {
         let o = parse_owlxml(xml).unwrap();
         // Declarations don't add axioms but should intern.
         assert_eq!(o.len(), 0);
+    }
+
+    #[test]
+    fn parse_owlxml_reader_matches_slice_across_tiny_chunks_and_annotations() {
+        let xml = concat!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!-- top comment with <fake> tags -->\n",
+            "<Ontology xmlns=\"http://www.w3.org/2002/07/owl#\" xml:base=\"http://example.org/base/\">\n",
+            "  <Prefix name=\"ex\" IRI=\"http://example.org/ns#\"/>\n",
+            "  <AnnotationAssertion>\n",
+            "    <Annotation><AnnotationProperty IRI=\"http://www.w3.org/2000/01/rdf-schema#seeAlso\"/><Literal>nested</Literal></Annotation>\n",
+            "    <AnnotationProperty IRI=\"http://www.w3.org/2000/01/rdf-schema#comment\"/>\n",
+            "    <IRI>http://example.org/ns#A</IRI>\n",
+            "    <Literal>Ignored annotation with &lt;nested&gt; and \"quoted\"</Literal>\n",
+            "  </AnnotationAssertion>\n",
+            "  <SubClassOf>\n",
+            "    <Annotation><AnnotationProperty IRI=\"http://www.w3.org/2000/01/rdf-schema#label\"/><Literal>lbl</Literal></Annotation>\n",
+            "    <Class abbreviatedIRI=\"ex:Alpha\"/>\n",
+            "    <Class IRI=\"#Beta\"/>\n",
+            "  </SubClassOf>\n",
+            "  <ClassAssertion>\n",
+            "    <Class abbreviatedIRI=\"ex:Alpha\"/>\n",
+            "    <NamedIndividual IRI=\"ind1\"/>\n",
+            "  </ClassAssertion>\n",
+            "</Ontology>\n"
+        );
+        let expected = parse_owlxml(xml.trim_start_matches('\u{feff}')).unwrap();
+        let tiny_reader = std::io::BufReader::with_capacity(7, std::io::Cursor::new(xml.as_bytes()));
+        let streamed = parse_owlxml_reader(tiny_reader).unwrap();
+        assert_eq!(streamed.len(), expected.len());
+        assert_eq!(
+            crate::emit::emit(&streamed),
+            crate::emit::emit(&expected)
+        );
     }
 }

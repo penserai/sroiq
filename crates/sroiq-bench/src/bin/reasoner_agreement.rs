@@ -10,7 +10,6 @@ use sroiq_bench::konclude::KoncludeInvocation;
 use sroiq_bench::openllet::OpenlletInvocation;
 use sroiq_conformance::oracle::{self, ReasonerVerdict};
 use sroiq_conformance::{corpus_path, ofn_path};
-use sroiq_io::{ofn, xml};
 use sroiq_syntax::Ontology;
 use sroiq_tableau::{Consistency, ReasonerSession};
 
@@ -407,30 +406,7 @@ fn run(cli: &Cli) -> Result<(), String> {
 }
 
 fn load_ontology(path: &std::path::Path) -> Result<Ontology, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
-    let extension_is_xml = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "owl" | "owx" | "xml"
-            )
-        });
-    let trimmed = text.trim_start();
-    let content_is_ofn = trimmed.starts_with("Prefix(") || trimmed.starts_with("Ontology(");
-    if !content_is_ofn
-        && (extension_is_xml || trimmed.starts_with("<?xml") || trimmed.starts_with("<Ontology"))
-    {
-        xml::parse_owlxml(&text)
-            .map_err(|error| format!("parse OWL/XML {}: {error:?}", path.display()))
-    } else if text.len() >= 5 * 1024 * 1024 && std::env::var("SROIQ_SERIAL_PARSE").is_err() {
-        sroiq_io::parallel::parse(&text)
-            .map_err(|errors| format!("parse OFN {}: {errors:?}", path.display()))
-    } else {
-        ofn::parse(&text).map_err(|errors| format!("parse OFN {}: {errors:?}", path.display()))
-    }
+    sroiq_io::load_path_streaming(path)
 }
 
 #[cfg(test)]

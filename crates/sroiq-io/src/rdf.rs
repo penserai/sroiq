@@ -157,8 +157,14 @@ impl std::error::Error for RdfLoadError {}
 
 /// Parse an OWL ontology from RDF/XML bytes.
 pub fn parse_rdfxml(bytes: &[u8]) -> Result<Ontology, RdfLoadError> {
+    parse_rdfxml_reader(std::io::Cursor::new(bytes))
+}
+
+/// Stream-parse an OWL ontology from an RDF/XML [`std::io::BufRead`] reader
+/// without loading the raw XML file into memory.
+pub fn parse_rdfxml_reader<R: std::io::BufRead>(reader: R) -> Result<Ontology, RdfLoadError> {
     let mut triples: Vec<Triple> = Vec::new();
-    for triple in RdfXmlParser::new().for_slice(bytes) {
+    for triple in RdfXmlParser::new().for_reader(reader) {
         let triple = triple.map_err(|e| RdfLoadError::Parse(format!("{e}")))?;
         triples.push(triple);
     }
@@ -167,28 +173,36 @@ pub fn parse_rdfxml(bytes: &[u8]) -> Result<Ontology, RdfLoadError> {
 
 /// Parse an OWL ontology from Turtle bytes.
 pub fn parse_turtle(bytes: &[u8]) -> Result<Ontology, RdfLoadError> {
+    parse_turtle_reader(std::io::Cursor::new(bytes))
+}
+
+/// Stream-parse an OWL ontology from a Turtle [`std::io::BufRead`] reader
+/// without loading the raw Turtle file into memory.
+pub fn parse_turtle_reader<R: std::io::BufRead>(reader: R) -> Result<Ontology, RdfLoadError> {
     let mut triples: Vec<Triple> = Vec::new();
-    for quad in TurtleParser::new().for_slice(bytes) {
+    for quad in TurtleParser::new().for_reader(reader) {
         let triple = quad.map_err(|e| RdfLoadError::Parse(format!("{e}")))?;
         triples.push(triple);
     }
     triples_to_ontology(triples)
 }
 
-/// Convenience entry: detect format from a file extension and dispatch.
+/// Convenience entry: detect format from a file extension and dispatch via
+/// streaming [`std::io::BufReader`].
 /// `.rdf` / `.owl` / `.xml` route to RDF/XML; `.ttl` to Turtle.
 /// Anything else returns an error.
 pub fn load_path(path: &std::path::Path) -> Result<Ontology, RdfLoadError> {
-    let bytes =
-        std::fs::read(path).map_err(|e| RdfLoadError::Parse(format!("read failed: {e}")))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| RdfLoadError::Parse(format!("read failed: {e}")))?;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "rdf" | "owl" | "xml" => parse_rdfxml(&bytes),
-        "ttl" | "turtle" => parse_turtle(&bytes),
+        "rdf" | "owl" | "xml" => parse_rdfxml_reader(reader),
+        "ttl" | "turtle" => parse_turtle_reader(reader),
         other => Err(RdfLoadError::Parse(format!(
             "unrecognised extension: {other}"
         ))),

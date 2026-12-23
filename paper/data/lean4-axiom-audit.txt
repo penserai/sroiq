@@ -98,6 +98,15 @@
 'SroiqProofs.equiv_clause_reduction_preserves_sat' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.streaming_annotation_filter_models_equiv' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.parallel_chunk_models_equiv' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.datetime_partial_tz_split_unsat' does not depend on any axioms
+'SroiqProofs.datetime_partial_mixed_sat_witness' depends on axioms: [propext]
+'SroiqProofs.binary_length_interval_unsat' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.binary_canonical_decode_equiv' does not depend on any axioms
+'SroiqProofs.cyclic_product_len_dp_unsat' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.wave_parallel_ofn_models_equiv' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.rolling_xml_skip_annotations_models_equiv' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.hasse_bitset_marking_iff_intermediate' does not depend on any axioms
+'SroiqProofs.functional_data_assertions_conflict_free_models' does not depend on any axioms
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -139,5 +148,17 @@
  Classical.choice,
  Quot.sound]
 'SroiqKernel_string_pattern_minlen_clash.string_pattern_minlen_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'SroiqKernel_datetime_unzoned_partial_clash.datetime_unzoned_partial_clash' depends on axioms: [propext, Quot.sound]
+'SroiqKernel_hex_binary_oneof_len_clash.hex_binary_oneof_len_clash' does not depend on any axioms
+'SroiqKernel_base64_binary_func_clash.base64_binary_func_clash' does not depend on any axioms
+'SroiqKernel_cyclic_multi_pattern_len_clash.cyclic_multi_pattern_len_clash' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'SroiqKernel_population_cancellation_empty_e.population_cancellation_empty_e' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+'SroiqKernel_fibre_divisibility_5_mod_2.fibre_divisibility_5_mod_2' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]

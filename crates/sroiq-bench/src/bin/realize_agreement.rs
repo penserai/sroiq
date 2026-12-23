@@ -13,27 +13,7 @@ const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 const OWL_NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 
 fn parse_ontology(path: &Path) -> Result<Ontology, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
-    if bytes.len() >= 5 * 1024 * 1024
-        && std::env::var("SROIQ_SERIAL_PARSE").is_err()
-        && let Ok(o) = sroiq_io::parallel::parse(&text)
-    {
-        return Ok(o);
-    }
-    if let Ok(o) = sroiq_io::ofn::parse(&text) {
-        return Ok(o);
-    }
-    if let Ok(o) = sroiq_io::xml::parse_owlxml(&text) {
-        return Ok(o);
-    }
-    if let Ok(o) = sroiq_io::rdf::parse_rdfxml(&bytes) {
-        return Ok(o);
-    }
-    if let Ok(o) = sroiq_io::rdf::parse_turtle(&bytes) {
-        return Ok(o);
-    }
-    Err(format!("failed to parse {}", path.display()))
+    sroiq_io::load_path_streaming(path)
 }
 
 fn main() -> ExitCode {

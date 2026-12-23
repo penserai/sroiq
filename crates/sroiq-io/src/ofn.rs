@@ -88,6 +88,409 @@ pub fn parse_with_declarations(text: &str) -> Result<(Ontology, Vec<String>), Ve
     Ok((ontology, parser.declaration_iris.unwrap_or_default()))
 }
 
+/// Parse an OFN document from any [`std::io::BufRead`] stream in bounded
+/// memory (`~4 MiB` per axiom batch), avoiding allocating the entire raw file
+/// as a single contiguous `String`.
+///
+/// Produces an [`Ontology`] semantically identical to [`parse`] (preserving
+/// document-local anonymous individual labels across chunk boundaries).
+pub fn parse_reader<R: std::io::BufRead>(reader: R) -> Result<Ontology, Vec<ParseError>> {
+    const STREAM_BATCH_BYTES: usize = 4 * 1024 * 1024;
+    let mut stream = OfnChunkStream::new(reader);
+    let prefixes_owned = stream.read_prelude()?;
+    let prefix_refs: FxMap<&str, &str> = prefixes_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let mut master = Ontology::new();
+    let mut errors: Vec<ParseError> = Vec::new();
+    while let Some(batch) = stream.next_batch(STREAM_BATCH_BYTES).map_err(|e| vec![e])? {
+        if batch.text.trim().is_empty() {
+            continue;
+        }
+        match parse_chunk_body(&batch.text, &prefix_refs) {
+            Ok(chunk_ont) => {
+                crate::parallel::merge_chunk_into_preserving_anonymous_labels(
+                    &mut master,
+                    chunk_ont,
+                );
+            }
+            Err(mut errs) => {
+                for error in &mut errs {
+                    if error.line > 0 {
+                        if error.line == 1 {
+                            error.col += batch.col.saturating_sub(1);
+                        }
+                        error.line += batch.line.saturating_sub(1);
+                    }
+                }
+                errors.append(&mut errs);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(master)
+}
+
+/// A self-contained, owned batch of complete top-level OFN axioms streamed
+/// from an [`std::io::BufRead`] source.
+#[derive(Debug)]
+pub(crate) struct OwnedOfnChunk {
+    pub text: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Rolling `BufRead` chunker for OFN documents. Streams the prelude
+/// (`Prefix(...)* Ontology(<iri>? <iri>?`) first, then yields balanced
+/// top-level axiom batches up to a configurable byte target without holding
+/// the entire raw document in RAM.
+pub(crate) struct OfnChunkStream<R> {
+    reader: R,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+    line: usize,
+    col: usize,
+    finished: bool,
+}
+
+impl<R: std::io::BufRead> OfnChunkStream<R> {
+    const COMPACT_THRESHOLD: usize = 128 * 1024;
+
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::with_capacity(256 * 1024),
+            pos: 0,
+            eof: false,
+            line: 1,
+            col: 1,
+            finished: false,
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos >= Self::COMPACT_THRESHOLD {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn ensure(&mut self, needed: usize) -> Result<bool, ParseError> {
+        self.compact_if_needed();
+        while self.buf.len() - self.pos < needed && !self.eof {
+            let chunk = self
+                .reader
+                .fill_buf()
+                .map_err(|e| err_at(self.line, self.col, format!("I/O read error: {e}")))?;
+            if chunk.is_empty() {
+                self.eof = true;
+                break;
+            }
+            let take = chunk.len();
+            self.buf.extend_from_slice(chunk);
+            self.reader.consume(take);
+        }
+        Ok(self.buf.len() - self.pos >= needed)
+    }
+
+    fn peek_byte(&mut self) -> Result<Option<u8>, ParseError> {
+        if !self.ensure(1)? {
+            return Ok(None);
+        }
+        Ok(Some(self.buf[self.pos]))
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        if self.pos >= self.buf.len() {
+            return None;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(b)
+    }
+
+    fn skip_trivia(&mut self) -> Result<(), ParseError> {
+        loop {
+            while let Some(b) = self.peek_byte()? {
+                if b.is_ascii_whitespace() {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if self.peek_byte()? == Some(b'#') {
+                while let Some(b) = self.peek_byte()? {
+                    self.bump();
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Consume and append one `<...>` IRI token into `out`.
+    fn read_iri_into(&mut self, out: &mut Vec<u8>) -> Result<(), ParseError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        let b0 = self.bump().expect("caller checked '<'");
+        out.push(b0);
+        while let Some(b) = self.peek_byte()? {
+            self.bump();
+            out.push(b);
+            if b == b'>' {
+                return Ok(());
+            }
+            if b == b'\n' || b == b'\r' {
+                return Err(err_at(start_line, start_col, "unterminated `<iri>`"));
+            }
+        }
+        Err(err_at(start_line, start_col, "unterminated `<iri>`"))
+    }
+
+    /// Consume and append one `"..."` string literal (respecting `\` escapes) into `out`.
+    fn read_string_into(&mut self, out: &mut Vec<u8>) -> Result<(), ParseError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        let b0 = self.bump().expect("caller checked '\"'");
+        out.push(b0);
+        let mut escaped = false;
+        while let Some(b) = self.peek_byte()? {
+            self.bump();
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return Ok(());
+            }
+        }
+        Err(err_at(start_line, start_col, "unterminated string literal"))
+    }
+
+    /// Read from `(` at depth 1 until its matching `)` back to depth 0,
+    /// appending all bytes into `out`.
+    fn read_balanced_parens_into(&mut self, out: &mut Vec<u8>) -> Result<(), ParseError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        let b0 = self.bump().expect("caller checked '('");
+        out.push(b0);
+        let mut depth: usize = 1;
+        while depth > 0 {
+            let Some(b) = self.peek_byte()? else {
+                return Err(err_at(start_line, start_col, "unclosed `(`"));
+            };
+            match b {
+                b'#' => {
+                    while let Some(cb) = self.peek_byte()? {
+                        self.bump();
+                        out.push(cb);
+                        if cb == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                b'<' => self.read_iri_into(out)?,
+                b'"' => self.read_string_into(out)?,
+                b'(' => {
+                    self.bump();
+                    out.push(b'(');
+                    depth += 1;
+                }
+                b')' => {
+                    self.bump();
+                    out.push(b')');
+                    depth -= 1;
+                }
+                _ => {
+                    self.bump();
+                    out.push(b);
+                }
+            }
+            self.compact_if_needed();
+        }
+        Ok(())
+    }
+
+    /// Read `Prefix(...)* Ontology(<iri>? <iri>?` and return owned prefix bindings.
+    pub(crate) fn read_prelude(&mut self) -> Result<FxMap<String, String>, Vec<ParseError>> {
+        // Skip optional UTF-8 BOM.
+        if self.ensure(3).map_err(|e| vec![e])?
+            && self.buf[self.pos..self.pos + 3] == [0xEF, 0xBB, 0xBF]
+        {
+            self.pos += 3;
+        }
+        let mut prelude_bytes: Vec<u8> = Vec::with_capacity(4096);
+        loop {
+            self.skip_trivia().map_err(|e| vec![e])?;
+            let Some(_b) = self.peek_byte().map_err(|e| vec![e])? else {
+                return Err(vec![err_at(self.line, self.col, "expected `Ontology(`")]);
+            };
+            // Read keyword token.
+            let kw_start = prelude_bytes.len();
+            while let Some(kb) = self.peek_byte().map_err(|e| vec![e])? {
+                if kb.is_ascii_alphanumeric() || kb == b'_' || kb == b'-' {
+                    self.bump();
+                    prelude_bytes.push(kb);
+                } else {
+                    break;
+                }
+            }
+            let kw = std::str::from_utf8(&prelude_bytes[kw_start..])
+                .unwrap_or("")
+                .to_owned();
+            if kw == "Prefix" {
+                self.skip_trivia().map_err(|e| vec![e])?;
+                if self.peek_byte().map_err(|e| vec![e])? != Some(b'(') {
+                    return Err(vec![err_at(
+                        self.line,
+                        self.col,
+                        "expected `(` after `Prefix`",
+                    )]);
+                }
+                self.read_balanced_parens_into(&mut prelude_bytes)
+                    .map_err(|e| vec![e])?;
+                prelude_bytes.push(b'\n');
+                continue;
+            }
+            if kw != "Ontology" {
+                return Err(vec![err_at(self.line, self.col, "expected `Ontology(`")]);
+            }
+            self.skip_trivia().map_err(|e| vec![e])?;
+            if self.peek_byte().map_err(|e| vec![e])? != Some(b'(') {
+                return Err(vec![err_at(
+                    self.line,
+                    self.col,
+                    "expected `(` after `Ontology`",
+                )]);
+            }
+            self.bump();
+            prelude_bytes.push(b'(');
+            // Consume up to 2 optional ontology / version IRIs.
+            for _ in 0..2 {
+                self.skip_trivia().map_err(|e| vec![e])?;
+                if self.peek_byte().map_err(|e| vec![e])? == Some(b'<') {
+                    prelude_bytes.push(b' ');
+                    self.read_iri_into(&mut prelude_bytes).map_err(|e| vec![e])?;
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+        let prelude_str = std::str::from_utf8(&prelude_bytes)
+            .map_err(|e| vec![err_at(1, 1, format!("invalid UTF-8 in prelude: {e}"))])?;
+        let captured = parse_prelude_capture(prelude_str).map_err(|e| vec![e])?;
+        let owned: FxMap<String, String> = captured
+            .prefixes
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        Ok(owned)
+    }
+
+    /// Read the next batch of complete top-level OFN axioms up to `target_bytes`.
+    /// Returns `Ok(None)` cleanly once the closing `)` of `Ontology(...)` has
+    /// been consumed and verified to have no trailing tokens.
+    pub(crate) fn next_batch(
+        &mut self,
+        target_bytes: usize,
+    ) -> Result<Option<OwnedOfnChunk>, ParseError> {
+        if self.finished {
+            return Ok(None);
+        }
+        self.skip_trivia()?;
+        let batch_line = self.line;
+        let batch_col = self.col;
+        let mut out: Vec<u8> = Vec::with_capacity(target_bytes.min(4 * 1024 * 1024));
+        let mut has_axioms = false;
+
+        loop {
+            self.skip_trivia()?;
+            let Some(b) = self.peek_byte()? else {
+                return Err(err_at(
+                    self.line,
+                    self.col,
+                    "expected axiom or Ontology closing parenthesis",
+                ));
+            };
+            if b == b')' {
+                self.bump();
+                self.skip_trivia()?;
+                if self.peek_byte()?.is_some() {
+                    return Err(err_at(
+                        self.line,
+                        self.col,
+                        "unexpected token after Ontology closing parenthesis",
+                    ));
+                }
+                self.finished = true;
+                break;
+            }
+            if has_axioms && out.len() >= target_bytes {
+                break;
+            }
+            // Read one top-level axiom: `Keyword(...)`.
+            let ax_line = self.line;
+            let ax_col = self.col;
+            if has_axioms {
+                out.push(b'\n');
+            }
+            let kw_start = out.len();
+            while let Some(kb) = self.peek_byte()? {
+                if kb.is_ascii_alphanumeric() || kb == b'_' || kb == b'-' {
+                    self.bump();
+                    out.push(kb);
+                } else {
+                    break;
+                }
+            }
+            if out.len() == kw_start {
+                return Err(err_at(
+                    ax_line,
+                    ax_col,
+                    "expected axiom or Ontology closing parenthesis",
+                ));
+            }
+            self.skip_trivia()?;
+            if self.peek_byte()? != Some(b'(') {
+                return Err(err_at(
+                    self.line,
+                    self.col,
+                    "expected '(' after axiom keyword",
+                ));
+            }
+            self.read_balanced_parens_into(&mut out)?;
+            has_axioms = true;
+        }
+
+        if !has_axioms {
+            return Ok(None);
+        }
+        let text = String::from_utf8(out)
+            .map_err(|e| err_at(batch_line, batch_col, format!("invalid UTF-8: {e}")))?;
+        Ok(Some(OwnedOfnChunk {
+            text,
+            line: batch_line,
+            col: batch_col,
+        }))
+    }
+}
+
 /// Output of [`parse_prelude_capture`]: the byte offset where the
 /// axiom list begins, plus the prefix bindings to share with each
 /// chunk parser.

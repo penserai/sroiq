@@ -667,3 +667,519 @@ theorem string_pattern_minlen_clash
   have hdr_3 := (ax_1) ind_g1_0 dv_0 (hd_1)
   have h_len : ((dv_0).toList.length : Int) ≤ (3 : Int) := dfa_0_len_bound (dv_0).toList 1 (hdr_2); have h_eq : (dv_0).toList.length = (dv_0).length := String.length_toList; have _ := hdr_3; omega
 end SroiqKernel_string_pattern_minlen_clash
+
+-- ============================================================================
+-- Track 12 Verbatim Kernel-Replayed Certificates (Unzoned DateTime ±14h,
+-- xsd:hexBinary, xsd:base64Binary, Cyclic Multi-Pattern + Length DP,
+-- Finite-Population Cancellation, & Functional Fibre Divisibility)
+-- ============================================================================
+
+-- === CERT 1: UNZONED DATETIME ===
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_datetime_unzoned_partial_clash
+theorem datetime_unzoned_partial_clash
+    (Dom : Type)
+    (C_A_0 : Dom → Prop)
+    (D_ts_0 : Dom → (Int × Bool) → Prop)
+    (ind_x_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_A_0 x) → (∃ v0 : (Int × Bool), (D_ts_0 x v0) ∧ (if (v0).2 = true then (63902944800000000000 : Int) ≤ (v0).1 else (63902995200000000000 : Int) < (v0).1)))
+    (ax_1 : ∀ x : Dom, (C_A_0 x) → (∀ v0 : (Int × Bool), (D_ts_0 x v0) → (if (v0).2 = false then (v0).1 ≤ (63902980800000000000 : Int) else (v0).1 < (63902930400000000000 : Int))))
+    (ax_2 : (C_A_0 ind_x_0))
+    : False := by
+  have h_0 := (ax_0) ind_x_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_x_0 (ax_2)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  cases htz : (dv_1).2 <;> simp only [htz, Bool.false_eq_true, Bool.true_eq_false, ↓reduceIte] at * <;> first | omega | (exfalso; decide)
+end SroiqKernel_datetime_unzoned_partial_clash
+
+-- === CERT 2: HEX BINARY ===
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_hex_binary_oneof_len_clash
+theorem hex_binary_oneof_len_clash
+    (Dom : Type)
+    (C_HexItem_0 : Dom → Prop)
+    (D_digest_0 : Dom → (List Nat) → Prop)
+    (ind_item1_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_HexItem_0 x) → (∃ v0 : (List Nat), (D_digest_0 x v0) ∧ ((v0 = ([10, 255] : List Nat)) ∨ (v0 = ([222, 173, 190, 239] : List Nat)))))
+    (ax_1 : ∀ x : Dom, (C_HexItem_0 x) → (∀ v0 : (List Nat), (D_digest_0 x v0) → ((5 : Nat) ≤ (v0).length)))
+    (ax_2 : (C_HexItem_0 ind_item1_0))
+    : False := by
+  have h_0 := (ax_0) ind_item1_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_item1_0 (ax_2)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  rcases hdr_3 with hdeq_6 | hdeq_7
+  ·
+    rw [hdeq_6] at hdr_5; exact absurd (hdr_5) (by decide)
+  ·
+    rw [hdeq_7] at hdr_5; exact absurd (hdr_5) (by decide)
+end SroiqKernel_hex_binary_oneof_len_clash
+
+-- === CERT 3: BASE64 BINARY ===
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_base64_binary_func_clash
+theorem base64_binary_func_clash
+    (Dom : Type)
+    (D_token_0 : Dom → (List Nat) → Prop)
+    (ind_tok1_0 : Dom)
+    (ax_0 : ∀ (x : Dom) (v1 v2 : (List Nat)), (D_token_0 x v1) → (D_token_0 x v2) → v1 = v2)
+    (ax_1 : (D_token_0 ind_tok1_0 ([1, 2] : List Nat)))
+    (ax_2 : (D_token_0 ind_tok1_0 ([1, 3] : List Nat)))
+    : False := by
+  have hdeq_0 : ([1, 2] : List Nat) = ([1, 3] : List Nat) := (ax_0) ind_tok1_0 ([1, 2] : List Nat) ([1, 3] : List Nat) (ax_1) (ax_2)
+  exact absurd (hdeq_0) (by decide)
+end SroiqKernel_base64_binary_func_clash
+
+-- === CERT 4: CYCLIC MULTI PATTERN ===
+-- SROIQ Kernel-Replayed Proof Certificate (Lean 4 Core / Init-only)
+namespace SroiqKernel_cyclic_multi_pattern_len_clash
+  -- Compiled XSD regex DFA #0 for pattern "(ab)*"
+  private def dfa_0_step (q : Nat) (c : Char) : Nat :=
+    match q with
+    | 1 => if c.toNat = 97 then 2 else 0
+    | 2 => if c.toNat = 98 then 1 else 0
+    | _ => 0
+  private def dfa_0_accept (q : Nat) : Bool :=
+    match q with
+    | 1 => true
+    | _ => false
+  private def dfa_0_run : Nat → List Char → Nat
+    | q, [] => q
+    | q, c :: cs => dfa_0_run (dfa_0_step q c) cs
+  private def dfa_0_match (s : String) : Bool := dfa_0_accept (dfa_0_run 1 s.toList)
+  -- Compiled XSD regex DFA #1 for pattern "(abc)*"
+  private def dfa_1_step (q : Nat) (c : Char) : Nat :=
+    match q with
+    | 1 => if c.toNat = 97 then 2 else 0
+    | 2 => if c.toNat = 98 then 3 else 0
+    | 3 => if c.toNat = 99 then 1 else 0
+    | _ => 0
+  private def dfa_1_accept (q : Nat) : Bool :=
+    match q with
+    | 1 => true
+    | _ => false
+  private def dfa_1_run : Nat → List Char → Nat
+    | q, [] => q
+    | q, c :: cs => dfa_1_run (dfa_1_step q c) cs
+  private def dfa_1_match (s : String) : Bool := dfa_1_accept (dfa_1_run 1 s.toList)
+  private def dp_p0_1_1_5_reach (q1 q2 : Nat) : Bool :=
+    match q1, q2 with
+    | 1, 1 => true
+    | 0, 0 => true
+    | 2, 2 => true
+    | 1, 3 => true
+    | 2, 0 => true
+    | 0, 1 => true
+    | 1, 0 => true
+    | 0, 2 => true
+    | 0, 3 => true
+    | _, _ => false
+  private def dp_p0_1_1_5_ok (q1 q2 r : Nat) : Bool :=
+    match q1, q2, r with
+    | 1, 1, 0 => true
+    | _, _, _ => false
+  private theorem dp_p0_1_1_5_rstep (q1 q2 : Nat) (c : Char) (h : dp_p0_1_1_5_reach q1 q2 = true) : dp_p0_1_1_5_reach (dfa_0_step q1 c) (dfa_1_step q2 c) = true := by
+    unfold dp_p0_1_1_5_reach at h
+    split at h
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; decide
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · simp only [dfa_0_step, dfa_1_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)
+    · cases h
+  private theorem dp_p0_1_1_5_step (q1 q2 r : Nat) (c : Char) (hreach : dp_p0_1_1_5_reach q1 q2 = true) (hr : r < 5) (h : dp_p0_1_1_5_ok (dfa_0_step q1 c) (dfa_1_step q2 c) r = true) : dp_p0_1_1_5_ok q1 q2 (r + 1) = true := by
+    unfold dp_p0_1_1_5_reach at hreach
+    split at hreach
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; exact absurd h (by decide)
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; exact absurd h (by decide)
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; exact absurd h (by decide)
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; exact absurd h (by decide)
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; exact absurd h (by decide)
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · match r, hr, h with
+      | 0, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 1, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 2, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 3, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | 4, _, h => simp only [dfa_0_step, dfa_1_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))
+      | _ + 5, hr, _ => omega
+    · cases hreach
+  private theorem dp_p0_1_1_5_run : ∀ (cs : List Char) (q1 q2 : Nat), dp_p0_1_1_5_reach q1 q2 = true → cs.length ≤ 5 → dfa_0_accept (dfa_0_run q1 cs) = true → dfa_1_accept (dfa_1_run q2 cs) = true → dp_p0_1_1_5_ok q1 q2 cs.length = true
+    | [], q1, q2, hreach, _, ha1, ha2 => by
+      unfold dp_p0_1_1_5_reach at hreach
+      split at hreach
+      · rfl
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)
+      · cases hreach
+    | c :: cs, q1, q2, hreach, hle, ha1, ha2 => by
+      have ih := dp_p0_1_1_5_run cs (dfa_0_step q1 c) (dfa_1_step q2 c) (dp_p0_1_1_5_rstep q1 q2 c hreach) (by simp only [List.length_cons] at hle; omega) ha1 ha2
+      exact dp_p0_1_1_5_step q1 q2 cs.length c hreach (by simp only [List.length_cons] at hle; omega) ih
+  private theorem dp_p0_1_1_5_unsat : ∀ k : Fin 6, (1 : Nat) ≤ k.val → dp_p0_1_1_5_ok 1 1 k.val = false := by decide
+theorem cyclic_multi_pattern_len_clash
+    (Dom : Type)
+    (C_Code_0 : Dom → Prop)
+    (D_code_0 : Dom → String → Prop)
+    (ind_c1_0 : Dom)
+    (ax_0 : ∀ x : Dom, (C_Code_0 x) → (∃ v0 : String, (D_code_0 x v0) ∧ ((dfa_0_match v0 = true) ∧ ((1 : Nat) ≤ (v0).length))))
+    (ax_1 : ∀ x : Dom, (C_Code_0 x) → (∀ v0 : String, (D_code_0 x v0) → ((dfa_1_match v0 = true) ∧ ((v0).length ≤ (5 : Nat)))))
+    (ax_2 : (C_Code_0 ind_c1_0))
+    : False := by
+  have h_0 := (ax_0) ind_c1_0 (ax_2)
+  rcases h_0 with ⟨dv_1, hd_2, hdr_3⟩
+  have h_4 := (ax_1) ind_c1_0 (ax_2)
+  have hdr_5 := h_4 dv_1 (hd_2)
+  have h_eq : (dv_1).toList.length = (dv_1).length := String.length_toList; have h_max_len := hdr_5.2; have h_min_len := hdr_3.2; have h_can := dp_p0_1_1_5_run (dv_1).toList 1 1 rfl (by omega) (hdr_3.1) (hdr_5.1); have h_no := dp_p0_1_1_5_unsat ⟨(dv_1).toList.length, by omega⟩ (by dsimp; omega); exact absurd h_can (by rw [h_no]; decide)
+end SroiqKernel_cyclic_multi_pattern_len_clash
+
+-- === CERT 5: POPULATION CANCELLATION ===
+-- Auto-generated by SROIQ kernel_cert (Track 12: Population Cancellation)
+-- Target: Lean 4 (core Init only, zero Mathlib, zero gaps, zero custom assumptions)
+namespace SroiqKernel_population_cancellation_empty_e
+  private theorem fin_pigeonhole :
+      ∀ (n : Nat) (f : Fin (n + 1) → Fin n),
+        ∃ i j : Fin (n + 1), i.val < j.val ∧ f i = f j
+    | 0, f => Fin.elim0 (f ⟨0, by omega⟩)
+    | n + 1, f => by
+        by_cases hlast : ∃ i : Fin (n + 1), f ⟨i.val, by omega⟩ = f ⟨n + 1, by omega⟩
+        · rcases hlast with ⟨i, hi⟩
+          exact ⟨⟨i.val, by omega⟩, ⟨n + 1, by omega⟩, i.isLt, hi⟩
+        · have hne_last : ∀ i : Fin (n + 1), f ⟨i.val, by omega⟩ ≠ f ⟨n + 1, by omega⟩ :=
+            fun i heq => hlast ⟨i, heq⟩
+          let val0 := (f ⟨n + 1, by omega⟩).val
+          let punch : Fin (n + 1) → Fin n := fun i =>
+            let v := (f ⟨i.val, by omega⟩).val
+            if hlt : v < val0 then
+              ⟨v, by have hv0 : val0 ≤ n := Nat.lt_succ_iff.mp (f ⟨n + 1, by omega⟩).isLt; omega⟩
+            else
+              ⟨v - 1, by have hne : v ≠ val0 := fun heq => hne_last i (Fin.ext heq); have hv : v < n + 1 := (f ⟨i.val, by omega⟩).isLt; omega⟩
+          rcases fin_pigeonhole n punch with ⟨i, j, hij, hpunch⟩
+          refine ⟨⟨i.val, by omega⟩, ⟨j.val, by omega⟩, hij, ?_⟩
+          apply Fin.ext
+          have hval := congrArg Fin.val hpunch
+          dsimp only [punch] at hval
+          have hnei : (f ⟨i.val, by omega⟩).val ≠ val0 := fun heq => hne_last i (Fin.ext heq)
+          have hnej : (f ⟨j.val, by omega⟩).val ≠ val0 := fun heq => hne_last j (Fin.ext heq)
+          split at hval <;> split at hval <;> dsimp only at hval <;> omega
+
+  private def iterFn {α : Type} (h : α → α) : Nat → α → α
+    | 0, x => x
+    | k + 1, x => h (iterFn h k x)
+
+  private theorem iterFn_add {α : Type} (h : α → α) (a b : Nat) (x : α) :
+      iterFn h (a + b) x = iterFn h a (iterFn h b x) := by
+    induction a with
+    | zero => simp [iterFn]
+    | succ a ih => simp [iterFn, Nat.succ_add, ih]
+
+  private theorem iterFn_cancel {α : Type} {h : α → α} (hinj : Function.Injective h) :
+      ∀ (k : Nat) {x y : α}, iterFn h k x = iterFn h k y → x = y
+    | 0, _, _, heq => heq
+    | k + 1, _, _, heq => iterFn_cancel hinj k (hinj heq)
+
+  private theorem pop_cancel_empty {Dom : Type} {W S E : Dom → Prop}
+      (hS : ∀ x, S x → W x) (hE : ∀ x, E x → W x) (hDisj : ∀ x, S x → E x → False)
+      {n : Nat} (e : {x // W x} → Fin n) (he : Function.Injective e)
+      (g : {x // W x} → {x // S x}) (hg : Function.Injective g) : ∀ x, ¬ E x := by
+    intro x hxE
+    let h : {y // W y} → {y // W y} := fun y => ⟨(g y).val, hS _ (g y).property⟩
+    have hh : Function.Injective h := fun a b hab =>
+      hg (Subtype.ext (congrArg (Subtype.val : {y // W y} → Dom) hab))
+    rcases fin_pigeonhole n (fun k : Fin (n + 1) => e (iterFn h k.val ⟨x, hE x hxE⟩)) with ⟨i, j, hij, heq⟩
+    have hiter : iterFn h i.val ⟨x, hE x hxE⟩ = iterFn h j.val ⟨x, hE x hxE⟩ := he heq
+    have hsplit : j.val = i.val + (j.val - i.val) := by omega
+    rw [hsplit, iterFn_add] at hiter
+    have hfix := iterFn_cancel hh i.val hiter
+    have hpos : ∃ d, j.val - i.val = d + 1 := ⟨j.val - i.val - 1, by omega⟩
+    rcases hpos with ⟨d, hd⟩
+    rw [hd] at hfix
+    have hval : (g (iterFn h d ⟨x, hE x hxE⟩)).val = x :=
+      (congrArg (Subtype.val : {y // W y} → Dom) hfix).symm
+    exact hDisj x (hval ▸ (g (iterFn h d ⟨x, hE x hxE⟩)).property) hxE
+
+  private theorem inj_of_inc {Dom : Type} {A B : Dom → Prop} (hsub : ∀ x, A x → B x) :
+      ∃ f : {x // A x} → {x // B x}, Function.Injective f :=
+    ⟨fun x => ⟨x.val, hsub x.val x.property⟩, fun _ _ h =>
+      Subtype.ext (congrArg (Subtype.val : {x // B x} → Dom) h)⟩
+
+  private theorem inj_of_rel {Dom : Type} {A B : Dom → Prop} {R : Dom → Dom → Prop}
+      (htot : ∀ x, A x → ∃ y, R x y ∧ B y)
+      (hinvf : ∀ x₁ x₂ y, R x₁ y → R x₂ y → x₁ = x₂) :
+      ∃ f : {x // A x} → {x // B x}, Function.Injective f := by
+    classical
+    refine ⟨fun x => ⟨Classical.choose (htot x.val x.property), (Classical.choose_spec (htot x.val x.property)).2⟩, ?_⟩
+    intro x₁ x₂ heq
+    have hy : Classical.choose (htot x₁.val x₁.property) = Classical.choose (htot x₂.val x₂.property) :=
+      congrArg (Subtype.val : {x // B x} → Dom) heq
+    have hr₁ := (Classical.choose_spec (htot x₁.val x₁.property)).1
+    have hr₂ := (Classical.choose_spec (htot x₂.val x₂.property)).1
+    rw [← hy] at hr₂
+    exact Subtype.ext (hinvf x₁.val x₂.val _ hr₁ hr₂)
+
+  private theorem embed_of_noms {Dom : Type} {B : Dom → Prop} {n : Nat}
+      (noms : Fin n → Dom) (hcov : ∀ x, B x → ∃ i : Fin n, x = noms i) :
+      ∃ e : {x // B x} → Fin n, Function.Injective e := by
+    classical
+    refine ⟨fun x => Classical.choose (hcov x.val x.property), ?_⟩
+    intro x₁ x₂ heq
+    dsimp only at heq
+    have h₁ := Classical.choose_spec (hcov x₁.val x₁.property)
+    have h₂ := Classical.choose_spec (hcov x₂.val x₂.property)
+    exact Subtype.ext (by rw [h₁, h₂, heq])
+  theorem population_cancellation_empty_e
+      (Dom : Type)
+      (C_W_0 : Dom → Prop)
+      (C_S_1 : Dom → Prop)
+      (C_E_2 : Dom → Prop)
+      (R_r_0 : Dom → Dom → Prop)
+      (ind_o1_0 : Dom)
+      (ind_o2_1 : Dom)
+      (ax_0 : (∀ x : Dom, (C_W_0 x) ↔ ((C_S_1 x) ∨ (C_E_2 x))))
+      (ax_1 : (∀ x : Dom, (C_S_1 x) → (C_E_2 x) → False))
+      (ax_2 : ∀ x : Dom, (C_W_0 x) → ((x = ind_o1_0) ∨ (x = ind_o2_1)))
+      (ax_3 : ∀ x : Dom, (C_W_0 x) → (∃ y0 : Dom, (R_r_0 x y0) ∧ (C_S_1 y0)))
+      (ax_4 : ∀ x y z : Dom, (R_r_0 x z) → (R_r_0 y z) → x = y)
+      : ∀ x : Dom, ¬ C_E_2 x := by
+    have hS : ∀ x : Dom, C_S_1 x → C_W_0 x := fun x hx => (ax_0 x).mpr (Or.inl (hx))
+    have hE : ∀ x : Dom, C_E_2 x → C_W_0 x := fun x hx => (ax_0 x).mpr (Or.inr (hx))
+    have hDisj : ∀ x : Dom, C_S_1 x → C_E_2 x → False := ax_1
+    let fin_path := (id : {x // C_W_0 x} → {x // C_W_0 x})
+    have fin_hpath : Function.Injective fin_path := (@Function.injective_id _)
+    let noms : Fin 2 → Dom := fun i => match i.val with
+      | 0 => ind_o1_0
+      | 1 => ind_o2_1
+      | _ => ind_o1_0
+    rcases embed_of_noms (B := C_W_0) noms (fun x hx => let hcov_raw := (ax_2 x hx); (Or.elim (hcov_raw) (fun hl_0 => ⟨⟨0, by omega⟩, by simpa [noms] using hl_0⟩) (fun hr_0 => ⟨⟨1, by omega⟩, by simpa [noms] using hr_0⟩))) with ⟨e_nom, he_nom⟩
+    let e_all := fun x => e_nom (fin_path x)
+    have he_all : Function.Injective e_all := fun a b hab => fin_hpath (he_nom hab)
+    rcases inj_of_rel (R := fun x y => (R_r_0 x y)) (B := C_S_1) (fun x (hx : C_W_0 x) => (ax_3 x hx)) (fun x₁ x₂ y hr₁ hr₂ => ax_4 x₁ x₂ y (hr₁) (hr₂)) with ⟨can_f_0, can_hf_0⟩
+    let can_comp_0 := fun x => can_f_0 ((id : {x // C_W_0 x} → {x // C_W_0 x}) x)
+    have can_hcomp_0 : Function.Injective can_comp_0 := fun a b hab => (@Function.injective_id _) (can_hf_0 hab)
+    let can_path := can_comp_0
+    have can_hpath : Function.Injective can_path := can_hcomp_0
+    have h_empty_0 : ∀ x : Dom, ¬ C_E_2 x := pop_cancel_empty hS hE hDisj e_all he_all can_path can_hpath
+    exact h_empty_0
+end SroiqKernel_population_cancellation_empty_e
+
+-- === CERT 6: FIBRE DIVISIBILITY ===
+-- Auto-generated by SROIQ kernel_cert (Track 12: Functional Fibre Divisibility)
+-- Target: Lean 4 (core Init only, zero Mathlib, zero gaps, zero custom assumptions)
+namespace SroiqKernel_fibre_divisibility_5_mod_2
+  private theorem nodup_le_of_sub {α : Type} [DecidableEq α] :
+      ∀ {xs ys : List α}, xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length
+    | [], _, _, _ => Nat.zero_le _
+    | a :: xs, ys, hnd, hsub => by
+        have ha : a ∈ ys := hsub a (by simp)
+        have hnd_xs : xs.Nodup := (List.nodup_cons.mp hnd).2
+        have ha_not_xs : a ∉ xs := (List.nodup_cons.mp hnd).1
+        have hsub_erase : ∀ x ∈ xs, x ∈ ys.erase a := by
+          intro x hx
+          have hne : x ≠ a := fun h => ha_not_xs (h ▸ hx)
+          exact (List.mem_erase_of_ne hne).mpr (hsub x (by simp [hx]))
+        have ih := nodup_le_of_sub hnd_xs hsub_erase
+        have herase_len : (ys.erase a).length + 1 = ys.length := by
+          have hlen := List.length_erase_of_mem ha
+          have hpos : 0 < ys.length := List.length_pos_of_mem ha
+          omega
+        simp only [List.length_cons]
+        omega
+
+  private theorem len_filter_add {α : Type} (p : α → Bool) :
+      ∀ (xs : List α), (xs.filter p).length + (xs.filter (fun x => !p x)).length = xs.length
+    | [] => rfl
+    | a :: xs => by
+        have ih := len_filter_add p xs
+        cases hp : p a <;> simp [List.filter, hp] <;> omega
+
+  private theorem filter_len_exact {Dom : Type} [DecidableEq Dom]
+      {L : List Dom} (hnd : L.Nodup) (P : Dom → Prop) [DecidablePred P] {n : Nat}
+      (hcov : ∀ x, P x → x ∈ L)
+      (hmin : ∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ n ∧ ∀ y ∈ ys, P y)
+      (hmax : ∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, P y) → ys.length ≤ n) :
+      (L.filter (fun x => decide (P x))).length = n := by
+    let F := L.filter (fun x => decide (P x))
+    have hle : F.length ≤ n := hmax F (hnd.filter _) (fun y hy => of_decide_eq_true (List.mem_filter.mp hy).2)
+    rcases hmin with ⟨ys, hys_nd, hys_ge, hys_P⟩
+    have hsub : ∀ y ∈ ys, y ∈ F := fun y hy => List.mem_filter.mpr ⟨hcov y (hys_P y hy), decide_eq_true (hys_P y hy)⟩
+    exact Nat.le_antisymm hle (Nat.le_trans hys_ge (nodup_le_of_sub hys_nd hsub))
+
+  private theorem fibre_dvd_aux {Dom : Type} (n : Nat) (hn : 0 < n) (q : Dom → Dom → Prop)
+      (hfunc : ∀ x g₁ g₂, q x g₁ → q x g₂ → g₁ = g₂) :
+      ∀ (k : Nat) (L : List Dom) (G : Dom → Prop),
+        L.length ≤ k → L.Nodup →
+        (∀ x ∈ L, ∃ g, G g ∧ q x g) →
+        (∀ x g, G g → q x g → x ∈ L) →
+        (∀ g, G g →
+          (∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ n ∧ ∀ y ∈ ys, q y g) ∧
+          (∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, q y g) → ys.length ≤ n)) →
+        n ∣ L.length
+    | 0, L, _, hlen, _, _, _, _ => by rw [Nat.eq_zero_of_le_zero hlen]; exact ⟨0, by simp⟩
+    | k + 1, L, G, hlen, hnd, htot, hcov, hdeg => by
+        classical
+        cases L with
+        | nil => exact ⟨0, by simp⟩
+        | cons a rest =>
+            rcases htot a (by simp) with ⟨g₀, hGg₀, _⟩
+            let p : Dom → Bool := fun x => decide (q x g₀)
+            let F := (a :: rest).filter p
+            let L' := (a :: rest).filter (fun x => !p x)
+            have hsplit : F.length + L'.length = (a :: rest).length := len_filter_add p (a :: rest)
+            have hF_len : F.length = n := by
+              rcases hdeg g₀ hGg₀ with ⟨hmin, hmax⟩
+              exact filter_len_exact hnd (fun x => q x g₀) (fun x hx => hcov x g₀ hGg₀ hx) hmin hmax
+            have hL'_len : L'.length ≤ k := by omega
+            let G' : Dom → Prop := fun g => G g ∧ g ≠ g₀
+            have htot' : ∀ x ∈ L', ∃ g, G' g ∧ q x g := by
+              intro x hx
+              have hx0 := (List.mem_filter.mp hx).1
+              have hnotg₀ : ¬ q x g₀ := by
+                have hbf := (List.mem_filter.mp hx).2
+                simp only [p, Bool.not_eq_true', decide_eq_false_iff_not] at hbf
+                exact hbf
+              rcases htot x hx0 with ⟨g, hGg, hqxg⟩
+              exact ⟨g, ⟨hGg, fun heq => hnotg₀ (heq ▸ hqxg)⟩, hqxg⟩
+            have hcov' : ∀ x g, G' g → q x g → x ∈ L' := by
+              intro x g ⟨hGg, hne⟩ hqxg
+              have hnotg₀ : ¬ q x g₀ := fun hq0 => hne (hfunc x g g₀ hqxg hq0)
+              exact List.mem_filter.mpr ⟨hcov x g hGg hqxg, by simp [p, hnotg₀]⟩
+            rcases fibre_dvd_aux n hn q hfunc k L' G' hL'_len (hnd.filter _) htot' hcov' (fun g ⟨hGg, _⟩ => hdeg g hGg) with ⟨qc, hqc⟩
+            refine ⟨qc + 1, ?_⟩
+            rw [Nat.mul_add, Nat.mul_one]
+            omega
+
+  private theorem fibre_div_contra {Dom : Type} {m n : Nat} (hn : 0 < n) (hrem : m % n ≠ 0)
+      (p₀ : Dom) (G : Dom → Prop) (r q : Dom → Dom → Prop)
+      (hfunc : ∀ x g₁ g₂, q x g₁ → q x g₂ → g₁ = g₂)
+      (hpt_min : ∃ L : List Dom, L.Nodup ∧ L.length ≥ m ∧ ∀ x ∈ L, r x p₀)
+      (hpt_max : ∀ L : List Dom, L.Nodup → (∀ x ∈ L, r x p₀) → L.length ≤ m)
+      (hpart : ∀ x, r x p₀ ↔ ∃ g, G g ∧ q x g)
+      (hgrp_deg : ∀ g, G g →
+        (∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ n ∧ ∀ y ∈ ys, q y g) ∧
+        (∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, q y g) → ys.length ≤ n)) : False := by
+    rcases hpt_min with ⟨L, hnd, hge, hL_r⟩
+    have hlen : L.length = m := Nat.le_antisymm (hpt_max L hnd hL_r) hge
+    have hL_all : ∀ x, r x p₀ → x ∈ L := fun x hrx => Classical.byContradiction fun hnot => by
+      have hsub' : ∀ y ∈ (x :: L), r y p₀ := fun y hy =>
+        (List.mem_cons.mp hy).elim (fun h => h ▸ hrx) (hL_r y)
+      have := hpt_max (x :: L) (List.nodup_cons.mpr ⟨hnot, hnd⟩) hsub'
+      simp only [List.length_cons] at this
+      omega
+    have hdvd := fibre_dvd_aux n hn q hfunc L.length L G (Nat.le_refl _) hnd
+      (fun x hx => (hpart x).mp (hL_r x hx))
+      (fun x g hGg hqxg => hL_all x ((hpart x).mpr ⟨g, hGg, hqxg⟩)) hgrp_deg
+    rw [hlen] at hdvd
+    exact hrem (Nat.mod_eq_zero_of_dvd hdvd)
+  theorem fibre_divisibility_5_mod_2
+      (Dom : Type)
+      (C_Point_0 : Dom → Prop)
+      (C_Group_1 : Dom → Prop)
+      (R_inPoint_0 : Dom → Dom → Prop)
+      (R_inGroup_1 : Dom → Dom → Prop)
+      (ind_p0_0 : Dom)
+      (ax_0 : (∀ x : Dom, (C_Point_0 x) ↔ (x = ind_p0_0)))
+      (ax_1 : ((∃ ws0 : List Dom, ws0.Nodup ∧ ws0.length ≥ 5 ∧ ∀ y0 ∈ ws0, (R_inPoint_0 y0 ind_p0_0) ∧ True) ∧ (∀ ws0 : List Dom, ws0.Nodup → (∀ y0 ∈ ws0, (R_inPoint_0 y0 ind_p0_0) ∧ True) → ws0.length ≤ 5)))
+      (ax_2 : (∀ x : Dom, (∃ y0 : Dom, (R_inPoint_0 x y0) ∧ (C_Point_0 y0)) ↔ (∃ y0 : Dom, (R_inGroup_1 x y0) ∧ (C_Group_1 y0))))
+      (ax_3 : ∀ x y z : Dom, (R_inGroup_1 x y) → (R_inGroup_1 x z) → y = z)
+      (ax_4 : ∀ x : Dom, (C_Group_1 x) → ((∃ ws0 : List Dom, ws0.Nodup ∧ ws0.length ≥ 2 ∧ ∀ y0 ∈ ws0, (R_inGroup_1 y0 x) ∧ True) ∧ (∀ ws0 : List Dom, ws0.Nodup → (∀ y0 ∈ ws0, (R_inGroup_1 y0 x) ∧ True) → ws0.length ≤ 2)))
+      : False := by
+    have heq_pt : ∀ x : Dom, (x = ind_p0_0) ↔ (x = ind_p0_0) := by
+      intro x
+      exact Iff.rfl
+    have heq_part : ∀ x : Dom, (∃ y0 : Dom, (R_inPoint_0 x y0) ∧ (C_Point_0 y0)) ↔ (∃ y0 : Dom, (R_inGroup_1 x y0) ∧ (C_Group_1 y0)) := by
+      intro x
+      have hs_0 : (∃ y0 : Dom, (R_inPoint_0 x y0) ∧ (C_Point_0 y0)) ↔ (∃ y0 : Dom, (R_inGroup_1 x y0) ∧ (C_Group_1 y0)) := (ax_2) x
+      exact hs_0
+    have heq_ff : ∀ x : Dom, (C_Point_0 x) ↔ (x = ind_p0_0) := by
+      intro x
+      have hs_0 : (C_Point_0 x) ↔ (x = ind_p0_0) := (ax_0) x
+      exact hs_0
+    have heq_grp : ∀ x : Dom, (C_Group_1 x) ↔ (C_Group_1 x) := by
+      intro x
+      exact Iff.rfl
+    have hreq_fib : ∀ x y : Dom, (R_inPoint_0 x y) ↔ (R_inPoint_0 x y) := fun _ _ => Iff.rfl
+    have hreq_grp : ∀ x y : Dom, (R_inGroup_1 x y) ↔ (R_inGroup_1 x y) := fun _ _ => Iff.rfl
+    have hreq_func : ∀ x y : Dom, (R_inGroup_1 x y) ↔ (R_inGroup_1 x y) := fun _ _ => Iff.rfl
+    have hpt_min : ∃ L : List Dom, L.Nodup ∧ L.length ≥ 5 ∧ ∀ x ∈ L, (R_inPoint_0 x ind_p0_0) := by
+      rcases (ax_1.1) with ⟨L, hnd, hge, hmem⟩
+      exact ⟨L, hnd, hge, fun x hx => (hreq_fib x ind_p0_0).mp (hmem x hx).1⟩
+    have hpt_max : ∀ L : List Dom, L.Nodup → (∀ x ∈ L, (R_inPoint_0 x ind_p0_0)) → L.length ≤ 5 := fun L hnd hmem => (ax_1.2) L hnd (fun x hx => ⟨(hreq_fib x ind_p0_0).mpr (hmem x hx), trivial⟩)
+    have hpart : ∀ x : Dom, (R_inPoint_0 x ind_p0_0) ↔ ∃ g : Dom, ((C_Group_1 g)) ∧ (R_inGroup_1 x g) := by
+      intro x
+      constructor
+      · intro hrx
+        rcases (heq_part x).mp ⟨ind_p0_0, hrx, (heq_ff ind_p0_0).mpr rfl⟩ with ⟨g, hq, hg⟩
+        exact ⟨g, hg, hq⟩
+      · rintro ⟨g, hg, hq⟩
+        rcases (heq_part x).mpr ⟨g, hq, hg⟩ with ⟨y, hry, hy⟩
+        have hyeq : y = ind_p0_0 := (heq_ff y).mp hy
+        exact hyeq ▸ hry
+    have hfunc : ∀ x g₁ g₂ : Dom, (R_inGroup_1 x g₁) → (R_inGroup_1 x g₂) → g₁ = g₂ := fun x g₁ g₂ h1 h2 => ax_3 x g₁ g₂ ((hreq_func x g₁).mp h1) ((hreq_func x g₂).mp h2)
+    have hgrp_deg : ∀ g : Dom, ((C_Group_1 g)) → (∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ 2 ∧ ∀ y ∈ ys, (R_inGroup_1 y g)) ∧ (∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, (R_inGroup_1 y g)) → ys.length ≤ 2) := by
+      intro g hg
+      constructor
+      · rcases ((ax_4 g ((heq_grp g).mp hg)).1) with ⟨ys, hnd, hge, hmem⟩
+        exact ⟨ys, hnd, hge, fun y hy => (hreq_grp y g).mp (hmem y hy).1⟩
+      · exact fun ys hnd hmem => ((ax_4 g ((heq_grp g).mp hg)).2) ys hnd (fun y hy => ⟨(hreq_grp y g).mpr (hmem y hy), trivial⟩)
+    exact fibre_div_contra (m := 5) (n := 2) (by omega) (by omega) ind_p0_0 (fun g => (C_Group_1 g)) (fun x y => (R_inPoint_0 x y)) (fun x y => (R_inGroup_1 x y)) hfunc hpt_min hpt_max hpart hgrp_deg
+end SroiqKernel_fibre_divisibility_5_mod_2

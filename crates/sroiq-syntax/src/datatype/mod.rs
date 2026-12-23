@@ -73,7 +73,7 @@ pub use ieee::parse_ieee_order_rank;
 pub use pattern::{CompiledPatternDfa, compile_xsd_pattern_dfa};
 pub use rational::ExactRational;
 pub use string::is_xsd_string_datatype;
-pub use temporal::parse_zoned_datetime_nanos;
+pub use temporal::{parse_datetime_nanos_with_tz, parse_zoned_datetime_nanos};
 pub use symbolic::{
     DataVarId, SymbolicAssignment, SymbolicComponentId, SymbolicConstraintId, SymbolicDataConflict,
     SymbolicDataError, SymbolicDataModel, SymbolicDataNetwork, SymbolicDataOutcome,

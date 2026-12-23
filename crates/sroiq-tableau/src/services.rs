@@ -4495,7 +4495,7 @@ impl ReasonerSession {
             population_reasoning: bool,
             reasoning_limits: ReasoningLimits,
             admission_id: u64,
-            reasoner: AlchReasoner,
+            reasoner: Option<AlchReasoner>,
             verdict: Consistency,
             reusable: bool,
         }
@@ -4523,27 +4523,9 @@ impl ReasonerSession {
                 {
                     #[cfg(test)]
                     TEST_REALIZE_TEMPLATE_BUILDS.with(|count| count.set(count.get() + 1));
-                    let (reasoner, verdict) = match token {
-                        Some(t) => AlchReasoner::seeded_to_saturation_configured(
-                            Arc::clone(self.compiled()),
-                            self.forall_mode,
-                            self.population_reasoning,
-                            self.reasoning_limits,
-                            Arc::clone(&self.process_admission),
-                            Some(t),
-                        )
-                        .map_err(|_| ReasonerError::Cancelled)?,
-                        None => AlchReasoner::seeded_to_saturation_configured(
-                            Arc::clone(self.compiled()),
-                            self.forall_mode,
-                            self.population_reasoning,
-                            self.reasoning_limits,
-                            Arc::clone(&self.process_admission),
-                            None,
-                        )
-                        .expect("seeded_to_saturation_configured(None) is uncancellable"),
-                    };
-                    let reusable = !reasoner.has_model_choices();
+                    let (base, _template, verdict) = self.get_or_build_saturated_base(token)?;
+                    let reusable = !base.has_model_choices();
+                    let reasoner = reusable.then(|| (*base).clone());
                     *slot = Some(RealizeTemplateSlot {
                         compiled_id,
                         forall_mode: self.forall_mode,
@@ -4556,13 +4538,14 @@ impl ReasonerSession {
                     });
                 }
                 let entry = slot.as_mut().expect("just initialised");
-                entry
-                    .reasoner
-                    .set_process_admission(Arc::clone(&self.process_admission));
                 if !entry.reusable {
                     // Refutations must retain all model alternatives.
                     return Ok(None);
                 }
+                let Some(reasoner) = entry.reasoner.as_mut() else {
+                    return Ok(None);
+                };
+                reasoner.set_process_admission(Arc::clone(&self.process_admission));
                 match entry.verdict {
                     Consistency::Inconsistent => {
                         // Base ontology is itself inconsistent; every
@@ -4580,14 +4563,12 @@ impl ReasonerSession {
                         Ok(None)
                     }
                     Consistency::Consistent => {
-                        entry.reasoner.reset_to_seed_state();
+                        reasoner.reset_to_seed_state();
                         let verdict = match token {
-                            Some(t) => entry
-                                .reasoner
+                            Some(t) => reasoner
                                 .probe_named_class_assertion_reusable(individual, concept, Some(t))
                                 .map_err(|_| ReasonerError::Cancelled)?,
-                            None => entry
-                                .reasoner
+                            None => reasoner
                                 .probe_named_class_assertion_reusable(individual, concept, None)
                                 .expect(
                                     "probe_named_class_assertion_reusable(None) is uncancellable",
@@ -7061,6 +7042,113 @@ impl ReasonerSession {
     /// This is deliberately a complete-tableau optimization rather than a
     /// frozen-completion shortcut: every attempt starts from the compiled
     /// source and retains all nondeterministic alternatives.
+    fn concept_has_nominal(concept: &Concept) -> bool {
+        match concept {
+            Concept::Nominal(_) => true,
+            Concept::Not(c)
+            | Concept::Exists(_, c)
+            | Concept::Forall(_, c)
+            | Concept::AtLeast(_, _, c)
+            | Concept::AtMost(_, _, c) => Self::concept_has_nominal(c),
+            Concept::And(cs) | Concept::Or(cs) => cs.iter().any(Self::concept_has_nominal),
+            _ => false,
+        }
+    }
+
+    /// Theorem 1 (Disjoint-Union Isolation) ABox component slice for batch denial
+    /// witnessing: when `O` is nominal-free, `HasKey`-free, universal-role-free,
+    /// `DifferentIndividuals`-free, and already consistent, any model of
+    /// `(TBox ∪ RBox ∪ ABox[C]) ∪ {¬C_i(a_i)}` over the connected components `C`
+    /// of `required` extends by disjoint union to a full model of `O ∪ {¬C_i(a_i)}`.
+    fn disjoint_union_component_slice(
+        &self,
+        required: &BTreeSet<IndividualName>,
+    ) -> Option<Ontology> {
+        if required.is_empty() || !self.compiled().disjoint_union_nominal_safe() {
+            return None;
+        }
+        let source = &self.compiled().source_ontology;
+        let total_inds = source.interner().individual_count();
+        if total_inds < 64 || required.len().saturating_mul(2) >= total_inds {
+            return None;
+        }
+        let mut adj: FxMap<IndividualName, Vec<IndividualName>> = FxMap::default();
+        for (_, ax) in source.axioms() {
+            match ax {
+                Axiom::SubClassOf(a, b) => {
+                    if Self::concept_has_nominal(a) || Self::concept_has_nominal(b) {
+                        return None;
+                    }
+                }
+                Axiom::EquivalentClasses(cs) | Axiom::DisjointClasses(cs) => {
+                    if cs.iter().any(Self::concept_has_nominal) {
+                        return None;
+                    }
+                }
+                Axiom::ObjectPropertyDomain(_, c)
+                | Axiom::ObjectPropertyRange(_, c)
+                | Axiom::DataPropertyDomain(_, c)
+                | Axiom::ClassAssertion(c, _) => {
+                    if Self::concept_has_nominal(c) {
+                        return None;
+                    }
+                }
+                Axiom::ObjectPropertyAssertion(_, a, b) => {
+                    adj.entry(*a).or_default().push(*b);
+                    adj.entry(*b).or_default().push(*a);
+                }
+                Axiom::SameIndividual(inds) => {
+                    if let Some(&first) = inds.first() {
+                        for &other in inds.iter().skip(1) {
+                            adj.entry(first).or_default().push(other);
+                            adj.entry(other).or_default().push(first);
+                        }
+                    }
+                }
+                Axiom::DifferentIndividuals(_)
+                | Axiom::NegativeObjectPropertyAssertion(_, _, _)
+                | Axiom::HasKey(_, _, _)
+                | Axiom::DlSafeRule(_) => return None,
+                _ => {}
+            }
+        }
+        let mut kept: FxSet<IndividualName> = FxSet::default();
+        let mut queue: std::collections::VecDeque<IndividualName> =
+            std::collections::VecDeque::new();
+        for &ind in required {
+            if kept.insert(ind) {
+                queue.push_back(ind);
+            }
+        }
+        while let Some(ind) = queue.pop_front() {
+            if let Some(neighbors) = adj.get(&ind) {
+                for &n in neighbors {
+                    if kept.insert(n) {
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+        if kept.len().saturating_mul(2) >= total_inds {
+            return None;
+        }
+        let mut sliced = Ontology::with_interner(source.interner().clone());
+        for (_, ax) in source.axioms() {
+            let keep = match ax {
+                Axiom::ClassAssertion(_, a)
+                | Axiom::DataPropertyAssertion(_, a, _)
+                | Axiom::NegativeDataPropertyAssertion(_, a, _) => kept.contains(a),
+                Axiom::ObjectPropertyAssertion(_, a, b) => kept.contains(a) || kept.contains(b),
+                Axiom::SameIndividual(inds) => inds.iter().any(|a| kept.contains(a)),
+                _ => true,
+            };
+            if keep {
+                sliced.add_axiom(ax.clone());
+            }
+        }
+        Some(sliced)
+    }
+
     fn batch_tableau_instance_denials(
         &self,
         candidates: impl IntoIterator<Item = (IndividualName, ConceptName)>,
@@ -7098,22 +7186,28 @@ impl ReasonerSession {
             .iter()
             .map(|&(individual, _)| individual)
             .collect::<BTreeSet<_>>();
-        let quotient_compiled = private_component_orbit_quotient(
-            &self.compiled().source_ontology,
-            &required_individuals,
-        )
-        .filter(|quotient| {
-            let source_inds = self
-                .compiled()
-                .source_ontology
-                .interner()
-                .individual_count();
-            let quotient_inds = quotient.interner().individual_count();
-            !(self.finite_model_selected() && quotient_inds * 4 > source_inds * 3)
-        })
-        .map(CompiledOntology::compile)
-        .transpose()?
-        .map(Arc::new);
+        let quotient_compiled = if let Some(sliced) =
+            self.disjoint_union_component_slice(&required_individuals)
+        {
+            Some(Arc::new(CompiledOntology::compile(sliced)?))
+        } else {
+            private_component_orbit_quotient(
+                &self.compiled().source_ontology,
+                &required_individuals,
+            )
+            .filter(|quotient| {
+                let source_inds = self
+                    .compiled()
+                    .source_ontology
+                    .interner()
+                    .individual_count();
+                let quotient_inds = quotient.interner().individual_count();
+                !(self.finite_model_selected() && quotient_inds * 4 > source_inds * 3)
+            })
+            .map(CompiledOntology::compile)
+            .transpose()?
+            .map(Arc::new)
+        };
         let has_quotient = quotient_compiled.is_some();
         let batch_base = quotient_compiled.as_ref().unwrap_or(self.compiled());
 
@@ -7127,10 +7221,9 @@ impl ReasonerSession {
         // `(ind, c)` is a sound countermodel witness (`O ⊭ c(ind)`).
         let harvest_neg_witnesses =
             |reasoner: &AlchReasoner, witnessed: &mut FxSet<(IndividualName, ConceptName)>| {
-                if reasoner.tableau.had_datatype_choice
-                    || reasoner.tableau.had_checker_error
-                    || reasoner.tableau.had_incomplete_datatype_refutation
+                if reasoner.tableau.had_checker_error
                     || reasoner.tableau.had_incomplete_role_provenance
+                    || reasoner.last_resource_halt.is_some()
                 {
                     return;
                 }
@@ -7427,11 +7520,24 @@ impl ReasonerSession {
         // re-saturating the full ontology per `(individual, concept)` pair.
         // Compiling an un-eliminated view once on syntactically Horn ABoxes
         // keeps every defined concept in the single deterministic saturation.
+        let has_data_concept_restrictions =
+            self.compiled().definitions.values().any(|def| {
+                matches!(
+                    def,
+                    sroiq_normalize::Definition::DataExists(..)
+                        | sroiq_normalize::Definition::DataForall(..)
+                        | sroiq_normalize::Definition::DataHasValue(..)
+                        | sroiq_normalize::Definition::DataAtLeast(..)
+                        | sroiq_normalize::Definition::DataAtMost(..)
+                )
+            });
         if !individuals.is_empty()
             && !self.compiled().definition_plan.is_empty()
             && (self.compiled().is_syntactically_horn()
-                || (!self.finite_model_selected()
-                    && self.compiled().source_ontology.len() <= 2_048))
+                || ((!self.finite_model_selected() || has_data_concept_restrictions)
+                    && (self.compiled().source_ontology.len() <= 2_048
+                        || (concepts.len() <= 512
+                            && self.compiled().source_ontology.len() <= 100_000))))
             && concepts
                 .iter()
                 .any(|&c| self.compiled().definition_plan.eliminates_concept(c))
@@ -7563,7 +7669,7 @@ impl ReasonerSession {
             self.saturated_label_bounds_with_cancel(Some(token))?
         };
         let Some(SaturatedLabelBounds {
-            lower_bound,
+            mut lower_bound,
             model_neg_labels,
             exact_negation_inert_classes,
         }) = label_bounds
@@ -7621,6 +7727,69 @@ impl ReasonerSession {
         if !skip_sat_prewarm {
             if let Some(program) = self.checked_implication_program(Some(token))? {
                 told.seed_subsumptions(program.named_pairs());
+            }
+        }
+        // Sound syntactic lower-bound seeding: even when `saturated_label_bounds`
+        // returned an empty `lower_bound` (because the base saturation committed
+        // datatype or disjunctive choices), every ground named `ClassAssertion`
+        // and ground domain/range entailment — closed under sound `told.closure_supers`
+        // — is provably entailed in every model of `O`. Seeding `lower_bound`
+        // prevents thousands of redundant per-pair tableau probes on large ABoxes
+        // with datatype choices (e.g. `ore_ont_1833.owl`, 9,903 individuals).
+        if lower_bound.is_empty() && !type_subjects.is_empty() {
+            let src = &self.compiled().source_ontology;
+            let mut obj_domains: FxMap<sroiq_syntax::RoleName, Vec<ConceptName>> = FxMap::default();
+            let mut obj_ranges: FxMap<sroiq_syntax::RoleName, Vec<ConceptName>> = FxMap::default();
+            let mut data_domains: FxMap<sroiq_syntax::DataPropertyName, Vec<ConceptName>> =
+                FxMap::default();
+            for (_, ax) in src.axioms() {
+                match ax {
+                    Axiom::ObjectPropertyDomain(Role::Atomic(r), Concept::Named(c)) => {
+                        obj_domains.entry(*r).or_default().push(*c);
+                    }
+                    Axiom::ObjectPropertyRange(Role::Atomic(r), Concept::Named(c)) => {
+                        obj_ranges.entry(*r).or_default().push(*c);
+                    }
+                    Axiom::DataPropertyDomain(p, Concept::Named(c)) => {
+                        data_domains.entry(*p).or_default().push(*c);
+                    }
+                    _ => {}
+                }
+            }
+            let mut insert_with_supers = |ind: IndividualName, c: ConceptName| {
+                let entry = lower_bound.entry(ind).or_default();
+                if entry.insert(c)
+                    && let Some(sups) = told.closure_supers.get(&c)
+                {
+                    entry.extend(sups.iter().copied());
+                }
+            };
+            for (_, ax) in src.axioms() {
+                match ax {
+                    Axiom::ClassAssertion(Concept::Named(c), ind) => {
+                        insert_with_supers(*ind, *c);
+                    }
+                    Axiom::ObjectPropertyAssertion(Role::Atomic(r), s, o) => {
+                        if let Some(cs) = obj_domains.get(r) {
+                            for &c in cs {
+                                insert_with_supers(*s, c);
+                            }
+                        }
+                        if let Some(cs) = obj_ranges.get(r) {
+                            for &c in cs {
+                                insert_with_supers(*o, c);
+                            }
+                        }
+                    }
+                    Axiom::DataPropertyAssertion(p, s, _) => {
+                        if let Some(cs) = data_domains.get(p) {
+                            for &c in cs {
+                                insert_with_supers(*s, c);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let mut probe_order: Vec<ConceptName> = concepts.clone();
@@ -7689,14 +7858,14 @@ impl ReasonerSession {
         if self.batched_countermodels
             && type_subjects.len().saturating_mul(probe_len) > 128
             && (self.compiled().is_syntactically_horn()
+                || has_data_concept_restrictions
                 || !(self.conditioned_models && self.finite_model_selected()))
         {
             let (base_reasoner, _, base_verdict) = self.get_or_build_saturated_base(Some(token))?;
             if base_verdict == Consistency::Consistent
-                && !base_reasoner.tableau.had_datatype_choice
                 && !base_reasoner.tableau.had_checker_error
-                && !base_reasoner.tableau.had_incomplete_datatype_refutation
                 && !base_reasoner.tableau.had_incomplete_role_provenance
+                && base_reasoner.last_resource_halt.is_none()
             {
                 let interner = &self.compiled().clausifier_state.interner;
                 let concept_count = interner.concept_count();

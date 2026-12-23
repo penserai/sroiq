@@ -13,12 +13,15 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/penserai/sroiq"
+homepage = "https://github.com/penserai/sroiq"
 authors = ["Renzo Sanchez-Silva <renzo@tesserai.io>"]
+keywords = ["owl", "ontology", "reasoner", "sparql", "semantic-web"]
+categories = ["science", "algorithms"]
 
 [workspace.dependencies]
 bigdecimal = "0.4"

@@ -123,11 +123,26 @@ pub struct GroundIndex {
     data_proofs: FxMap<(NodeId, DataPropertyName, LiteralId), ProofNodeId>,
     /// Phase 10 chunk 6 — nested index for efficient value iteration.
     by_node_then_property: FxMap<(NodeId, DataPropertyName), FxMap<LiteralId, ProofNodeId>>,
+    /// Monotonic per-node mutation sequence incremented on every concept,
+    /// nominal, or data-value insertion/removal (including merges and backtracks).
+    mutation_seq: u64,
+    node_epochs: FxMap<NodeId, u64>,
 }
 
 impl GroundIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn bump_node_epoch(&mut self, n: NodeId) {
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.node_epochs.insert(n, self.mutation_seq);
+    }
+
+    #[inline]
+    pub fn node_epoch(&self, n: NodeId) -> u64 {
+        self.node_epochs.get(&n).copied().unwrap_or(0)
     }
 
     // ---------------------------------------------------------- concepts
@@ -155,6 +170,7 @@ impl GroundIndex {
         }
         inner.insert(inner_key, proof);
         self.by_concept.entry((c, polarity)).or_default().insert(n);
+        self.bump_node_epoch(n);
         true
     }
 
@@ -212,6 +228,7 @@ impl GroundIndex {
         if let Some(set) = self.by_concept.get_mut(&(c, polarity)) {
             set.swap_remove(&n);
         }
+        self.bump_node_epoch(n);
         Some(proof)
     }
 
@@ -286,6 +303,7 @@ impl GroundIndex {
         }
         inner.insert(inner_key, proof);
         self.by_nominal.entry((o, polarity)).or_default().insert(n);
+        self.bump_node_epoch(n);
         true
     }
 
@@ -332,6 +350,7 @@ impl GroundIndex {
         if let Some(set) = self.by_nominal.get_mut(&(o, polarity)) {
             set.swap_remove(&n);
         }
+        self.bump_node_epoch(n);
         Some(proof)
     }
 
@@ -408,6 +427,7 @@ impl GroundIndex {
             .entry((from, p))
             .or_default()
             .insert(to, proof);
+        self.bump_node_epoch(from);
         true
     }
 
@@ -459,6 +479,7 @@ impl GroundIndex {
                 self.by_node_then_property.swap_remove(&(from, p));
             }
         }
+        self.bump_node_epoch(from);
         Some(p_id)
     }
 

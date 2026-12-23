@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-bench"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "criterion",
  "libc",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-conformance"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rayon",
  "sroiq-io",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-io"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "oxrdf",
  "oxrdfxml",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-normalize"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "rustc-hash",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-planning"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "pddl_rs",
  "sroiq-conformance",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-rbox"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "rayon",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-syntax"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "bigdecimal",
  "indexmap",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "sroiq-tableau"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cc",
  "dashmap",

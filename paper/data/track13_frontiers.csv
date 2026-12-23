@@ -1,0 +1,9 @@
+pillar,workload,metric,before_track13,after_track13,speedup_or_status,konclude_ref_s,parity_status
+13A,biopharma_large_abox.ofn (2237 ind / 6646 ax) q3 (OPTIONAL+LANGMATCHES),release_ms,226378,69,3281x,NA,PASS (exact)
+13A,biopharma_showcase.ofn (239 ind / 742 ax) q3 (OPTIONAL+LANGMATCHES),release_ms,810,1,810x,NA,PASS (exact)
+13B,ore_ont_1833.owl (dl_inst #42 / 9903 ind / 43219 ax / ALUN(D)),realize_s,>30.00 (timeout),2.98,>10.1x (0/300 SROIQ TO),2.39,PASS (37657 pairs)
+13B,ore_ont_13132.owl (dl_inst #33 / 477 ax / ALEHOIN(D)),realize_s,2.08,0.07,29.7x (2.0x vs Konc.),0.14,PASS (429 pairs)
+13B,ore_ont_12112.owl (dl_inst #49 / 340 ax / ALUHN+(D)),realize_s,0.24,0.01,24.0x (16.0x vs Konc.),0.16,PASS (55 pairs)
+13B,ore_ont_5404.owl (dl_class #47 / 444 ax / ALEHI),classify_cli_s,0.183,0.0062,29.5x (11.4x vs Konc.),0.0705,PASS (exact)
+13B,ore_ont_10621.owl (dl_class #30 / 123176 ax / ALCOIF(D)),classify_cli_s,10.71,10.11,1.06x (50-0 dl_class sweep),10.13,PASS (exact)
+13C,Lean 4 v4.36.0 Theorem 15 (Track13Frontiers.lean),verified_proofs,144,151,+7 proofs (0 sorry / 0 custom axioms),NA,PASS (kernel)

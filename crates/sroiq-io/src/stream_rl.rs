@@ -811,6 +811,8 @@ impl ParsedChunk {
             Term::NamedNode(n) => FastObject::Iri(n.as_str()),
             Term::BlankNode(b) => FastObject::Blank(b.as_str()),
             Term::Literal(_) => FastObject::Literal,
+            #[allow(unreachable_patterns)]
+            _ => FastObject::Literal,
         };
         self.dispatch_fast(subj, triple.predicate.as_str(), obj, existing, options);
     }
@@ -1226,6 +1228,8 @@ fn dispatch_triple<S: StreamingAboxSink>(
         Term::NamedNode(n) => FastObject::Iri(n.as_str()),
         Term::BlankNode(b) => FastObject::Blank(b.as_str()),
         Term::Literal(_) => FastObject::Literal,
+        #[allow(unreachable_patterns)]
+        _ => FastObject::Literal,
     };
     dispatch_fast_triple(
         subj,

@@ -1264,18 +1264,12 @@ pub fn is_concept_in_shif_horn(c: &Concept) -> bool {
 /// Axioms outside this are the residue routed to the tableau.
 pub fn is_axiom_in_shif_horn(axiom: &Axiom) -> bool {
     match axiom {
-        // `⊤`-LHS GCIs are dropped by the (shared) EL normaliser — route
-        // them to the tableau rather than silently losing them (same
-        // gap as the EL gate; evaluation §5.2).
+        // `⊤`-LHS GCIs are lowered by `el::normalize` into `prog.top_subsumers`,
+        // propagating to every seeded concept and individual in the completion.
         Axiom::SubClassOf(lhs, rhs) => {
-            !matches!(lhs, Concept::Top)
-                && is_concept_in_shif_horn(lhs)
-                && is_concept_in_shif_horn(rhs)
+            is_concept_in_shif_horn(lhs) && is_concept_in_shif_horn(rhs)
         }
-        Axiom::EquivalentClasses(parts) => {
-            !parts.iter().any(|c| matches!(c, Concept::Top))
-                && parts.iter().all(is_concept_in_shif_horn)
-        }
+        Axiom::EquivalentClasses(parts) => parts.iter().all(is_concept_in_shif_horn),
         Axiom::SubObjectPropertyOf(lhs, rhs) => {
             if *rhs == Role::Top {
                 return true;
@@ -5046,17 +5040,19 @@ fn universal_witness_projection_report_with_shared_sat(
             _ => None,
         }
     };
-    let mut edges_by_role: FxMap<RoleName, Vec<(ConceptName, ConceptName)>> = FxMap::default();
-    for &(role, source, target) in edges.iter() {
-        edges_by_role
-            .entry(role)
-            .or_default()
-            .push((source, target));
-    }
     let mut composition_sensitive_roles = FxSet::default();
     let mut inverse_sensitive_roles = FxSet::default();
     let mut functional_sensitive_roles = FxSet::default();
     let mut inverse_role_neighbors: FxMap<RoleName, FxSet<RoleName>> = FxMap::default();
+    let mut report = UniversalWitnessProjectionReport::default();
+    type UnsatisfiedAxiomEntry = (FxSet<(ConceptName, ConceptName)>, Vec<ConceptName>);
+    let mut active_axiom_unsatisfied: Vec<UnsatisfiedAxiomEntry> = Vec::new();
+    let mut needed_pairs: FxSet<(ConceptName, ConceptName)> = FxSet::default();
+    let mut axiom_fillers: Vec<Vec<ConceptName>> = Vec::new();
+    let mut axiom_required: Vec<usize> = Vec::new();
+    let mut axiom_unsatisfied: Vec<FxSet<(ConceptName, ConceptName)>> = Vec::new();
+    let mut universals_by_role_lhs: FxMap<RoleName, FxMap<ConceptName, Vec<usize>>> =
+        FxMap::default();
     for (_, axiom) in ontology.axioms() {
         match axiom {
             Axiom::TransitiveObjectProperty(role) => {
@@ -5094,6 +5090,26 @@ fn universal_witness_projection_report_with_shared_sat(
                     functional_sensitive_roles.insert(role);
                 }
             }
+            Axiom::SubClassOf(Concept::Named(lhs), Concept::Forall(Role::Atomic(role), filler))
+                if supported_universal_filler(filler.as_ref()) =>
+            {
+                report.named_universal_axioms += 1;
+                let Some(filler_branches) = resolve_filler_branches(filler.as_ref()) else {
+                    report.unsatisfied_witness_edges += 1;
+                    report.composition_sensitive_axioms += 1;
+                    continue;
+                };
+                let ax_idx = axiom_fillers.len();
+                axiom_fillers.push(filler_branches);
+                axiom_required.push(0);
+                axiom_unsatisfied.push(FxSet::default());
+                universals_by_role_lhs
+                    .entry(*role)
+                    .or_default()
+                    .entry(*lhs)
+                    .or_default()
+                    .push(ax_idx);
+            }
             _ => {}
         }
     }
@@ -5110,49 +5126,71 @@ fn universal_witness_projection_report_with_shared_sat(
         };
     close_across_inverse(&mut composition_sensitive_roles, &inverse_role_neighbors);
     close_across_inverse(&mut functional_sensitive_roles, &inverse_role_neighbors);
-    let mut report = UniversalWitnessProjectionReport::default();
-    type UnsatisfiedAxiomEntry = (FxSet<(ConceptName, ConceptName)>, Vec<ConceptName>);
-    let mut active_axiom_unsatisfied: Vec<UnsatisfiedAxiomEntry> = Vec::new();
-    let mut needed_pairs: FxSet<(ConceptName, ConceptName)> = FxSet::default();
-    for (_, axiom) in ontology.axioms() {
-        let Axiom::SubClassOf(Concept::Named(lhs), Concept::Forall(Role::Atomic(role), filler)) =
-            axiom
-        else {
-            continue;
-        };
-        if !supported_universal_filler(filler.as_ref()) {
-            continue;
+    // Only index edges whose role actually participates in a universal axiom!
+    let mut edges_by_role_source: FxMap<RoleName, FxMap<ConceptName, Vec<ConceptName>>> =
+        FxMap::default();
+    for &(role, source, target) in edges.iter() {
+        if universals_by_role_lhs.contains_key(&role) {
+            edges_by_role_source
+                .entry(role)
+                .or_default()
+                .entry(source)
+                .or_default()
+                .push(target);
         }
-        report.named_universal_axioms += 1;
-        let Some(filler_branches) = resolve_filler_branches(filler.as_ref()) else {
-            report.unsatisfied_witness_edges += 1;
-            report.composition_sensitive_axioms += 1;
+    }
+    for (role, source_map) in &edges_by_role_source {
+        let Some(by_lhs) = universals_by_role_lhs.get(role) else {
             continue;
         };
-        let mut required = 0;
-        let mut unsatisfied_pairs = FxSet::default();
-        for &(source, target) in edges_by_role.get(role).into_iter().flatten() {
-            if !supers
-                .get(source.as_u32() as usize)
-                .is_some_and(|row| row.contains(lhs))
-            {
+        let mut matched_axioms: Vec<usize> = Vec::new();
+        for (&source, targets) in source_map {
+            let Some(src_supers) = supers.get(source.as_u32() as usize) else {
+                continue;
+            };
+            matched_axioms.clear();
+            if src_supers.len() <= by_lhs.len() {
+                for &c in src_supers {
+                    if let Some(idxs) = by_lhs.get(&c) {
+                        matched_axioms.extend(idxs.iter().copied());
+                    }
+                }
+            } else {
+                for (lhs, idxs) in by_lhs {
+                    if src_supers.contains(lhs) {
+                        matched_axioms.extend(idxs.iter().copied());
+                    }
+                }
+            }
+            if matched_axioms.is_empty() {
                 continue;
             }
-            required += 1;
-            report.required_witness_edges += 1;
-            if supers.get(target.as_u32() as usize).is_some_and(|row| {
-                filler_branches
-                    .iter()
-                    .any(|branch| *branch == target || row.contains(branch))
-            }) {
-                report.already_satisfied_witness_edges += 1;
-            } else {
-                report.unsatisfied_witness_edges += 1;
-                unsatisfied_pairs.insert((source, target));
-                needed_pairs.insert((source, target));
+            for &ax_idx in &matched_axioms {
+                let filler_branches = &axiom_fillers[ax_idx];
+                axiom_required[ax_idx] += targets.len();
+                report.required_witness_edges += targets.len();
+                for &target in targets {
+                    if supers.get(target.as_u32() as usize).is_some_and(|row| {
+                        filler_branches
+                            .iter()
+                            .any(|branch| *branch == target || row.contains(branch))
+                    }) {
+                        report.already_satisfied_witness_edges += 1;
+                    } else {
+                        report.unsatisfied_witness_edges += 1;
+                        axiom_unsatisfied[ax_idx].insert((source, target));
+                        needed_pairs.insert((source, target));
+                    }
+                }
             }
         }
-        if required == 0 {
+    }
+    for ((req, unsatisfied_pairs), filler_branches) in axiom_required
+        .into_iter()
+        .zip(axiom_unsatisfied)
+        .zip(axiom_fillers)
+    {
+        if req == 0 {
             report.source_inactive_axioms += 1;
         } else {
             report.source_active_axioms += 1;
@@ -5164,7 +5202,11 @@ fn universal_witness_projection_report_with_shared_sat(
     let mut roles_by_pair: FxMap<(ConceptName, ConceptName), FxSet<RoleName>> = FxMap::default();
     if !needed_pairs.is_empty() {
         for &(role, source, target) in edges.iter() {
-            if needed_pairs.contains(&(source, target)) {
+            if (composition_sensitive_roles.contains(&role)
+                || inverse_sensitive_roles.contains(&role)
+                || functional_sensitive_roles.contains(&role))
+                && needed_pairs.contains(&(source, target))
+            {
                 roles_by_pair
                     .entry((source, target))
                     .or_default()

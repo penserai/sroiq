@@ -19,7 +19,7 @@ const MAX_VARIABLES: usize = 1_024;
 const MAX_CLAUSES: usize = 16_384;
 // Absolute optimizer ceiling. Each request further caps recursive search with
 // the same allowance that bounds its projection scratch.
-const MAX_SEARCH_STEPS: usize = 1_000_000;
+const MAX_SEARCH_STEPS: usize = 16_384;
 const MAX_ASSERTION_NODES: usize = 65_536;
 // Source clauses remain live while each compact problem is encoded, and DPLL
 // retains one assignment per branch depth. A miss is conservative: the full
@@ -718,8 +718,23 @@ fn inconsistent_bounded(
     {
         return Ok(Some(source_axioms(&universal, &[], &budget)?));
     }
+    let mut seen_local_signatures: FxSet<Vec<Vec<(ConceptName, bool)>>> = FxSet::default();
     for local in assertions.values() {
         budget.checkpoint()?;
+        let mut sig: Vec<Vec<(ConceptName, bool)>> = local
+            .iter()
+            .map(|clause| {
+                let mut lits = clause.literals.clone();
+                lits.sort_unstable();
+                lits.dedup();
+                lits
+            })
+            .collect();
+        sig.sort_unstable();
+        sig.dedup();
+        if !seen_local_signatures.insert(sig) {
+            continue;
+        }
         if universal
             .len()
             .checked_add(local.len())

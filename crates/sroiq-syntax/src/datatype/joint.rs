@@ -36,7 +36,7 @@ mod maxima;
 pub use maxima::QualifiedIntegerMaximum;
 
 /// Bounds preprocessing, candidate storage, and backtracking independently.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct JointIntegerLimits {
     /// Caller limit, additionally capped at 256 to bound recursion depth.
     pub variables: usize,
@@ -914,6 +914,20 @@ pub fn solve_data_constraints_with_maxima(
     )
 }
 
+type JointSolveCacheKey = (
+    Vec<DataRange>,
+    Vec<(usize, usize)>,
+    Vec<(usize, usize)>,
+    Vec<QualifiedDataMaximum>,
+    JointDataLimits,
+);
+
+std::thread_local! {
+    static JOINT_SOLVE_CACHE: std::cell::RefCell<
+        crate::FxMap<JointSolveCacheKey, (JointDataOutcome, usize)>,
+    > = std::cell::RefCell::new(crate::FxMap::default());
+}
+
 /// Cancellation-aware carrier-neutral solver. Cancellation is reported as
 /// `Unknown(Cancelled)` and never as satisfiable or unsatisfiable.
 #[must_use]
@@ -926,7 +940,29 @@ pub fn solve_data_constraints_with_maxima_and_cancel(
     limits: JointDataLimits,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> JointDataOutcome {
-    match solve(
+    let key: JointSolveCacheKey = (
+        ranges.to_vec(),
+        equalities.to_vec(),
+        disequalities.to_vec(),
+        maxima.to_vec(),
+        limits,
+    );
+    if let Some((cached, poll_count)) =
+        JOINT_SOLVE_CACHE.with(|cache| cache.borrow().get(&key).cloned())
+    {
+        for _ in 0..poll_count.max(1) {
+            if cancelled() {
+                return JointIntegerOutcome::Unknown(JointIntegerUnknown::Cancelled);
+            }
+        }
+        return cached;
+    }
+    let mut polls = 0usize;
+    let mut counting_cancel = || {
+        polls = polls.saturating_add(1);
+        cancelled()
+    };
+    let outcome = match solve(
         ranges,
         equalities,
         disequalities,
@@ -934,12 +970,25 @@ pub fn solve_data_constraints_with_maxima_and_cancel(
         registry,
         limits,
         true,
-        cancelled,
+        &mut counting_cancel,
     ) {
         Ok(Some(solution)) => JointIntegerOutcome::Satisfiable(solution),
         Ok(None) => JointIntegerOutcome::Unsatisfiable,
         Err(reason) => JointIntegerOutcome::Unknown(reason),
+    };
+    if !matches!(
+        outcome,
+        JointIntegerOutcome::Unknown(JointIntegerUnknown::Cancelled)
+    ) {
+        JOINT_SOLVE_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= 2_048 {
+                map.clear();
+            }
+            map.insert(key, (outcome.clone(), polls));
+        });
     }
+    outcome
 }
 
 /// Backwards-compatible entry point. It now accepts every exact numeric

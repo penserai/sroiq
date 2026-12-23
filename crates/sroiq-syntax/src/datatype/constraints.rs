@@ -72,6 +72,12 @@ impl FiniteDomain {
     }
 }
 
+std::thread_local! {
+    static FINITE_RANGE_CACHE: std::cell::RefCell<
+        crate::FxMap<(DataRange, usize), Result<FiniteDomain, FiniteDomainUnknown>>,
+    > = std::cell::RefCell::new(crate::FxMap::default());
+}
+
 /// Solve membership and equality jointly over an exhaustive finite cover.
 /// Intersections combine integer bounds even when no individual conjunct
 /// is finite; unions require every operand to have a finite cover.
@@ -80,6 +86,26 @@ impl FiniteDomain {
 /// Returns an explicit undecided reason for unsupported semantics or when
 /// the cover exceeds `limit`. No partial domain is returned on exhaustion.
 pub fn solve_finite_range(
+    range: &DataRange,
+    registry: &CheckerRegistry,
+    limit: usize,
+) -> Result<FiniteDomain, FiniteDomainUnknown> {
+    let key = (range.clone(), limit);
+    if let Some(cached) = FINITE_RANGE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let result = solve_finite_range_uncached(range, registry, limit);
+    FINITE_RANGE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= 2_048 {
+            map.clear();
+        }
+        map.insert(key, result.clone());
+    });
+    result
+}
+
+fn solve_finite_range_uncached(
     range: &DataRange,
     registry: &CheckerRegistry,
     limit: usize,

@@ -5,12 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "PDDL <-> SROIQ atom mapping for planner integration. Phase 16a chunks 1 (mapping kernel), 2 (ABox materialisation), and 3 (PDDL :init splicer)."
 
 [dependencies]
-sroiq-syntax = { path = "../sroiq-syntax" }
-sroiq-tableau = { path = "../sroiq-tableau" }
+sroiq-syntax = { version = "0.1.0", path = "../sroiq-syntax" }
+sroiq-tableau = { version = "0.1.0", path = "../sroiq-tableau" }
 tracing = "0.1"
 
 [dev-dependencies]

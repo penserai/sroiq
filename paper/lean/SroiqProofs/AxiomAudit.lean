@@ -168,6 +168,16 @@ kernel certificates) with ZERO `sorryAx` and ZERO custom `axiom` declarations.
 #print axioms SroiqProofs.hasse_bitset_marking_iff_intermediate
 #print axioms SroiqProofs.functional_data_assertions_conflict_free_models
 
+-- Theorem 15: Track 13 Full-DL SPARQL Semi-Join Pushdown, Batch Negative Data Refutation,
+-- `owl:Thing` LHS Horn-SHIF Admission, Datatype-Choice Model Harvesting, & Node-Epoch Cache
+#print axioms SroiqProofs.semi_join_left_join_exact
+#print axioms SroiqProofs.semi_join_inner_join_exact
+#print axioms SroiqProofs.batch_negative_data_denial_sound
+#print axioms SroiqProofs.top_lhs_gci_horn_exact
+#print axioms SroiqProofs.top_equiv_horn_exact
+#print axioms SroiqProofs.datatype_choice_model_harvest_sound
+#print axioms SroiqProofs.node_epoch_cache_sound
+
 -- Verbatim Exported Certificates (Zero-axiom `by decide`, constructive modus ponens,
 -- Track 5A kernel-replayed full hypertableau + `xsd:integer` `omega`, &
 -- Track 6B `AtMost(k)` pigeonhole + native dense `Rat`/`Bool`/`String` proofs!)

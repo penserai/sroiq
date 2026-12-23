@@ -822,6 +822,51 @@ impl<'a> CqExecutor<'a> {
                 _ => {}
             }
         }
+
+        // 3. Batch-prewarm `DataProperty(prop, ?s, ...)` across all remaining
+        // candidate subjects for `?s` in a single multi-subject batch denial
+        // pass, and tighten `?s`'s domain to subjects that actually satisfy
+        // the atom.
+        let mut batched_data_props: Vec<(DataPropertyName, QueryVar, Option<Literal>)> = Vec::new();
+        for atom in self.atoms {
+            if let QueryAtom::DataProperty(prop, IndividualTerm::Var(s_var), d_term) = atom {
+                let const_lit = match d_term {
+                    DataTerm::Constant(lit) => Some(lit.clone()),
+                    DataTerm::Var(_) => None,
+                };
+                batched_data_props.push((*prop, *s_var, const_lit));
+            }
+        }
+        for (prop, s_var, const_lit) in batched_data_props {
+            check_cancelled(self.token)?;
+            let subjects: Vec<IndividualName> = match self.ind_domains.get(&s_var) {
+                Some(dom) => dom.iter().copied().collect(),
+                None => self.all_individuals.clone(),
+            };
+            if subjects.is_empty() {
+                return Ok(false);
+            }
+            let batch = self
+                .session
+                .data_property_values_batch(&subjects, prop, Some(self.token))?;
+            let mut matching_subjects = BTreeSet::new();
+            for (s, vals) in batch {
+                let matches_const = match &const_lit {
+                    Some(target) => vals.contains(target),
+                    None => !vals.is_empty(),
+                };
+                if matches_const {
+                    matching_subjects.insert(s);
+                }
+                for lit in &vals {
+                    self.cache.data_related.insert((s, prop, lit.clone()), true);
+                }
+                self.cache.data_values.insert((s, prop), vals);
+            }
+            if !self.intersect_ind_domain(s_var, matching_subjects) {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -1158,6 +1203,16 @@ impl ReasonerSession {
         token: &CancellationToken,
         stop_after_first: bool,
     ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        self.run_conjunctive_query_with_domains(query, token, stop_after_first, None)
+    }
+
+    fn run_conjunctive_query_with_domains(
+        &self,
+        query: &ConjunctiveQuery,
+        token: &CancellationToken,
+        stop_after_first: bool,
+        initial_ind_domains: Option<&BTreeMap<QueryVar, BTreeSet<IndividualName>>>,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
         check_cancelled(token)?;
         let interner = self.compiled().source_ontology.interner();
 
@@ -1247,13 +1302,15 @@ impl ReasonerSession {
         // Zero-copy Phase 2 CSR fast path for ALL pure-individual RL BGPs
         // (both acyclic star/chain/single-atom queries AND cyclic triangles/cliques,
         // with exact `owl:sameAs` canonical expansion).
-        if let Some(rows) = super::wcoj::try_evaluate_rl_csr(
-            self,
-            &query.atoms,
-            &distinguished,
-            stop_after_first,
-            token,
-        )? {
+        if initial_ind_domains.is_none()
+            && let Some(rows) = super::wcoj::try_evaluate_rl_csr(
+                self,
+                &query.atoms,
+                &distinguished,
+                stop_after_first,
+                token,
+            )?
+        {
             return Ok(rows
                 .into_iter()
                 .map(|row| row.into_iter().collect())
@@ -1262,7 +1319,7 @@ impl ReasonerSession {
 
         // Dispatch cyclic pure-individual BGPs (e.g. triangles, LUBM-Q9,
         // cliques) on non-RL ontologies to Worst-Case Optimal Leapfrog Triejoin.
-        if super::wcoj::is_cyclic_wcoj_eligible(&query.atoms) {
+        if initial_ind_domains.is_none() && super::wcoj::is_cyclic_wcoj_eligible(&query.atoms) {
             let rows = super::wcoj::evaluate_wcoj(
                 self,
                 &query.atoms,
@@ -1281,6 +1338,18 @@ impl ReasonerSession {
             .filter(|&ind| interner.is_named_individual(ind))
             .collect();
 
+        let mut seeded_ind_domains: BTreeMap<QueryVar, BTreeSet<IndividualName>> = BTreeMap::new();
+        if let Some(doms) = initial_ind_domains {
+            for (&var, vals) in doms {
+                if ind_vars.contains(&var) {
+                    if vals.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    seeded_ind_domains.insert(var, vals.clone());
+                }
+            }
+        }
+
         let mut executor = CqExecutor {
             session: self,
             token,
@@ -1288,7 +1357,7 @@ impl ReasonerSession {
             distinguished,
             ind_vars,
             data_vars,
-            ind_domains: BTreeMap::new(),
+            ind_domains: seeded_ind_domains,
             data_domains: BTreeMap::new(),
             all_individuals,
             all_literals: None,
@@ -3096,6 +3165,59 @@ impl ReasonerSession {
         self.eval_graph_pattern_with_outer(pattern, None, token)
     }
 
+    /// Evaluate a self-contained `right` pattern of a `Join` or `LeftJoin`,
+    /// pushing exact individual semi-join domains from `left_rows` into a
+    /// non-RL `Bgp` so unbound right-hand scans (especially `DataProperty`
+    /// atoms) only evaluate over individuals present in `left_rows`.
+    ///
+    /// Soundness (Theorem 15a): for any variable `v` bound to an `Individual`
+    /// in EVERY row of `left_rows`, any right-hand row binding `v` outside
+    /// `D(v) = { lrow[v] | lrow ∈ left_rows }` is incompatible with every
+    /// `lrow ∈ left_rows`, so restricting `v` to `D(v)` preserves the exact
+    /// inner-join and left-join results.
+    fn eval_right_with_semijoin(
+        &self,
+        right: &GraphPattern,
+        left_rows: &[BTreeMap<QueryVar, QueryValue>],
+        token: &CancellationToken,
+    ) -> Result<Vec<BTreeMap<QueryVar, QueryValue>>, ReasonerError> {
+        if let GraphPattern::Bgp(atoms) = right
+            && !left_rows.is_empty()
+            && self.rl_program_if_exact(Some(token))?.is_none()
+        {
+            let right_vars = collect_atom_vars(atoms);
+            let mut semi_domains: BTreeMap<QueryVar, BTreeSet<IndividualName>> = BTreeMap::new();
+            for &var in &right_vars {
+                let mut vals = BTreeSet::new();
+                let mut all_bound_ind = true;
+                for lrow in left_rows {
+                    match lrow.get(&var) {
+                        Some(QueryValue::Individual(ind)) => {
+                            vals.insert(*ind);
+                        }
+                        _ => {
+                            all_bound_ind = false;
+                            break;
+                        }
+                    }
+                }
+                if all_bound_ind && !vals.is_empty() {
+                    semi_domains.insert(var, vals);
+                }
+            }
+            if !semi_domains.is_empty() {
+                let cq = ConjunctiveQuery::new(right_vars, atoms.clone());
+                return self.run_conjunctive_query_with_domains(
+                    &cq,
+                    token,
+                    false,
+                    Some(&semi_domains),
+                );
+            }
+        }
+        self.eval_graph_pattern_with_outer(right, None, token)
+    }
+
     fn eval_graph_pattern_with_outer(
         &self,
         pattern: &GraphPattern,
@@ -3122,9 +3244,10 @@ impl ReasonerSession {
                 }
                 // Hash Join fast path: when `right` is self-contained (no correlated
                 // `FILTER`/`BIND`/`EXISTS` referencing left-only variables), evaluate
-                // `right` ONCE and join in `O(|L| + |R| + |out|)` via key hashing!
+                // `right` ONCE (pushing exact semi-join individual domains from `left_rows`
+                // on non-RL BGPs) and join in `O(|L| + |R| + |out|)` via key hashing!
                 if outer_row.is_none() && pattern_is_self_contained(right) {
-                    let right_rows = self.eval_graph_pattern_with_outer(right, None, token)?;
+                    let right_rows = self.eval_right_with_semijoin(right, &left_rows, token)?;
                     if right_rows.is_empty() {
                         return Ok(Vec::new());
                     }
@@ -3189,10 +3312,11 @@ impl ReasonerSession {
                 if left_rows.is_empty() {
                     return Ok(Vec::new());
                 }
-                // Hash LeftJoin fast path: evaluate independent `right` ONCE and probe
-                // in `O(|L| + |R| + |out|)`!
+                // Hash LeftJoin fast path: evaluate independent `right` ONCE
+                // (pushing exact semi-join individual domains from `left_rows` on
+                // non-RL BGPs) and probe in `O(|L| + |R| + |out|)`!
                 if outer_row.is_none() && pattern_is_self_contained(right) {
-                    let right_rows = self.eval_graph_pattern_with_outer(right, None, token)?;
+                    let right_rows = self.eval_right_with_semijoin(right, &left_rows, token)?;
                     if right_rows.is_empty() {
                         return Ok(left_rows);
                     }

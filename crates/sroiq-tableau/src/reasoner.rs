@@ -2313,6 +2313,14 @@ fn next_compiled_ontology_id() -> u64 {
     NEXT_COMPILED_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Ground `NegativeDataPropertyAssertion` clause entry cached on `CompiledOntology`.
+pub(crate) type NegativeDataClauseEntry = (
+    sroiq_syntax::DataPropertyName,
+    IndividualName,
+    LiteralId,
+    AxiomId,
+);
+
 #[derive(Clone, Debug)]
 pub struct CompiledOntology {
     /// Monotonically unique compile snapshot identity used to key thread-local
@@ -2368,6 +2376,18 @@ pub struct CompiledOntology {
     /// so repeated `object_property_values` / `is_related` / WCOJ calls check
     /// RL-exact eligibility in O(1) instead of rescanning all source axioms.
     pub(crate) rl_realize_supported: Arc<std::sync::OnceLock<bool>>,
+    /// Lazily built source-ontology data-property hierarchy, `HasKey`, and
+    /// `DifferentIndividuals` index used by `register_live_symbolic_fixed_value`
+    /// and `joint_datatypes::constrained_data_slot` so large ABoxes avoid
+    /// scanning the entire source ontology per data assertion or slot.
+    pub(crate) data_axiom_index: Arc<std::sync::OnceLock<CompiledDataAxiomIndex>>,
+    /// Lazily extracted ground `NegativeDataPropertyAssertion` clauses from
+    /// `self.absorbed` (reset on batch augmentation because `absorbed` grows).
+    pub(crate) negative_data_clauses: Arc<std::sync::OnceLock<Vec<NegativeDataClauseEntry>>>,
+    /// Lazily cached result of `unary_class_constraints::inconsistent` for
+    /// `self.source_ontology` (keyed by default projection limit). Reused across
+    /// all probe extensions that keep the same `Arc<Ontology>` unchanged.
+    pub(crate) unary_class_refutation_cache: Arc<std::sync::OnceLock<Option<Vec<AxiomId>>>>,
     /// Phase 13 — recognised absorption pre-pass over the source
     /// ontology. Computed once at compile time, propagated to
     /// extensions unchanged. Consumers (clausifier integration,
@@ -2456,7 +2476,114 @@ pub enum DefinitionPreparation {
     Shared,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledDataAxiomIndex {
+    pub(crate) func_or_range_data_props: Vec<(AxiomId, sroiq_syntax::DataPropertyName)>,
+    pub(crate) sub_data_props: Vec<(AxiomId, sroiq_syntax::DataPropertyName, sroiq_syntax::DataPropertyName)>,
+    pub(crate) equiv_data_props: Vec<(AxiomId, Vec<sroiq_syntax::DataPropertyName>)>,
+    pub(crate) disjoint_data_props: Vec<(AxiomId, Vec<sroiq_syntax::DataPropertyName>)>,
+    pub(crate) has_keys: Vec<(AxiomId, ConceptName, Vec<Role>, Vec<sroiq_syntax::DataPropertyName>)>,
+    pub(crate) different_individuals: Vec<(AxiomId, Vec<IndividualName>)>,
+    pub(crate) neg_data_assertions_by_ind:
+        FxMap<IndividualName, Vec<(AxiomId, sroiq_syntax::DataPropertyName, sroiq_syntax::Literal)>>,
+    pub(crate) data_slot_constraint_defs:
+        Vec<(ConceptName, sroiq_syntax::DataPropertyName, sroiq_syntax::DataRange)>,
+}
+
 impl CompiledOntology {
+    pub(crate) fn data_axiom_index(&self) -> &CompiledDataAxiomIndex {
+        self.data_axiom_index.get_or_init(|| {
+            let mut func_or_range_data_props = Vec::new();
+            let mut sub_data_props = Vec::new();
+            let mut equiv_data_props = Vec::new();
+            let mut disjoint_data_props = Vec::new();
+            let mut has_keys = Vec::new();
+            let mut different_individuals = Vec::new();
+            let mut neg_data_assertions_by_ind: FxMap<
+                IndividualName,
+                Vec<(AxiomId, sroiq_syntax::DataPropertyName, sroiq_syntax::Literal)>,
+            > = FxMap::default();
+            let mut data_slot_constraint_defs = Vec::new();
+            for (&name, definition) in &self.definitions {
+                match definition {
+                    Definition::DataForall(p, range) => {
+                        data_slot_constraint_defs.push((name, *p, range.clone()));
+                    }
+                    Definition::DataAtMost(0, p, range) => {
+                        data_slot_constraint_defs.push((
+                            name,
+                            *p,
+                            sroiq_syntax::DataRange::Complement(Box::new(range.clone())),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            for (id, axiom) in self.source_ontology.axioms() {
+                match axiom {
+                    Axiom::FunctionalDataProperty(p) | Axiom::DataPropertyRange(p, _) => {
+                        func_or_range_data_props.push((id, *p));
+                    }
+                    Axiom::SubDataPropertyOf(sub, sup) => {
+                        sub_data_props.push((id, *sub, *sup));
+                    }
+                    Axiom::EquivalentDataProperties(props) => {
+                        equiv_data_props.push((id, props.clone()));
+                    }
+                    Axiom::DisjointDataProperties(props) => {
+                        disjoint_data_props.push((id, props.clone()));
+                    }
+                    Axiom::HasKey(Concept::Named(class), roles, data_props) => {
+                        has_keys.push((id, *class, roles.clone(), data_props.clone()));
+                    }
+                    Axiom::DifferentIndividuals(names) => {
+                        different_individuals.push((id, names.clone()));
+                    }
+                    Axiom::NegativeDataPropertyAssertion(prop, ind, value) => {
+                        neg_data_assertions_by_ind
+                            .entry(*ind)
+                            .or_default()
+                            .push((id, *prop, value.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            CompiledDataAxiomIndex {
+                func_or_range_data_props,
+                sub_data_props,
+                equiv_data_props,
+                disjoint_data_props,
+                has_keys,
+                different_individuals,
+                neg_data_assertions_by_ind,
+                data_slot_constraint_defs,
+            }
+        })
+    }
+
+    pub(crate) fn negative_data_clauses(
+        &self,
+    ) -> &[(sroiq_syntax::DataPropertyName, IndividualName, LiteralId, AxiomId)] {
+        self.negative_data_clauses.get_or_init(|| {
+            let mut out = Vec::new();
+            for clause in &self.absorbed {
+                if !clause.head.is_empty() || clause.num_vars != 0 {
+                    continue;
+                }
+                if let [
+                    Atom::DataProperty {
+                        p,
+                        x: Term::Ind(individual),
+                        y: Term::Literal(value),
+                    },
+                ] = clause.body.as_slice()
+                {
+                    out.push((*p, *individual, *value, clause.source_axiom));
+                }
+            }
+            out
+        })
+    }
     /// Cached O(1) check for whether `self.source_ontology` lies completely
     /// inside the exact OWL 2 RL realization fragment.
     #[inline]
@@ -2560,7 +2687,10 @@ impl CompiledOntology {
         let shared = std::env::var("SROIQ_SHARED_DEFINITIONS")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
-        let preparation = if !eliminate {
+        let preparation = if !eliminate
+            || (ontology.interner().individual_count() > 1_024
+                && ontology.interner().concept_count() <= 512)
+        {
             DefinitionPreparation::Original
         } else if shared {
             DefinitionPreparation::Adaptive
@@ -2930,6 +3060,9 @@ impl CompiledOntology {
             builtin_roles: crate::builtins::scan(&source_ontology),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
             rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
+            data_axiom_index: Arc::new(std::sync::OnceLock::new()),
+            negative_data_clauses: Arc::new(std::sync::OnceLock::new()),
+            unary_class_refutation_cache: Arc::new(std::sync::OnceLock::new()),
             population,
             source_ontology,
             definition_plan,
@@ -3308,6 +3441,19 @@ impl CompiledOntology {
             builtin_roles,
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
             rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
+            data_axiom_index: if Arc::ptr_eq(&source_ontology, &self.source_ontology)
+                && extension.definitions_added.is_empty()
+            {
+                self.data_axiom_index.clone()
+            } else {
+                Arc::new(std::sync::OnceLock::new())
+            },
+            negative_data_clauses: Arc::new(std::sync::OnceLock::new()),
+            unary_class_refutation_cache: if Arc::ptr_eq(&source_ontology, &self.source_ontology) {
+                self.unary_class_refutation_cache.clone()
+            } else {
+                Arc::new(std::sync::OnceLock::new())
+            },
             population: if Arc::ptr_eq(&source_ontology, &self.source_ontology) {
                 self.population.clone()
             } else {
@@ -3444,6 +3590,13 @@ impl CompiledOntology {
             builtin_roles: crate::builtins::rescan(&source_ontology, &self.builtin_roles),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
             rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
+            data_axiom_index: self.data_axiom_index.clone(),
+            negative_data_clauses: self.negative_data_clauses.clone(),
+            unary_class_refutation_cache: if Arc::ptr_eq(&source_ontology, &self.source_ontology) {
+                self.unary_class_refutation_cache.clone()
+            } else {
+                Arc::new(std::sync::OnceLock::new())
+            },
             population: Arc::new(crate::population::derive(
                 source_ontology.clone(),
                 crate::population::Limits::default(),
@@ -3589,6 +3742,13 @@ impl CompiledOntology {
             builtin_roles: crate::builtins::rescan(&source_ontology, &self.builtin_roles),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
             rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
+            data_axiom_index: self.data_axiom_index.clone(),
+            negative_data_clauses: self.negative_data_clauses.clone(),
+            unary_class_refutation_cache: if Arc::ptr_eq(&source_ontology, &self.source_ontology) {
+                self.unary_class_refutation_cache.clone()
+            } else {
+                Arc::new(std::sync::OnceLock::new())
+            },
             population: Arc::new(crate::population::derive(
                 source_ontology.clone(),
                 crate::population::Limits::default(),
@@ -3708,6 +3868,13 @@ impl CompiledOntology {
             builtin_roles: crate::builtins::rescan(&source_ontology, &self.builtin_roles),
             nonempty_fast_index: Arc::new(std::sync::OnceLock::new()),
             rl_realize_supported: Arc::new(std::sync::OnceLock::new()),
+            data_axiom_index: self.data_axiom_index.clone(),
+            negative_data_clauses: self.negative_data_clauses.clone(),
+            unary_class_refutation_cache: if Arc::ptr_eq(&source_ontology, &self.source_ontology) {
+                self.unary_class_refutation_cache.clone()
+            } else {
+                Arc::new(std::sync::OnceLock::new())
+            },
             population: Arc::new(crate::population::derive(
                 source_ontology.clone(),
                 crate::population::Limits::default(),
@@ -3799,6 +3966,10 @@ pub struct AlchReasoner {
     /// returns [`Consistency::Inconsistent`]; consumed by the
     /// explanation API.
     pub witness_clash: Option<ProofNodeId>,
+    /// Per-node mutation epoch at which `joint_datatypes::integer_problem` last
+    /// returned `None` (no action needed) when no `HasKey` axioms are present.
+    /// Eliminates O(N²) re-scanning of already-satisfied nodes in large ABoxes.
+    joint_data_clean_epoch: FxMap<(NodeId, bool), u64>,
     /// Shared compile-once state. Cheap to clone (just an Arc bump);
     /// borrowed by every internal access to clauses / plans / RBox /
     /// definitions.
@@ -3838,7 +4009,7 @@ pub struct AlchReasoner {
     active_memory_reservation: ActiveSaturationReservation,
     iteration_limit: Option<usize>,
     record_resource_halt: bool,
-    last_resource_halt: Option<ResourceLimitKind>,
+    pub(crate) last_resource_halt: Option<ResourceLimitKind>,
     /// Token active for the current consistency attempt. Bulk rules consult a
     /// cheap clone so one admitted firing cannot monopolise cancellation until
     /// all of its witnesses have been materialised.
@@ -4756,6 +4927,7 @@ impl AlchReasoner {
             retained_agenda_records: 0,
             retained_rule_scratch_records: 0,
             witness_clash: None,
+            joint_data_clean_epoch: FxMap::default(),
             compiled,
             seed_mark: 0,
             seed_proof_checkpoint: 0,
@@ -5369,12 +5541,30 @@ impl AlchReasoner {
         token: Option<&crate::cancel::CancellationToken>,
     ) -> Result<bool, crate::cancel::Cancelled> {
         let projection_limit = self.finite_projection_record_limit();
-        let Some(source_axioms) = unary_class_constraints::inconsistent(
-            &self.compiled.source_ontology,
-            token,
-            projection_limit,
-        )?
-        else {
+        let default_limit = ReasoningLimits::default().max_proof_nodes;
+        let source_axioms = if projection_limit == default_limit {
+            if let Some(cached) = self.compiled.unary_class_refutation_cache.get() {
+                cached.clone()
+            } else {
+                let computed = unary_class_constraints::inconsistent(
+                    &self.compiled.source_ontology,
+                    token,
+                    projection_limit,
+                )?;
+                let _ = self
+                    .compiled
+                    .unary_class_refutation_cache
+                    .set(computed.clone());
+                computed
+            }
+        } else {
+            unary_class_constraints::inconsistent(
+                &self.compiled.source_ontology,
+                token,
+                projection_limit,
+            )?
+        };
+        let Some(source_axioms) = source_axioms else {
             return Ok(false);
         };
         let proof = self.tableau.proof.add(ProofNode {
@@ -5828,6 +6018,7 @@ impl AlchReasoner {
         self.tableau.ni_state.reset_to(ni_checkpoint);
         self.tableau.reset_forall_token_peak();
         self.clear_branch_choices();
+        self.joint_data_clean_epoch.clear();
         self.witness_clash = None;
         self.last_resource_halt = None;
         self.active_cancel_token = None;
@@ -6121,9 +6312,8 @@ impl AlchReasoner {
         let max_sets: usize = if full_abox_seeded { 512 } else { 64 };
         const MAX_BLOCKABLE_SCANNED: usize = 64;
         if self.tableau.had_checker_error
-            || self.tableau.had_incomplete_datatype_refutation
             || self.tableau.had_incomplete_role_provenance
-            || self.tableau.had_datatype_choice
+            || self.last_resource_halt.is_some()
         {
             return Vec::new();
         }
@@ -16015,33 +16205,34 @@ impl AlchReasoner {
         let Some(property_supers) = self.data_supers(property) else {
             return;
         };
+        let data_index = self.compiled.data_axiom_index();
         let mut property_axioms = BTreeSet::new();
-        for (id, axiom) in self.compiled.source_ontology.axioms() {
+        for &(id, sub, sup) in &data_index.sub_data_props {
             if !preparation.charge() {
                 self.bulk_rule_cancelled = true;
                 return;
             }
-            let relevant = match axiom {
-                Axiom::SubDataPropertyOf(sub, sup) => {
-                    property_supers.contains(sub) && property_supers.contains(sup)
-                }
-                Axiom::EquivalentDataProperties(properties) => {
-                    let mut in_scope = 0usize;
-                    for candidate in properties {
-                        if !preparation.charge() {
-                            self.bulk_rule_cancelled = true;
-                            return;
-                        }
-                        if property_supers.contains(candidate) {
-                            in_scope = in_scope.saturating_add(1);
-                        }
-                    }
-                    in_scope >= 2
-                }
-                _ => false,
-            };
-            if relevant {
+            if property_supers.contains(&sub) && property_supers.contains(&sup) {
                 property_axioms.insert(id);
+            }
+        }
+        for (id, properties) in &data_index.equiv_data_props {
+            if !preparation.charge() {
+                self.bulk_rule_cancelled = true;
+                return;
+            }
+            let mut in_scope = 0usize;
+            for candidate in properties {
+                if !preparation.charge() {
+                    self.bulk_rule_cancelled = true;
+                    return;
+                }
+                if property_supers.contains(candidate) {
+                    in_scope = in_scope.saturating_add(1);
+                }
+            }
+            if in_scope >= 2 {
+                property_axioms.insert(*id);
             }
         }
         let mut disjoint_pairs = Vec::new();

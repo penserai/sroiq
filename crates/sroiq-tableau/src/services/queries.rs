@@ -992,9 +992,39 @@ impl ReasonerSession {
         subject: IndividualName,
         property: DataPropertyName,
     ) -> Result<Vec<Literal>, ReasonerError> {
+        let mut batch = self.data_property_values_batch(&[subject], property, None)?;
+        Ok(batch.swap_remove(&subject).unwrap_or_default())
+    }
+
+    /// Batch variant of [`ReasonerSession::data_property_values`] evaluating
+    /// `O ⊨ property(subject, value)` across multiple `subjects` with a single
+    /// source-ontology metadata scan and binary-splitting joint
+    /// `NegativeDataPropertyAssertion` consistency refutations.
+    pub fn data_property_values_batch(
+        &self,
+        subjects: &[IndividualName],
+        property: DataPropertyName,
+        token: Option<&crate::CancellationToken>,
+    ) -> Result<FxMap<IndividualName, Vec<Literal>>, ReasonerError> {
         let interner = self.compiled().source_ontology.interner();
-        validate_query_individual(interner, subject, "data_property_values subject")?;
         validate_query_data_property(interner, property, "data_property_values property")?;
+        if subjects.is_empty() {
+            return Ok(FxMap::default());
+        }
+        let mut unique_subjects: Vec<IndividualName> = Vec::with_capacity(subjects.len());
+        let mut subject_set: FxSet<IndividualName> = FxSet::default();
+        for &subject in subjects {
+            validate_query_individual(interner, subject, "data_property_values subject")?;
+            if subject_set.insert(subject) {
+                unique_subjects.push(subject);
+            }
+        }
+        if let Some(tok) = token
+            && tok.is_cancelled()
+        {
+            return Err(ReasonerError::Cancelled);
+        }
+
         let consistency = self.check_consistency();
         match consistency {
             Consistency::Unknown => return Err(ReasonerError::IncompleteReasoning),
@@ -1002,20 +1032,24 @@ impl ReasonerSession {
         }
 
         // Collect all candidate literals, data-property hierarchy edges,
-        // functional data properties, and direct assertions for `subject`
-        // in a single pass over the source ontology.
+        // functional data properties, and direct assertions for all requested
+        // subjects in a single pass over the source ontology.
         let mut candidates = Vec::new();
         let mut sub_edges: FxMap<DataPropertyName, Vec<DataPropertyName>> = FxMap::default();
         let mut super_edges: FxMap<DataPropertyName, Vec<DataPropertyName>> = FxMap::default();
         let mut functional_props: FxSet<DataPropertyName> = FxSet::default();
-        let mut subject_assertions: Vec<(DataPropertyName, Literal)> = Vec::new();
+        let mut subject_assertions: FxMap<IndividualName, Vec<(DataPropertyName, Literal)>> =
+            FxMap::default();
 
         for (_, axiom) in self.compiled().source_ontology.axioms() {
             match axiom {
                 Axiom::DataPropertyAssertion(p, ind, lit) => {
                     candidates.push(lit.clone());
-                    if *ind == subject {
-                        subject_assertions.push((*p, lit.clone()));
+                    if subject_set.contains(ind) {
+                        subject_assertions
+                            .entry(*ind)
+                            .or_default()
+                            .push((*p, lit.clone()));
                     }
                 }
                 Axiom::NegativeDataPropertyAssertion(_, _, lit) => {
@@ -1063,9 +1097,13 @@ impl ReasonerSession {
         });
         candidates.dedup();
 
+        let mut results: FxMap<IndividualName, Vec<Literal>> = FxMap::default();
         // Ex falso quodlibet: on an inconsistent ontology every candidate is entailed.
         if consistency == Consistency::Inconsistent {
-            return Ok(candidates);
+            for subject in unique_subjects {
+                results.insert(subject, candidates.clone());
+            }
+            return Ok(results);
         }
 
         // Transitive sub-property closure of `property` (including `property` itself).
@@ -1094,15 +1132,6 @@ impl ReasonerSession {
                 {
                     sup_stack.extend(parents.iter().copied());
                 }
-            }
-        }
-
-        // Directly asserted literals on `subject` via `property` or any sub-property
-        // are provably entailed without running a tableau probe.
-        let mut asserted_for_prop: Vec<Literal> = Vec::new();
-        for (p, lit) in subject_assertions {
-            if sub_props.contains(&p) {
-                asserted_for_prop.push(lit);
             }
         }
 
@@ -1148,67 +1177,122 @@ impl ReasonerSession {
                     .checker_for(&lit.datatype)
                     .is_some_and(|checker| checker.is_valid_lexical(&lit.lexical))
         };
-        let functional_witness_canon: Option<Literal> = if is_functional {
-            asserted_for_prop
-                .iter()
-                .find(|lit| is_total_eq_literal(lit))
-                .map(|lit| registry.canonicalize_value(lit))
-        } else {
-            None
-        };
 
-        let mut out = Vec::new();
-        let mut remaining: Vec<Literal> = Vec::new();
-        for lit in candidates {
-            if asserted_for_prop.contains(&lit) {
-                out.push(lit);
-                continue;
+        // Precompute canonical total-equality keys once for all candidate literals.
+        let candidate_canons: Vec<Option<Literal>> = candidates
+            .iter()
+            .map(|lit| {
+                if is_functional && is_total_eq_literal(lit) {
+                    Some(registry.canonicalize_value(lit))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut remaining_pairs: Vec<(IndividualName, usize)> = Vec::new();
+        for &subject in &unique_subjects {
+            let mut asserted_for_prop: Vec<Literal> = Vec::new();
+            if let Some(entries) = subject_assertions.get(&subject) {
+                for (p, lit) in entries {
+                    if sub_props.contains(p) {
+                        asserted_for_prop.push(lit.clone());
+                    }
+                }
             }
-            // Sound functional pruning: when `O` is consistent, `property` is
-            // functional, and `O ⊨ property(subject, v0)`, any literal `lit`
-            // from a total-equality datatype whose canonical value differs from
-            // `v0` cannot be entailed.
-            if let Some(ref witness_canon) = functional_witness_canon
-                && is_total_eq_literal(&lit)
-                && registry.canonicalize_value(&lit) != *witness_canon
-            {
-                continue;
+            let functional_witness_canon: Option<Literal> = if is_functional {
+                asserted_for_prop
+                    .iter()
+                    .find(|lit| is_total_eq_literal(lit))
+                    .map(|lit| registry.canonicalize_value(lit))
+            } else {
+                None
+            };
+            let mut out = Vec::new();
+            for (cand_idx, lit) in candidates.iter().enumerate() {
+                if asserted_for_prop.contains(lit) {
+                    out.push(lit.clone());
+                    continue;
+                }
+                if let Some(ref witness_canon) = functional_witness_canon
+                    && let Some(ref cand_canon) = candidate_canons[cand_idx]
+                    && cand_canon != witness_canon
+                {
+                    continue;
+                }
+                remaining_pairs.push((subject, cand_idx));
             }
-            remaining.push(lit);
+            results.insert(subject, out);
         }
 
-        // Batch denial fast path: test all remaining candidate literals together
-        // with a single joint `NegativeDataPropertyAssertion` consistency check.
-        // If consistent, none of the remaining literals are entailed.
-        if remaining.len() >= 2 {
-            let augmentations: Vec<Axiom> = remaining
-                .iter()
-                .map(|lit| Axiom::NegativeDataPropertyAssertion(property, subject, lit.clone()))
-                .collect();
-            let extended = self
-                .compiled()
-                .extend_with_batch_augmentation_with_source_sync(&augmentations);
-            let mut reasoner =
-                crate::reasoner::AlchReasoner::for_compiled(std::sync::Arc::new(extended))
-                    .with_forall_mode(self.forall_mode)
-                    .with_population_reasoning(self.population_reasoning)
-                    .with_reasoning_limits(self.reasoning_limits)
-                    .with_process_admission(std::sync::Arc::clone(&self.process_admission));
-            if matches!(reasoner.check_consistency(), Consistency::Consistent) {
-                remaining.clear();
+        // Cross-subject joint batch denial with binary splitting: a single
+        // `Consistent` verdict refutes thousands of non-entailed `(subject, lit)`
+        // pairs simultaneously, while any truly entailed pair (e.g. via
+        // `owl:sameAs` or `DataHasValue`) is isolated in O(k log N) calls.
+        const CHUNK_SIZE: usize = 4_096;
+        for chunk in remaining_pairs.chunks(CHUNK_SIZE) {
+            let mut pending: Vec<(usize, usize)> = vec![(0, chunk.len())];
+            while let Some((start, end)) = pending.pop() {
+                if let Some(tok) = token
+                    && tok.is_cancelled()
+                {
+                    return Err(ReasonerError::Cancelled);
+                }
+                if end - start == 1 {
+                    let (subject, cand_idx) = chunk[start];
+                    let lit = &candidates[cand_idx];
+                    let holds = match token {
+                        Some(tok) => self.is_instance_of_with_cancel(
+                            subject,
+                            &Concept::DataHasValue(property, lit.clone()),
+                            tok,
+                        )?,
+                        None => self.is_data_related(subject, property, lit)?,
+                    };
+                    if holds {
+                        results.entry(subject).or_default().push(lit.clone());
+                    }
+                    continue;
+                }
+                let augmentations: Vec<Axiom> = chunk[start..end]
+                    .iter()
+                    .map(|&(subject, cand_idx)| {
+                        Axiom::NegativeDataPropertyAssertion(
+                            property,
+                            subject,
+                            candidates[cand_idx].clone(),
+                        )
+                    })
+                    .collect();
+                let extended = self
+                    .compiled()
+                    .extend_with_batch_augmentation_with_source_sync(&augmentations);
+                let mut reasoner =
+                    crate::reasoner::AlchReasoner::for_compiled(std::sync::Arc::new(extended))
+                        .with_forall_mode(self.forall_mode)
+                        .with_population_reasoning(self.population_reasoning)
+                        .with_reasoning_limits(self.reasoning_limits)
+                        .with_process_admission(std::sync::Arc::clone(&self.process_admission));
+                let verdict = match token {
+                    Some(tok) => reasoner.check_consistency_with_cancel(tok)?,
+                    None => reasoner.check_consistency(),
+                };
+                if matches!(verdict, Consistency::Consistent) {
+                    continue;
+                }
+                let mid = start + (end - start) / 2;
+                pending.push((mid, end));
+                pending.push((start, mid));
             }
         }
 
-        for lit in remaining {
-            if self.is_data_related(subject, property, &lit)? {
-                out.push(lit);
-            }
+        for out in results.values_mut() {
+            out.sort_by(|a, b| {
+                (a.datatype.iri(), &a.lexical, &a.lang).cmp(&(b.datatype.iri(), &b.lexical, &b.lang))
+            });
+            out.dedup();
         }
-        out.sort_by(|a, b| {
-            (a.datatype.iri(), &a.lexical, &a.lang).cmp(&(b.datatype.iri(), &b.lexical, &b.lang))
-        });
-        out.dedup();
-        Ok(out)
+        Ok(results)
     }
 
     // -----------------------------------------------------------------------

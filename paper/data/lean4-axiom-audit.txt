@@ -107,6 +107,13 @@
 'SroiqProofs.rolling_xml_skip_annotations_models_equiv' depends on axioms: [propext, Quot.sound]
 'SroiqProofs.hasse_bitset_marking_iff_intermediate' does not depend on any axioms
 'SroiqProofs.functional_data_assertions_conflict_free_models' does not depend on any axioms
+'SroiqProofs.semi_join_left_join_exact' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.semi_join_inner_join_exact' depends on axioms: [propext, Quot.sound]
+'SroiqProofs.batch_negative_data_denial_sound' depends on axioms: [propext]
+'SroiqProofs.top_lhs_gci_horn_exact' depends on axioms: [propext]
+'SroiqProofs.top_equiv_horn_exact' depends on axioms: [propext]
+'SroiqProofs.datatype_choice_model_harvest_sound' depends on axioms: [propext]
+'SroiqProofs.node_epoch_cache_sound' does not depend on any axioms
 'SroiqModel_b_not_sub_a.ax_0_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_1_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SroiqModel_b_not_sub_a.ax_2_holds' depends on axioms: [propext, Classical.choice, Quot.sound]

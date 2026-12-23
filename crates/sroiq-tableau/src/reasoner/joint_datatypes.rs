@@ -1493,15 +1493,35 @@ impl AlchReasoner {
         if !has_joint_definition {
             return false;
         }
+        let can_cache_clean = self.compiled.data_axiom_index().has_keys.is_empty();
+        let is_model_pass = matches!(pass, IntegerPass::Complete);
         for node in nodes {
             if !preparation.charge() {
                 self.bulk_rule_cancelled = true;
                 return true;
             }
+            let node_epoch = if can_cache_clean {
+                let ep = self.tableau.index.node_epoch(node);
+                if self
+                    .joint_data_clean_epoch
+                    .get(&(node, is_model_pass))
+                    .copied()
+                    == Some(ep)
+                {
+                    continue;
+                }
+                ep
+            } else {
+                0
+            };
             let Some(problem) = self.integer_problem(node, pass, &mut preparation) else {
                 if preparation.cancelled {
                     self.bulk_rule_cancelled = true;
                     return true;
+                }
+                if can_cache_clean {
+                    self.joint_data_clean_epoch
+                        .insert((node, is_model_pass), node_epoch);
                 }
                 continue;
             };
@@ -2259,13 +2279,16 @@ impl AlchReasoner {
         bindings: &[SymbolicDataBinding],
         preparation: &mut PreparationBudget,
     ) -> Option<Vec<StaticNegativeDataGuard>> {
+        let neg_by_ind = &self.compiled.data_axiom_index().neg_data_assertions_by_ind;
+        if neg_by_ind.is_empty() {
+            return Some(Vec::new());
+        }
         let node = self.tableau.abox.canonical(node);
-        let mut owners = Vec::new();
-        for raw in 0..self.compiled.individual_count {
+        let mut guards = Vec::new();
+        for (&individual, entries) in neg_by_ind {
             if !preparation.charge() {
                 return None;
             }
-            let individual = IndividualName::from_raw(raw);
             if !self
                 .compiled
                 .clausifier_state
@@ -2280,86 +2303,75 @@ impl AlchReasoner {
             if self.tableau.abox.canonical(owner) != node {
                 continue;
             }
-            let Some(proof) = self
+            let Some(scope_proof) = self
                 .tableau
                 .index
                 .nominal_proof(node, individual, Polarity::Pos)
             else {
                 continue;
             };
-            owners.push((individual, proof));
-        }
-        if owners.is_empty() {
-            return Some(Vec::new());
-        }
-
-        let mut guards = Vec::new();
-        for (source_axiom, axiom) in self.compiled.source_ontology.axioms() {
-            if !preparation.charge() {
-                return None;
-            }
-            let Axiom::NegativeDataPropertyAssertion(property, individual, value) = axiom else {
-                continue;
-            };
-            let Some((_, scope_proof)) = owners.iter().find(|(owner, _)| owner == individual)
-            else {
-                continue;
-            };
-            let value = self.compiled.registry.canonicalize_value(value);
-            if finite_value_eq(&value, &value, &self.compiled.registry).is_err() {
-                continue;
-            }
-            let singleton = DataRange::Intersection(vec![
-                DataRange::Datatype(value.datatype.clone()),
-                DataRange::OneOf(vec![value.clone()]),
-            ]);
-            let token = preparation.token.clone();
-            let mut cancelled = || {
-                token
-                    .as_ref()
-                    .is_some_and(crate::CancellationToken::is_cancelled)
-            };
-            match solve_data_constraints_with_maxima_and_cancel(
-                std::slice::from_ref(&singleton),
-                &[],
-                &[],
-                &[],
-                &self.compiled.registry,
-                JointNumericLimits::default(),
-                &mut cancelled,
-            ) {
-                JointNumericOutcome::Satisfiable(_) => {}
-                JointNumericOutcome::Unknown(JointNumericUnknown::Cancelled) => {
-                    preparation.cancelled = true;
-                    return None;
-                }
-                JointNumericOutcome::Unsatisfiable | JointNumericOutcome::Unknown(_) => continue,
-            }
-            for binding in bindings {
+            for (source_axiom, property, value) in entries {
                 if !preparation.charge() {
                     return None;
                 }
-                let Some(supers) = self.data_supers_with_budget(binding.property, preparation)
-                else {
-                    if preparation.cancelled {
-                        return None;
-                    }
-                    continue;
-                };
-                if !supers.contains(property)
-                    || guards.iter().any(|known: &StaticNegativeDataGuard| {
-                        known.source_axiom == source_axiom && known.variable == binding.variable
-                    })
-                {
+                let source_axiom = *source_axiom;
+                let value = self.compiled.registry.canonicalize_value(value);
+                if finite_value_eq(&value, &value, &self.compiled.registry).is_err() {
                     continue;
                 }
-                guards.push(StaticNegativeDataGuard {
-                    property: *property,
-                    variable: binding.variable,
-                    value: value.clone(),
-                    source_axiom,
-                    scope_proof: *scope_proof,
-                });
+                let singleton = DataRange::Intersection(vec![
+                    DataRange::Datatype(value.datatype.clone()),
+                    DataRange::OneOf(vec![value.clone()]),
+                ]);
+                let token = preparation.token.clone();
+                let mut cancelled = || {
+                    token
+                        .as_ref()
+                        .is_some_and(crate::CancellationToken::is_cancelled)
+                };
+                match solve_data_constraints_with_maxima_and_cancel(
+                    std::slice::from_ref(&singleton),
+                    &[],
+                    &[],
+                    &[],
+                    &self.compiled.registry,
+                    JointNumericLimits::default(),
+                    &mut cancelled,
+                ) {
+                    JointNumericOutcome::Satisfiable(_) => {}
+                    JointNumericOutcome::Unknown(JointNumericUnknown::Cancelled) => {
+                        preparation.cancelled = true;
+                        return None;
+                    }
+                    JointNumericOutcome::Unsatisfiable | JointNumericOutcome::Unknown(_) => continue,
+                }
+                for binding in bindings {
+                    if !preparation.charge() {
+                        return None;
+                    }
+                    let Some(supers) = self.data_supers_with_budget(binding.property, preparation)
+                    else {
+                        if preparation.cancelled {
+                            return None;
+                        }
+                        continue;
+                    };
+                    if !supers.contains(property)
+                        || guards.iter().any(|known: &StaticNegativeDataGuard| {
+                            known.source_axiom == source_axiom
+                                && known.variable == binding.variable
+                        })
+                    {
+                        continue;
+                    }
+                    guards.push(StaticNegativeDataGuard {
+                        property: *property,
+                        variable: binding.variable,
+                        value: value.clone(),
+                        source_axiom,
+                        scope_proof,
+                    });
+                }
             }
         }
         Some(guards)
@@ -2456,74 +2468,53 @@ impl AlchReasoner {
             }
             ranges.extend(self.compiled.absorption.range_of_data(sup).iter().cloned());
         }
-        for (&name, definition) in &self.compiled.definitions {
+        for (name, p, range) in &self.compiled.data_axiom_index().data_slot_constraint_defs {
             if !preparation.charge() {
                 return None;
             }
-            let Some(proof) = self.tableau.index.concept_proof(node, name, Polarity::Pos) else {
+            if !supers.contains(p) {
+                continue;
+            }
+            let Some(proof) = self.tableau.index.concept_proof(node, *name, Polarity::Pos) else {
                 continue;
             };
-            match definition {
-                Definition::DataForall(p, range) if supers.contains(p) => {
-                    ranges.push(range.clone());
-                    problem.premises.push(proof);
-                }
-                Definition::DataAtMost(0, p, range) if supers.contains(p) => {
-                    ranges.push(DataRange::Complement(Box::new(range.clone())));
-                    problem.premises.push(proof);
-                }
-                _ => {}
-            }
+            ranges.push(range.clone());
+            problem.premises.push(proof);
         }
         // Read the actual augmented clauses, not just the base ontology.
         // Nominal membership supplies any equality/merge dependency needed
         // to apply a named negative assertion at this canonical node.
-        for clause in &self.compiled.absorbed {
+        for &(p, individual, value, source_axiom) in self.compiled.negative_data_clauses() {
             if !preparation.charge() {
                 return None;
             }
-            if !clause.head.is_empty() || clause.num_vars != 0 {
-                continue;
-            }
-            let [
-                Atom::DataProperty {
-                    p,
-                    x: Term::Ind(individual),
-                    y: Term::Literal(value),
-                },
-            ] = clause.body.as_slice()
-            else {
-                continue;
-            };
-            if !supers.contains(p)
-                || self.tableau.abox.node_for_individual(*individual) != Some(node)
+            if !supers.contains(&p)
+                || self.tableau.abox.node_for_individual(individual) != Some(node)
             {
                 continue;
             }
             let Some(proof) = self
                 .tableau
                 .index
-                .nominal_proof(node, *individual, Polarity::Pos)
+                .nominal_proof(node, individual, Polarity::Pos)
             else {
                 continue;
             };
             ranges.push(DataRange::Complement(Box::new(DataRange::OneOf(vec![
-                self.tableau.interner.resolve_literal(*value)?.clone(),
+                self.tableau.interner.resolve_literal(value)?.clone(),
             ]))));
             problem.premises.push(proof);
-            problem.axioms.insert(clause.source_axiom);
+            problem.axioms.insert(source_axiom);
         }
         // A candidate completes a key only when both named individuals are
         // class members and ALL other key components already have shared
         // witnesses. Keep the separation, identities and witness proofs:
         // any of them may depend on a branch that is later retracted.
-        for (key_axiom, axiom) in self.compiled.source_ontology.axioms() {
+        let data_index = self.compiled.data_axiom_index();
+        for (key_axiom, class, roles, key_properties) in &data_index.has_keys {
             if !preparation.charge() {
                 return None;
             }
-            let Axiom::HasKey(Concept::Named(class), roles, key_properties) = axiom else {
-                continue;
-            };
             for &target in key_properties.iter().filter(|p| supers.contains(p)) {
                 if !preparation.charge() {
                     return None;
@@ -2533,13 +2524,10 @@ impl AlchReasoner {
                     .copied()
                     .filter(|&p| p != target)
                     .collect();
-                for (separation_axiom, separation) in self.compiled.source_ontology.axioms() {
+                for (separation_axiom, names) in &data_index.different_individuals {
                     if !preparation.charge() {
                         return None;
                     }
-                    let Axiom::DifferentIndividuals(names) = separation else {
-                        continue;
-                    };
                     for &current in names {
                         if !preparation.charge() {
                             return None;
@@ -2600,7 +2588,7 @@ impl AlchReasoner {
                                 problem
                                     .premises
                                     .extend([current_proof, peer_proof, value_proof]);
-                                problem.axioms.extend([key_axiom, separation_axiom]);
+                                problem.axioms.extend([*key_axiom, *separation_axiom]);
                             }
                         }
                     }
@@ -2896,24 +2884,40 @@ impl AlchReasoner {
             }
         }
         // Absorption's property constraints are immutable in this compiled
-        // snapshot. Retain their source axioms along with dynamic premises.
-        for (id, axiom) in self.compiled.source_ontology.axioms() {
+        // snapshot. Retain their source axioms along with dynamic premises
+        // using the lazily built data-property axiom index instead of scanning
+        // the full source ontology per node.
+        let data_idx = self.compiled.data_axiom_index();
+        for &(id, p) in &data_idx.func_or_range_data_props {
             if !preparation.charge() {
                 return None;
             }
-            let relevant = match axiom {
-                Axiom::FunctionalDataProperty(p) | Axiom::DataPropertyRange(p, _) => {
-                    scope.contains(p)
-                }
-                Axiom::SubDataPropertyOf(p, q) => scope.contains(p) && scope.contains(q),
-                Axiom::EquivalentDataProperties(properties)
-                | Axiom::DisjointDataProperties(properties) => {
-                    properties.iter().filter(|p| scope.contains(p)).count() >= 2
-                }
-                _ => false,
-            };
-            if relevant {
+            if scope.contains(&p) {
                 problem.axioms.insert(id);
+            }
+        }
+        for &(id, p, q) in &data_idx.sub_data_props {
+            if !preparation.charge() {
+                return None;
+            }
+            if scope.contains(&p) && scope.contains(&q) {
+                problem.axioms.insert(id);
+            }
+        }
+        for (id, properties) in &data_idx.equiv_data_props {
+            if !preparation.charge() {
+                return None;
+            }
+            if properties.iter().filter(|p| scope.contains(p)).count() >= 2 {
+                problem.axioms.insert(*id);
+            }
+        }
+        for (id, properties) in &data_idx.disjoint_data_props {
+            if !preparation.charge() {
+                return None;
+            }
+            if properties.iter().filter(|p| scope.contains(p)).count() >= 2 {
+                problem.axioms.insert(*id);
             }
         }
         problem.premises.sort_unstable();

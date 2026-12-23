@@ -5,12 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "RBox compilation for the SROIQ reasoner: regularity check, role-dependency graph, simple-role analysis, NFA construction. Per PLAN §3 Phase 2 and ADR 0001."
 
 [dependencies]
 rayon = { workspace = true }
-sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-syntax = { version = "0.1.0", path = "../sroiq-syntax" }
 
 [dev-dependencies]
 proptest = { workspace = true }

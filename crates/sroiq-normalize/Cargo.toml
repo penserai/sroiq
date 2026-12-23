@@ -5,15 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Normalization passes for the SROIQ reasoner: NNF, Plaisted/Greenbaum-style structural transformation, clausification."
 
 [dependencies]
 rustc-hash = { workspace = true }
 slotmap = { workspace = true }
 smallvec = { workspace = true }
-sroiq-rbox = { path = "../sroiq-rbox" }
-sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-rbox = { version = "0.1.0", path = "../sroiq-rbox" }
+sroiq-syntax = { version = "0.1.0", path = "../sroiq-syntax" }
 
 [dev-dependencies]
 proptest = { workspace = true }

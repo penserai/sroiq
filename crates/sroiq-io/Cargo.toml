@@ -5,12 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
-description = "I/O for SROIQ ontologies. Parses and emits OWL 2 Functional Syntax (OFN); targets RDF/XML and Turtle in later phases."
+keywords.workspace = true
+categories.workspace = true
+description = "Bounded-memory streaming I/O for SROIQ ontologies: OWL/XML, wave-parallel & serial OWL 2 Functional Syntax (OFN), RDF/XML, and Turtle parsers and emitters."
 
 [dependencies]
 rayon = { workspace = true }
-sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-syntax = { version = "0.1.0", path = "../sroiq-syntax" }
 oxrdf = { workspace = true }
 oxrdfxml = "0.2.1"
 oxttl = { workspace = true }

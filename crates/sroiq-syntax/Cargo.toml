@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Foundational types for the SROIQ hypertableau reasoner: deterministic collections, name newtypes, slotmap keys, dependency sets, string interner."
 
 [dependencies]

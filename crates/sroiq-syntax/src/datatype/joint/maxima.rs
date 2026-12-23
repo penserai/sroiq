@@ -11,7 +11,7 @@ const MAX_BRANCH_DEPTH: usize = 256;
 /// At most `bound` distinct values among the listed variables whose values
 /// belong to `range`. The historic name remains for source compatibility;
 /// the constraint now supports every exact numeric carrier.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct QualifiedIntegerMaximum {
     pub variables: Vec<usize>,
     pub range: DataRange,

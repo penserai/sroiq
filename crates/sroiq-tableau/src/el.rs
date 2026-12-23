@@ -3681,20 +3681,36 @@ impl ElClassifier {
                 .unwrap_or(std::slice::from_ref(&role))
                 .iter()
                 .any(|r| self.transitive.contains(r) || self.chain_by_first.contains_key(r));
-        let actionable_types: SmallVec<[ConceptName; 8]> = local_types
-            .iter()
-            .copied()
-            .filter(|&t| {
-                self.is_bottom(t)
-                    || self.unsat.contains(&t)
-                    || (role_has_cr4 && self.cr4_by_role_filler.contains_key(&(role, t)))
-                    || (role_can_extend
-                        && self
-                            .cr3_by_lhs
-                            .get(t.as_u32() as usize)
-                            .is_some_and(|ex| !ex.is_empty()))
-            })
-            .collect();
+        let mut any_clash = false;
+        let mut cr4_heads: SmallVec<[ConceptName; 8]> = SmallVec::new();
+        let mut extend_types: SmallVec<[ConceptName; 8]> = SmallVec::new();
+        for &t in local_types {
+            if self.is_bottom(t) || self.unsat.contains(&t) {
+                any_clash = true;
+            }
+            if role_has_cr4
+                && let Some(heads) = self.cr4_by_role_filler.get(&(role, t))
+            {
+                cr4_heads.extend(heads.iter().copied());
+            }
+            if role_can_extend
+                && self
+                    .cr3_by_lhs
+                    .get(t.as_u32() as usize)
+                    .is_some_and(|ex| !ex.is_empty())
+            {
+                extend_types.push(t);
+            }
+        }
+        if cr4_heads.len() > 1 {
+            cr4_heads.sort_unstable();
+            cr4_heads.dedup();
+        }
+        let clash_bottom = if any_clash {
+            self.told_bottoms.iter().next().copied()
+        } else {
+            None
+        };
         for &source in sources {
             // R(r, A, A) normally means A <= exists r.A: the successor
             // has the same class, not necessarily the same identity. Only
@@ -3729,29 +3745,7 @@ impl ElClassifier {
                     }
                 }
             }
-            if actionable_types.is_empty() {
-                continue;
-            }
-            let new_local_types: SmallVec<[ConceptName; 8]> = {
-                let seen = self
-                    .contextual_cr4_seen_types
-                    .entry((role, source, target))
-                    .or_default();
-                actionable_types
-                    .iter()
-                    .copied()
-                    .filter(|local_type| seen.insert(*local_type))
-                    .collect()
-            };
-            if new_local_types.is_empty() {
-                continue;
-            }
-
-            let local_clash = new_local_types
-                .iter()
-                .any(|local_type| self.is_bottom(*local_type) || self.unsat.contains(local_type));
-            if local_clash
-                && let Some(&bottom) = self.told_bottoms.iter().next()
+            if let Some(bottom) = clash_bottom
                 && add_s_into(
                     &mut self.s,
                     self.maintain_s_inverse.then_some(&mut self.s_inverse),
@@ -3761,21 +3755,41 @@ impl ElClassifier {
             {
                 pending.push_back((source, bottom));
             }
-            if role_has_cr4 {
-                for &local_type in &new_local_types {
-                    self.fire_cr4_exact_local_filler(role, source, local_type, pending);
+            for &consequence in &cr4_heads {
+                if add_s_into(
+                    &mut self.s,
+                    self.maintain_s_inverse.then_some(&mut self.s_inverse),
+                    source,
+                    consequence,
+                ) {
+                    pending.push_back((source, consequence));
                 }
             }
-            if role_can_extend {
-                self.fire_local_existential_extensions(
-                    role,
-                    source,
-                    target,
-                    &new_local_types,
-                    false,
-                    pending,
-                );
+            if extend_types.is_empty() {
+                continue;
             }
+            let new_extend_types: SmallVec<[ConceptName; 8]> = {
+                let seen = self
+                    .contextual_cr4_seen_types
+                    .entry((role, source, target))
+                    .or_default();
+                extend_types
+                    .iter()
+                    .copied()
+                    .filter(|local_type| seen.insert(*local_type))
+                    .collect()
+            };
+            if new_extend_types.is_empty() {
+                continue;
+            }
+            self.fire_local_existential_extensions(
+                role,
+                source,
+                target,
+                &new_extend_types,
+                false,
+                pending,
+            );
         }
     }
 
@@ -4193,30 +4207,6 @@ impl ElClassifier {
             generation,
             pending,
         );
-    }
-
-    fn fire_cr4_exact_local_filler(
-        &mut self,
-        role: RoleName,
-        x: ConceptName,
-        local: ConceptName,
-        pending: &mut VecDeque<(ConceptName, ConceptName)>,
-    ) {
-        let n = self
-            .cr4_by_role_filler
-            .get(&(role, local))
-            .map_or(0, Vec::len);
-        for i in 0..n {
-            let consequence = self.cr4_by_role_filler[&(role, local)][i];
-            if add_s_into(
-                &mut self.s,
-                self.maintain_s_inverse.then_some(&mut self.s_inverse),
-                x,
-                consequence,
-            ) {
-                pending.push_back((x, consequence));
-            }
-        }
     }
 
     /// All edges beneath one functional role at one source denote the same

@@ -5,8 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
-description = "Hypertableau core for the SROIQ reasoner: WorkingAbox, GroundIndex, matching engine, expansion rules, blocking, backjump, proof DAG. Per PLAN §3 Phase 3 + §4 matching engine."
+keywords.workspace = true
+categories.workspace = true
+description = "Hypertableau core for the SROIQ reasoner: WorkingAbox, GroundIndex, matching engine, expansion rules, blocking, backjump, proof DAG, EL/RL/QL/Horn-SHIF fast paths, FBF incremental engine, WCOJ SPARQL 1.1, and Lean 4/LFSC certificate export."
 
 [dependencies]
 dashmap = { workspace = true }
@@ -19,9 +22,9 @@ rustc-hash = { workspace = true }
 slotmap = { workspace = true }
 smallvec = { workspace = true }
 spargebra = { workspace = true }
-sroiq-normalize = { path = "../sroiq-normalize" }
-sroiq-rbox = { path = "../sroiq-rbox" }
-sroiq-syntax = { path = "../sroiq-syntax" }
+sroiq-normalize = { version = "0.1.0", path = "../sroiq-normalize" }
+sroiq-rbox = { version = "0.1.0", path = "../sroiq-rbox" }
+sroiq-syntax = { version = "0.1.0", path = "../sroiq-syntax" }
 tracing = "0.1"
 
 [build-dependencies]

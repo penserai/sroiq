@@ -480,6 +480,94 @@ pub fn parse(text: &str) -> Result<Ontology, Vec<ParseError>> {
     }
 }
 
+/// Streaming wave-parallel OFN parser over any [`std::io::BufRead`] source.
+///
+/// Reads bounded waves of `W = threads.clamp(2, 8)` complete axiom batches
+/// (~4 MiB each, capping raw in-flight input text at ~32 MiB instead of holding
+/// a 500 MiB–multi-GiB file in one `String`), parses each wave in parallel via
+/// Rayon, merges deterministically in wave order (preserving document-local
+/// anonymous individual labels), drops the raw batch buffers, and repeats until EOF.
+pub fn parse_reader<R: std::io::BufRead>(reader: R) -> Result<Ontology, Vec<ParseError>> {
+    parse_reader_with_batch_bytes(reader, 4 * 1024 * 1024)
+}
+
+pub(crate) fn parse_reader_with_batch_bytes<R: std::io::BufRead>(
+    reader: R,
+    batch_bytes: usize,
+) -> Result<Ontology, Vec<ParseError>> {
+    let wave_size = rayon::current_num_threads().clamp(2, 8);
+    let mut stream = crate::ofn::OfnChunkStream::new(reader);
+    let prefixes_owned = stream.read_prelude()?;
+    let prefix_refs: sroiq_syntax::FxMap<&str, &str> = prefixes_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let mut master = Ontology::new();
+    let mut errors: Vec<ParseError> = Vec::new();
+    let mut wave: Vec<crate::ofn::OwnedOfnChunk> = Vec::with_capacity(wave_size);
+
+    loop {
+        wave.clear();
+        for _ in 0..wave_size {
+            match stream.next_batch(batch_bytes) {
+                Ok(Some(chunk)) => wave.push(chunk),
+                Ok(None) => break,
+                Err(e) => return Err(vec![e]),
+            }
+        }
+        if wave.is_empty() {
+            break;
+        }
+        let chunk_results: Vec<Result<Ontology, Vec<ParseError>>> = if wave.len() == 1 {
+            vec![
+                parse_chunk_body(&wave[0].text, &prefix_refs).map_err(|mut errs| {
+                    for error in &mut errs {
+                        if error.line > 0 {
+                            if error.line == 1 {
+                                error.col += wave[0].col.saturating_sub(1);
+                            }
+                            error.line += wave[0].line.saturating_sub(1);
+                        }
+                    }
+                    errs
+                }),
+            ]
+        } else {
+            wave.par_iter()
+                .map(|chunk| {
+                    parse_chunk_body(&chunk.text, &prefix_refs).map_err(|mut errs| {
+                        for error in &mut errs {
+                            if error.line > 0 {
+                                if error.line == 1 {
+                                    error.col += chunk.col.saturating_sub(1);
+                                }
+                                error.line += chunk.line.saturating_sub(1);
+                            }
+                        }
+                        errs
+                    })
+                })
+                .collect()
+        };
+
+        for result in chunk_results {
+            match result {
+                Ok(chunk_ont) => {
+                    merge_chunk_into_preserving_anonymous_labels(&mut master, chunk_ont);
+                }
+                Err(mut errs) => errors.append(&mut errs),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(master)
+    } else {
+        Err(errors)
+    }
+}
+
 #[cfg(test)]
 mod parallel_parse_tests {
     use super::parse as parallel_parse;
@@ -798,5 +886,44 @@ mod tests {
             panic!("head class atom expected")
         };
         assert_eq!(target.interner().resolve_concept(*c), Some("urn:ex:B"));
+    }
+
+    #[test]
+    fn streaming_wave_parallel_reader_matches_serial_across_tiny_chunks() {
+        let mut src = String::from(
+            "Prefix(:=<http://example.org/>)\n# leading comment\nOntology(<http://example.org/ont>\n",
+        );
+        for i in 0..400 {
+            src.push_str(&format!(
+                "  ClassAssertion(:C{i} _:shared_bnode) # comment with (parens)\n  SubClassOf(:C{i} :Root)\n  DataPropertyAssertion(:label :ind{i} \"quoted (paren) \\\"esc\\\" #{i}\"^^<http://www.w3.org/2001/XMLSchema#string>)\n"
+            ));
+        }
+        src.push_str(")\n");
+        let expected = crate::ofn::parse(&src).unwrap();
+        let tiny_reader = std::io::BufReader::with_capacity(17, std::io::Cursor::new(src.as_bytes()));
+        let streamed_serial = crate::ofn::parse_reader(tiny_reader).unwrap();
+        assert_eq!(streamed_serial.len(), expected.len());
+        assert_eq!(
+            streamed_serial.interner().concept_count(),
+            expected.interner().concept_count()
+        );
+        assert_eq!(
+            streamed_serial.interner().individual_count(),
+            expected.interner().individual_count()
+        );
+
+        // Force multiple waves with 2 KiB batches and tiny 19-byte BufReader refills.
+        let wave_reader =
+            std::io::BufReader::with_capacity(19, std::io::Cursor::new(src.as_bytes()));
+        let streamed_parallel = super::parse_reader_with_batch_bytes(wave_reader, 2048).unwrap();
+        assert_eq!(streamed_parallel.len(), expected.len());
+        assert_eq!(
+            streamed_parallel.interner().concept_count(),
+            expected.interner().concept_count()
+        );
+        assert_eq!(
+            streamed_parallel.interner().individual_count(),
+            expected.interner().individual_count()
+        );
     }
 }

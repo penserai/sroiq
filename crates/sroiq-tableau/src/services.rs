@@ -7858,6 +7858,7 @@ impl ReasonerSession {
 
         phase_started = std::time::Instant::now();
         let mut finite_batch_available = false;
+        let mut finite_batch_unsupported = false;
         if self.batched_countermodels
             && !skip_sat_prewarm
             && !unresolved.is_empty()
@@ -7881,8 +7882,12 @@ impl ReasonerSession {
                     tracing::debug!(target: "sroiq::query_progress",
                         stage = "batch_prewarm", covered);
                 }
-                Err(miss) => tracing::debug!(target: "sroiq::query_progress",
-                    stage = "batch_prewarm", ?miss),
+                Err(miss) => {
+                    finite_batch_unsupported =
+                        matches!(miss, crate::finite_model::CandidateMiss::Unsupported);
+                    tracing::debug!(target: "sroiq::query_progress",
+                        stage = "batch_prewarm", ?miss);
+                }
             }
         }
 
@@ -7893,7 +7898,16 @@ impl ReasonerSession {
         let batch_denials = if finite_batch_available || unresolved.is_empty() {
             FxSet::default()
         } else {
-            self.batch_tableau_instance_denials_for_realize(unresolved, &probe_order, &told, token)?
+            quotient_view
+                .as_ref()
+                .unwrap_or(self)
+                .batch_tableau_instance_denials_for_realize(
+                    unresolved,
+                    &probe_order,
+                    &told,
+                    finite_batch_unsupported,
+                    token,
+                )?
         };
         tracing::debug!(target: "sroiq::query_progress",
             stage = "realize_batch_finished",

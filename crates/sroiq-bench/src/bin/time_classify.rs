@@ -79,25 +79,39 @@ fn main() -> ExitCode {
 
     eprintln!("reading {}...", path.display());
     let read_start = Instant::now();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+    let file_len = match std::fs::metadata(&path) {
+        Ok(m) => m.len() as usize,
         Err(e) => {
             eprintln!("read failed: {e}");
             return ExitCode::FAILURE;
         }
     };
+    let mut head_buf = vec![0u8; 4096.min(file_len)];
+    {
+        use std::io::Read;
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("read failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = f.read_exact(&mut head_buf) {
+            eprintln!("read failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     eprintln!(
-        "read:     {:>10.2?} ({} bytes)",
+        "read:     {:>10.2?} ({} bytes, streaming)",
         read_start.elapsed(),
-        text.len()
+        file_len
     );
 
     let parse_start = Instant::now();
-    // Content-sniff the syntax so the harness can time the REAL corpora
-    // (GALEN/NCI ship as OWL/XML, not OFN). An `<?xml`/`<Ontology` prelude
-    // or an `.owl`/`.xml`/`.owx` extension routes through the OWL/XML
-    // parser; everything else stays on the OFN path.
-    let trimmed = text.trim_start();
+    // Content-sniff the first 4 KiB so the harness streams OWL/XML or OFN
+    // directly from disk via BufReader without holding a 550 MiB file in RAM.
+    let head = String::from_utf8_lossy(&head_buf);
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
     let content_is_ofn = trimmed.starts_with("Prefix(") || trimmed.starts_with("Ontology(");
     let looks_owlxml = !content_is_ofn
         && (path
@@ -107,19 +121,23 @@ fn main() -> ExitCode {
             .unwrap_or(false)
             || trimmed.starts_with("<?xml")
             || trimmed.starts_with("<Ontology"));
-    // Automatically use the work-stealing parallel OFN parser on large inputs
-    // (>= 5 MiB) unless `SROIQ_SERIAL_PARSE` is set, keeping small files on the
-    // zero-overhead sequential path.
     let use_parallel = std::env::var("SROIQ_SERIAL_PARSE").is_err()
-        && (std::env::var("SROIQ_PARALLEL_PARSE").is_ok() || text.len() >= 5 * 1024 * 1024);
+        && (std::env::var("SROIQ_PARALLEL_PARSE").is_ok() || file_len >= 5 * 1024 * 1024);
+    let reader = match std::fs::File::open(&path) {
+        Ok(f) => std::io::BufReader::with_capacity(256 * 1024, f),
+        Err(e) => {
+            eprintln!("open failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let parse_result = if looks_owlxml {
-        eprintln!("syntax:   OWL/XML (sniffed)");
-        sroiq_io::xml::parse_owlxml(&text).map_err(|e| vec![format!("{e:?}")])
+        eprintln!("syntax:   OWL/XML (streaming)");
+        sroiq_io::xml::parse_owlxml_reader(reader).map_err(|e| vec![format!("{e:?}")])
     } else if use_parallel {
-        sroiq_io::parallel::parse(&text)
+        sroiq_io::parallel::parse_reader(reader)
             .map_err(|errs| errs.iter().map(|e| format!("{e:?}")).collect())
     } else {
-        ofn::parse(&text).map_err(|errs| errs.iter().map(|e| format!("{e:?}")).collect())
+        ofn::parse_reader(reader).map_err(|errs| errs.iter().map(|e| format!("{e:?}")).collect())
     };
     let mut ontology = match parse_result {
         Ok(o) => o,

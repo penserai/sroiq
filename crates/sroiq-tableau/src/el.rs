@@ -379,6 +379,14 @@ pub struct ElProgram {
     /// The completion tracks those identities only inside the owning witness
     /// row; it never merges the named source classes globally.
     inverse_functional: Vec<RoleName>,
+    /// Exact interned-vocabulary concept definitions for fresh synthetic
+    /// concepts minted by [`normalize`] (nested compound expressions, n-ary
+    /// conjunction helpers, and range-conditioned existential fillers). Every
+    /// `ConceptName` appearing inside a recorded definition is strictly below
+    /// the source ontology's `interner().concept_count()`, so downstream passes
+    /// (such as SHIF union-proxy refinement) never emit axioms referencing
+    /// ephemeral un-interned IDs.
+    synthetic_defs: FxMap<ConceptName, Concept>,
 }
 
 impl ElProgram {
@@ -600,6 +608,34 @@ fn normalize(ontology: &Ontology) -> (ElProgram, u32) {
         prog.inverse_functional.sort_unstable();
         prog.inverse_functional.dedup();
 
+        fn concept_all_interned(c: &Concept, orig_count: u32) -> bool {
+            match c {
+                Concept::Named(n) => n.as_u32() < orig_count,
+                Concept::Top | Concept::Bottom | Concept::Nominal(_) | Concept::HasSelf(_) => true,
+                Concept::Not(inner)
+                | Concept::Exists(_, inner)
+                | Concept::Forall(_, inner)
+                | Concept::AtLeast(_, _, inner)
+                | Concept::AtMost(_, _, inner) => concept_all_interned(inner, orig_count),
+                Concept::And(parts) | Concept::Or(parts) => {
+                    parts.iter().all(|p| concept_all_interned(p, orig_count))
+                }
+                Concept::DataSomeValuesFrom(..)
+                | Concept::DataAllValuesFrom(..)
+                | Concept::DataHasValue(..)
+                | Concept::DataMinCardinality(..)
+                | Concept::DataMaxCardinality(..) => true,
+            }
+        }
+        let orig_count = ontology.interner().concept_count() as u32;
+        for (expr, &synth_name) in &names {
+            if concept_all_interned(expr, orig_count) {
+                prog.synthetic_defs.insert(synth_name, expr.clone());
+            }
+        }
+        prog.synthetic_defs
+            .retain(|_, expr| concept_all_interned(expr, orig_count));
+
         // SHIF range-forward via fresh-filler rewrite. For `A ⊑ ∃r.B`
         // with `range(r') ⊑ Rc` for `r'` a reflexive-transitive
         // super-role of `r`, the successor is `B ⊓ Rc`. Mint a fresh
@@ -653,8 +689,33 @@ fn normalize(ontology: &Ontology) -> (ElProgram, u32) {
                 } else {
                     let f = fresh();
                     prog.sub_atom_atom.push((f, b));
-                    for rc in rcs {
+                    for &rc in &rcs {
                         prog.sub_atom_atom.push((f, rc));
+                    }
+                    let mut parts: Vec<Concept> = Vec::with_capacity(1 + rcs.len());
+                    let mut all_interned = true;
+                    for &atom in std::iter::once(&b).chain(rcs.iter()) {
+                        let resolved = if atom.as_u32() < orig_count {
+                            Some(Concept::named(atom))
+                        } else {
+                            prog.synthetic_defs.get(&atom).cloned()
+                        };
+                        match resolved {
+                            Some(Concept::And(inner)) => parts.extend(inner),
+                            Some(other) => parts.push(other),
+                            None => {
+                                all_interned = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_interned && !parts.is_empty() {
+                        let def = if parts.len() == 1 {
+                            parts.pop().unwrap()
+                        } else {
+                            Concept::And(parts)
+                        };
+                        prog.synthetic_defs.insert(f, def);
                     }
                     new_exists.push((a, r, f));
                 }
@@ -759,6 +820,22 @@ fn normalize_subclass<F>(
         let a = name_or_fresh(&lhs_parts[0], prog, fresh, names);
         let b = name_or_fresh(&lhs_parts[1], prog, fresh, names);
         let helper = fresh();
+        let mut helper_parts = Vec::new();
+        for (part, atom) in [(&lhs_parts[0], a), (&lhs_parts[1], b)] {
+            if let Some(def) = prog.synthetic_defs.get(&atom).cloned() {
+                if let Concept::And(inner) = def {
+                    helper_parts.extend(inner);
+                } else {
+                    helper_parts.push(def);
+                }
+            } else if let Concept::And(inner) = part {
+                helper_parts.extend(inner.iter().cloned());
+            } else {
+                helper_parts.push(part.clone());
+            }
+        }
+        prog.synthetic_defs
+            .insert(helper, Concept::And(helper_parts));
         prog.sub_pair_atom.push((a, b, helper));
         // helper ⊑ A and helper ⊑ B (definitional equivalence).
         prog.sub_atom_atom.push((helper, a));
@@ -3070,7 +3147,12 @@ impl ElClassifier {
         if skip_functional.is_none()
             && !self.contextual_enabled_for(source)
             && !self.func_supers.contains_key(&role)
-            && self.inverse_of.is_empty()
+            && (target != source
+                || (!self.reflexive.contains(&role) && !self.individual_nodes.contains(&source)))
+            && (self.inverse_functional_identities.is_empty()
+                || !self
+                    .inverse_functional_identities
+                    .contains_key(&(role, source, target)))
             && self
                 .s
                 .get(target.as_u32() as usize)
@@ -3125,13 +3207,20 @@ impl ElClassifier {
         pending: &mut VecDeque<(ConceptName, ConceptName)>,
     ) {
         let target_is_cr2_closed = pending.is_empty();
-        let can_skip_redundant_filler = target_is_cr2_closed
-            && !self.func_supers.contains_key(&role)
-            && self.inverse_of.is_empty();
+        let can_skip_redundant_filler =
+            target_is_cr2_closed && !self.func_supers.contains_key(&role);
         let target_row = self.s.get(target.as_u32() as usize);
         let mut groups: FxMap<SmallVec<[ConceptName; 4]>, SmallVec<[ConceptName; 4]>> =
             FxMap::default();
         for &source in sources {
+            let source_must_keep_empty = self.contextual_enabled_for(source)
+                || (target == source
+                    && (self.reflexive.contains(&role)
+                        || self.individual_nodes.contains(&source)))
+                || (!self.inverse_functional_identities.is_empty()
+                    && self
+                        .inverse_functional_identities
+                        .contains_key(&(role, source, target)));
             let mut fillers: SmallVec<[ConceptName; 4]> = self
                 .local_fillers_by_edge
                 .get(&(role, source, target))
@@ -3139,14 +3228,11 @@ impl ElClassifier {
                 .flat_map(|fillers| fillers.iter().copied())
                 .filter(|f| {
                     !(can_skip_redundant_filler
-                        && !self.contextual_enabled_for(source)
+                        && !source_must_keep_empty
                         && target_row.is_some_and(|row| row.contains(f)))
                 })
                 .collect();
-            if fillers.is_empty()
-                && can_skip_redundant_filler
-                && !self.contextual_enabled_for(source)
-            {
+            if fillers.is_empty() && can_skip_redundant_filler && !source_must_keep_empty {
                 continue;
             }
             fillers.sort_unstable();
@@ -5279,20 +5365,56 @@ fn explicitly_closed_atomic_s_map(
     }
 
     // The asserted relation is closed iff every row S(x) contains S(a) for
-    // every a ∈ S(x). Clone only the small row of handles: borrowing `s[x]`
-    // while looking up arbitrary `s[a]` would otherwise conflict, and the copy
-    // is still linear in the retained relation rather than its path count.
-    for raw in 0..concept_count {
-        if raw & 0x3ff == 0 && cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled) {
+    // every a ∈ S(x). Parallelize across rows for large taxonomies so
+    // million-edge pre-classified exports verify in milliseconds.
+    if concept_count >= 512 {
+        use std::sync::atomic::AtomicBool;
+        let cancelled = AtomicBool::new(false);
+        let unclosed = AtomicBool::new(false);
+        (0..concept_count).into_par_iter().for_each(|raw| {
+            if unclosed.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            if raw & 0x3ff == 0
+                && cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled)
+            {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
+            }
+            let row = &s[raw];
+            for &middle in row {
+                let mid = middle.as_u32() as usize;
+                if mid == raw {
+                    continue;
+                }
+                if !s[mid].iter().all(|sup| row.contains(sup)) {
+                    unclosed.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+        if cancelled.load(Ordering::Relaxed) {
             return Err(crate::cancel::Cancelled);
         }
-        let row: Vec<ConceptName> = s[raw].iter().copied().collect();
-        for middle in row {
-            if !s[middle.as_u32() as usize]
-                .iter()
-                .all(|sup| s[raw].contains(sup))
+        if unclosed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+    } else {
+        for raw in 0..concept_count {
+            if raw & 0x3ff == 0
+                && cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled)
             {
-                return Ok(None);
+                return Err(crate::cancel::Cancelled);
+            }
+            let row = &s[raw];
+            for &middle in row {
+                let mid = middle.as_u32() as usize;
+                if mid == raw {
+                    continue;
+                }
+                if !s[mid].iter().all(|sup| row.contains(sup)) {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -5603,6 +5725,116 @@ pub(crate) type SaturationEdges = (
     Vec<(RoleName, ConceptName, ConceptName)>,
 );
 
+/// Reusable saturated EL/SHIF projection snapshot holding both the completed
+/// classifier state (for in-place local union-case closures without re-running
+/// full saturation) and the exact interned-vocabulary definitions of synthetic
+/// concepts minted by [`normalize`].
+pub(crate) struct SaturatedProjection {
+    cls: ElClassifier,
+    pub synthetic_defs: FxMap<ConceptName, Concept>,
+    pub concept_count: usize,
+}
+
+impl SaturatedProjection {
+    pub(crate) fn saturate_with_cancel(
+        ontology: &Ontology,
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Option<Self> {
+        let expanded = expand_long_chains(ontology);
+        let (prog, _next_fresh) = normalize(&expanded);
+        let synthetic_defs = prog.synthetic_defs.clone();
+        let bottoms: FxSet<ConceptName> = prog.bottoms.iter().copied().collect();
+        let mut cls = ElClassifier::new(&prog).without_s_inverse();
+        for &bottom in &bottoms {
+            cls.unsat.insert(bottom);
+        }
+        if cls.saturate_with_cancel(&[], cancel).is_err() {
+            return None;
+        }
+        let concept_count = ontology.interner().concept_count();
+        if cls.s.len() < concept_count {
+            cls.s
+                .resize_with(concept_count, || SubsumerSet::with_universe(concept_count));
+        }
+        for raw in 0..concept_count {
+            let source = ConceptName::from_raw(raw as u32);
+            cls.s[raw].insert(source);
+        }
+        Some(Self {
+            cls,
+            synthetic_defs,
+            concept_count,
+        })
+    }
+
+    pub(crate) fn supers_fx(&self) -> Vec<FxSet<ConceptName>> {
+        self.cls.s.iter().map(|row| row.iter().collect()).collect()
+    }
+
+    pub(crate) fn unsat(&self) -> &FxSet<ConceptName> {
+        &self.cls.unsat
+    }
+
+    pub(crate) fn edges(&self) -> Vec<(RoleName, ConceptName, ConceptName)> {
+        self.cls
+            .r
+            .iter()
+            .flat_map(|(&(role, source), targets)| {
+                targets
+                    .iter()
+                    .copied()
+                    .map(move |target| (role, source, target))
+            })
+            .collect()
+    }
+
+    pub(crate) fn classify_local_union_cases_with_cancel(
+        &mut self,
+        cases: &[(ConceptName, Vec<ConceptName>)],
+        cancel: Option<&crate::cancel::CancellationToken>,
+    ) -> Option<Vec<LocalUnionCaseClosure>> {
+        let mut closures = Vec::with_capacity(cases.len());
+        let mut single_cache: FxMap<(ConceptName, ConceptName), Option<FxSet<ConceptName>>> =
+            FxMap::default();
+        for (index, (candidate, branches)) in cases.iter().enumerate() {
+            if index & 0xff == 0
+                && cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled)
+            {
+                return None;
+            }
+            let mut compatible_branches = Vec::new();
+            let mut common_types: Option<FxSet<ConceptName>> = None;
+            for &branch in branches {
+                let entry = single_cache.entry((*candidate, branch)).or_insert_with(|| {
+                    let (types, _, _) = self.cls.local_filler_closure_many(*candidate, &[branch]);
+                    if types
+                        .iter()
+                        .any(|local_type| self.cls.unsat.contains(local_type))
+                    {
+                        None
+                    } else {
+                        Some(types.into_iter().collect())
+                    }
+                });
+                let Some(types) = entry.as_ref() else {
+                    continue;
+                };
+                compatible_branches.push(branch);
+                if let Some(common) = &mut common_types {
+                    common.retain(|local_type| types.contains(local_type));
+                } else {
+                    common_types = Some(types.clone());
+                }
+            }
+            closures.push(LocalUnionCaseClosure {
+                compatible_branches,
+                common_types: common_types.unwrap_or_default(),
+            });
+        }
+        Some(closures)
+    }
+}
+
 pub(crate) fn classify_s_edges_with_cancel(
     ontology: &Ontology,
     cancel: Option<&crate::cancel::CancellationToken>,
@@ -5643,56 +5875,6 @@ pub(crate) fn classify_s_edges_with_cancel(
 pub(crate) struct LocalUnionCaseClosure {
     pub compatible_branches: Vec<ConceptName>,
     pub common_types: FxSet<ConceptName>,
-}
-
-/// Close finite-union candidate/branch conjunctions against one shared
-/// saturated program. The result retains only each case's compatible branches
-/// and their common local types, keeping memory proportional to the number of
-/// cases rather than to every candidate/branch closure.
-pub(crate) fn classify_local_union_cases_with_cancel(
-    ontology: &Ontology,
-    cases: &[(ConceptName, Vec<ConceptName>)],
-    cancel: Option<&crate::cancel::CancellationToken>,
-) -> Option<Vec<LocalUnionCaseClosure>> {
-    let expanded = expand_long_chains(ontology);
-    let (prog, _next_fresh) = normalize(&expanded);
-    let bottoms: FxSet<ConceptName> = prog.bottoms.iter().copied().collect();
-    let mut cls = ElClassifier::new(&prog).without_s_inverse();
-    for &bottom in &bottoms {
-        cls.unsat.insert(bottom);
-    }
-    if cls.saturate_with_cancel(&[], cancel).is_err() {
-        return None;
-    }
-    let mut closures = Vec::with_capacity(cases.len());
-    for (index, (candidate, branches)) in cases.iter().enumerate() {
-        if index & 0xff == 0 && cancel.is_some_and(crate::cancel::CancellationToken::is_cancelled) {
-            return None;
-        }
-        let mut compatible_branches = Vec::new();
-        let mut common_types: Option<FxSet<ConceptName>> = None;
-        for &branch in branches {
-            let (types, _, _) = cls.local_filler_closure_many(*candidate, &[branch]);
-            if types
-                .iter()
-                .any(|local_type| cls.unsat.contains(local_type))
-            {
-                continue;
-            }
-            compatible_branches.push(branch);
-            let types: FxSet<ConceptName> = types.into_iter().collect();
-            if let Some(common) = &mut common_types {
-                common.retain(|local_type| types.contains(local_type));
-            } else {
-                common_types = Some(types);
-            }
-        }
-        closures.push(LocalUnionCaseClosure {
-            compatible_branches,
-            common_types: common_types.unwrap_or_default(),
-        });
-    }
-    Some(closures)
 }
 
 type ContextualSaturation = (
@@ -6080,27 +6262,69 @@ fn build_hierarchy_for_public_slots<R: SubsumerRow + Sync>(
             .copied()
             .unwrap_or(std::slice::from_ref(&rep_sub));
         let mut local_edges = Vec::new();
-        for (i, &rep_sup) in candidates.iter().enumerate() {
-            let mut has_intermediate = false;
-            for (j, &rep_e) in candidates.iter().enumerate() {
-                if i == j {
+        // When `candidates` is large (e.g. a bottom-like hub concept subsumed by
+        // 100k+ classes in a transitive taxonomy), scanning all `|candidates|²`
+        // pairs is quadratic (`123k² = 15B` lookups). Instead mark every strict
+        // super-representative reachable from any `rep_e ∈ candidates` in
+        // `O(∑_{e ∈ candidates} |S(e)|)` time with a compact bitset. Because `S`
+        // is transitively closed and `candidates` contains canonical strict
+        // super-representatives of `rep_sub`, `rep_sup ∈ candidates` has an
+        // intermediate `rep_e ∈ candidates \ {rep_sup}` iff `rep_sup` is marked.
+        if candidates.len() > 64 {
+            let mut non_direct = vec![0u64; public.len().div_ceil(64)];
+            for &rep_e in &candidates {
+                let Some(e_sup) = s.get(rep_e.as_u32() as usize) else {
                     continue;
-                }
-                if s.get(rep_e.as_u32() as usize)
-                    .is_some_and(|row| row.contains_subsumer(&rep_sup))
-                {
-                    has_intermediate = true;
-                    break;
+                };
+                for sup in e_sup.subsumers() {
+                    let sup_raw = sup.as_u32() as usize;
+                    if sup_raw >= public.len() || !public[sup_raw] || is_unsat_slot[sup_raw] {
+                        continue;
+                    }
+                    let rep_sup = representative[sup_raw];
+                    if rep_sup != rep_e {
+                        let idx = rep_sup.as_u32() as usize;
+                        non_direct[idx >> 6] |= 1u64 << (idx & 63);
+                    }
                 }
             }
-            if !has_intermediate {
-                let sup_members: &[ConceptName] = rep_members
-                    .get(&rep_sup)
-                    .copied()
-                    .unwrap_or(std::slice::from_ref(&rep_sup));
-                for &m_sub in sub_members {
-                    for &m_sup in sup_members {
-                        local_edges.push((m_sub, m_sup));
+            for &rep_sup in &candidates {
+                let idx = rep_sup.as_u32() as usize;
+                if (non_direct[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                    let sup_members: &[ConceptName] = rep_members
+                        .get(&rep_sup)
+                        .copied()
+                        .unwrap_or(std::slice::from_ref(&rep_sup));
+                    for &m_sub in sub_members {
+                        for &m_sup in sup_members {
+                            local_edges.push((m_sub, m_sup));
+                        }
+                    }
+                }
+            }
+        } else {
+            for (i, &rep_sup) in candidates.iter().enumerate() {
+                let mut has_intermediate = false;
+                for (j, &rep_e) in candidates.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    if s.get(rep_e.as_u32() as usize)
+                        .is_some_and(|row| row.contains_subsumer(&rep_sup))
+                    {
+                        has_intermediate = true;
+                        break;
+                    }
+                }
+                if !has_intermediate {
+                    let sup_members: &[ConceptName] = rep_members
+                        .get(&rep_sup)
+                        .copied()
+                        .unwrap_or(std::slice::from_ref(&rep_sup));
+                    for &m_sub in sub_members {
+                        for &m_sup in sup_members {
+                            local_edges.push((m_sub, m_sup));
+                        }
                     }
                 }
             }
@@ -10317,5 +10541,40 @@ mod private_cascade_regressions {
         ))
         .unwrap();
         assert!(sat.classify_now().direct_subsumptions.contains(&(c1, dom)));
+    }
+
+    #[test]
+    fn large_hub_bitset_hasse_reduction_matches_exact_direct_edges() {
+        // Build an explicitly closed 100-node DAG with a bottom hub subsumed
+        // by all 99 nodes (triggers the `candidates.len() > 64` linear-bitset
+        // Hasse reduction path, as on `ore_ont_3524.owl`).
+        let mut o = Ontology::new();
+        let hub = o.interner_mut().intern_concept("Hub");
+        let mut mids = Vec::new();
+        let mut tops = Vec::new();
+        for i in 0..80 {
+            mids.push(o.interner_mut().intern_concept(&format!("Mid{i}")));
+        }
+        for i in 0..20 {
+            tops.push(o.interner_mut().intern_concept(&format!("Top{i}")));
+        }
+        for (i, &m) in mids.iter().enumerate() {
+            let t = tops[i % tops.len()];
+            o.add_axiom(Axiom::SubClassOf(Concept::named(m), Concept::named(t)));
+            o.add_axiom(Axiom::SubClassOf(Concept::named(hub), Concept::named(m)));
+            // Also include transitive shortcut hub <= t (explicitly closed!).
+            o.add_axiom(Axiom::SubClassOf(Concept::named(hub), Concept::named(t)));
+        }
+        let h = classify(&o);
+        // Direct parents of `hub` must be ONLY the 80 `Mid`s, never the 20 `Top`s.
+        for &m in &mids {
+            assert!(h.direct_subsumptions.contains(&(hub, m)));
+        }
+        for &t in &tops {
+            assert!(
+                !h.direct_subsumptions.contains(&(hub, t)),
+                "transitive shortcut {t:?} must be pruned from direct edges of hub"
+            );
+        }
     }
 }

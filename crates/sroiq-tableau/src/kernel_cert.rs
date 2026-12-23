@@ -30,8 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use sroiq_syntax::datatype::{
-    CompiledPatternDfa, DataRange, Datatype, Facet, Literal, compile_xsd_pattern_dfa,
-    parse_ieee_order_rank, parse_zoned_datetime_nanos,
+    Base64BinaryChecker, CompiledPatternDfa, DataRange, Datatype, Facet, HexBinaryChecker, Literal,
+    compile_xsd_pattern_dfa, parse_datetime_nanos_with_tz, parse_ieee_order_rank,
+    parse_zoned_datetime_nanos,
 };
 use sroiq_syntax::{
     Axiom, AxiomId, Concept, ConceptName, DataPropertyName, FxMap, FxSet, IndividualName, Interner,
@@ -48,9 +49,13 @@ const MAX_WITNESS_NODES: usize = 24;
 /// `List.Nodup` witness-list encoding with O(1) proof size for arbitrary `k`.
 const MAX_PAIRWISE_CARDINALITY: u32 = 6;
 /// Maximum DFA states for compiled `xsd:string` `Facet::Pattern` kernel replay.
-const MAX_PATTERN_DFA_STATES: usize = 24;
-/// Maximum reachable product-DFA states for disjoint-regex invariant proofs.
-const MAX_PATTERN_PRODUCT_STATES: usize = 64;
+const MAX_PATTERN_DFA_STATES: usize = 48;
+/// Maximum reachable product-DFA states for disjoint/bounded-length regex proofs.
+const MAX_PATTERN_PRODUCT_STATES: usize = 128;
+/// Maximum `maxLength` bound for cyclic multi-pattern + length DP kernel replay.
+const MAX_PATTERN_LEN_DP: usize = 48;
+/// 14 hours in nanoseconds (W3C XSD 1.1 Part 2 §3.3.7.4 timezone uncertainty).
+const XSD_TZ_UNCERTAINTY_NANOS: i128 = 50_400_000_000_000;
 
 /// Sanitize an IRI fragment into a deterministic Lean 4 identifier.
 fn sanitize_ident(prefix: &str, raw: &str, id: u32) -> String {
@@ -105,24 +110,36 @@ enum DataSort {
     String,
     /// Zoned `xsd:dateTime` / `xsd:dateTimeStamp` (exact UTC epoch nanoseconds as `Int`, `omega`).
     DateTime,
+    /// Mixed or unzoned `xsd:dateTime` (partial-order `(timeline_nanos, has_tz) : Int × Bool`
+    /// with W3C XSD 1.1 §3.3.7.4 `±14h` bounds, discharged by `cases` + `omega`).
+    DateTimePartial,
     /// IEEE 754 `xsd:float` (gap-free order-preserving integer rank as `Int`, `omega`).
     Float,
     /// IEEE 754 `xsd:double` (gap-free order-preserving integer rank as `Int`, `omega`).
     Double,
+    /// `xsd:hexBinary` (canonical byte sequence as `List Nat`, length via `omega`, `OneOf`/eq via `decide`).
+    HexBinary,
+    /// `xsd:base64Binary` (canonical byte sequence as `List Nat`, length via `omega`, `OneOf`/eq via `decide`).
+    Base64Binary,
 }
 
 impl DataSort {
     fn lean_type(self) -> &'static str {
         match self {
             Self::Int | Self::DateTime | Self::Float | Self::Double => "Int",
+            Self::DateTimePartial => "(Int × Bool)",
             Self::Decimal => "Rat",
             Self::Bool => "Bool",
             Self::String => "String",
+            Self::HexBinary | Self::Base64Binary => "(List Nat)",
         }
     }
 
     fn is_int_backed(self) -> bool {
-        matches!(self, Self::Int | Self::DateTime | Self::Float | Self::Double)
+        matches!(
+            self,
+            Self::Int | Self::DateTime | Self::Float | Self::Double
+        )
     }
 }
 
@@ -337,6 +354,42 @@ fn parse_datetime_literal(lit: &Literal) -> Option<i128> {
     parse_zoned_datetime_nanos(&lit.lexical)
 }
 
+fn parse_datetime_partial_literal(lit: &Literal) -> Option<(i128, bool)> {
+    if !matches!(lit.datatype, Datatype::DateTime | Datatype::DateTimeStamp) || lit.lang.is_some() {
+        return None;
+    }
+    let (nanos, has_tz) = parse_datetime_nanos_with_tz(&lit.lexical)?;
+    if lit.datatype == Datatype::DateTimeStamp && !has_tz {
+        return None;
+    }
+    // Guard ±14h arithmetic against i128 overflow.
+    nanos.checked_add(XSD_TZ_UNCERTAINTY_NANOS)?;
+    nanos.checked_sub(XSD_TZ_UNCERTAINTY_NANOS)?;
+    Some((nanos, has_tz))
+}
+
+fn parse_binary_literal(lit: &Literal, expected: DataSort) -> Option<Vec<u8>> {
+    if lit.lang.is_some() {
+        return None;
+    }
+    match (expected, &lit.datatype) {
+        (DataSort::HexBinary, Datatype::HexBinary) => HexBinaryChecker::value_decode(&lit.lexical),
+        (DataSort::Base64Binary, Datatype::Base64Binary) => {
+            Base64BinaryChecker::value_decode(&lit.lexical)
+        }
+        _ => None,
+    }
+}
+
+fn render_bytes_lit(bytes: &[u8]) -> String {
+    let elems: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+    format!("([{}] : List Nat)", elems.join(", "))
+}
+
+fn render_datetime_partial_lit(nanos: i128, has_tz: bool) -> String {
+    format!("(({nanos} : Int), {})", render_bool_lit(has_tz))
+}
+
 fn parse_ieee_literal(lit: &Literal, expected: &Datatype) -> Option<i128> {
     if lit.datatype != *expected || lit.lang.is_some() {
         return None;
@@ -358,11 +411,17 @@ fn parse_literal_for_sort(lit: &Literal, sort: DataSort) -> Option<DataVal> {
     match sort {
         DataSort::Int => parse_int_literal(lit).map(DataVal::IntLit),
         DataSort::DateTime => parse_datetime_literal(lit).map(DataVal::IntLit),
+        DataSort::DateTimePartial => {
+            parse_datetime_partial_literal(lit).map(|(n, tz)| DataVal::DateTimePartialLit(n, tz))
+        }
         DataSort::Float => parse_ieee_literal(lit, &Datatype::Float).map(DataVal::IntLit),
         DataSort::Double => parse_ieee_literal(lit, &Datatype::Double).map(DataVal::IntLit),
         DataSort::Decimal => parse_decimal_rat(lit).map(DataVal::RatLit),
         DataSort::Bool => parse_bool_literal(lit).map(DataVal::BoolLit),
         DataSort::String => parse_string_literal(lit).map(DataVal::StringLit),
+        DataSort::HexBinary | DataSort::Base64Binary => {
+            parse_binary_literal(lit, sort).map(DataVal::BytesLit)
+        }
     }
 }
 
@@ -396,6 +455,8 @@ fn datatype_sort(dt: &Datatype) -> Option<DataSort> {
             Datatype::DateTime | Datatype::DateTimeStamp => Some(DataSort::DateTime),
             Datatype::Float => Some(DataSort::Float),
             Datatype::Double => Some(DataSort::Double),
+            Datatype::HexBinary => Some(DataSort::HexBinary),
+            Datatype::Base64Binary => Some(DataSort::Base64Binary),
             _ => None,
         }
     }
@@ -407,11 +468,21 @@ fn unify_data_sort(a: DataSort, b: DataSort) -> Option<DataSort> {
         (DataSort::Int, DataSort::Decimal) | (DataSort::Decimal, DataSort::Int) => {
             Some(DataSort::Decimal)
         }
+        (DataSort::DateTime, DataSort::DateTimePartial)
+        | (DataSort::DateTimePartial, DataSort::DateTime) => Some(DataSort::DateTimePartial),
         _ => None,
     }
 }
 
 fn infer_literal_sort(lit: &Literal) -> Option<DataSort> {
+    if matches!(lit.datatype, Datatype::DateTime | Datatype::DateTimeStamp) {
+        let (_, has_tz) = parse_datetime_partial_literal(lit)?;
+        return Some(if has_tz {
+            DataSort::DateTime
+        } else {
+            DataSort::DateTimePartial
+        });
+    }
     let sort = datatype_sort(&lit.datatype)?;
     parse_literal_for_sort(lit, sort)?;
     Some(sort)
@@ -429,7 +500,7 @@ fn infer_datarange_sort(
         DataRange::Restriction { base, facets } => {
             let base_sort = datatype_sort(base)?;
             match base_sort {
-                DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double => {
+                DataSort::Int | DataSort::Float | DataSort::Double => {
                     for (f, lit) in facets {
                         if !matches!(
                             f,
@@ -443,6 +514,29 @@ fn infer_datarange_sort(
                         parse_ordered_int_for_sort(lit, base_sort)?;
                     }
                     Some(Some(base_sort))
+                }
+                DataSort::DateTime | DataSort::DateTimePartial => {
+                    let mut saw_unzoned = false;
+                    for (f, lit) in facets {
+                        if !matches!(
+                            f,
+                            Facet::MinInclusive
+                                | Facet::MinExclusive
+                                | Facet::MaxInclusive
+                                | Facet::MaxExclusive
+                        ) {
+                            return None;
+                        }
+                        let (_, has_tz) = parse_datetime_partial_literal(lit)?;
+                        if !has_tz {
+                            saw_unzoned = true;
+                        }
+                    }
+                    Some(Some(if saw_unzoned {
+                        DataSort::DateTimePartial
+                    } else {
+                        DataSort::DateTime
+                    }))
                 }
                 DataSort::Decimal => {
                     for (f, lit) in facets {
@@ -482,6 +576,17 @@ fn infer_datarange_sort(
                         }
                     }
                     Some(Some(DataSort::String))
+                }
+                DataSort::HexBinary | DataSort::Base64Binary => {
+                    for (f, lit) in facets {
+                        match f {
+                            Facet::MinLength | Facet::MaxLength | Facet::Length => {
+                                parse_length_facet_literal(lit)?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Some(Some(base_sort))
                 }
             }
         }
@@ -700,11 +805,18 @@ fn render_datarange_prop(
                 matches!(dt, Datatype::DateTime | Datatype::DateTimeStamp)
                     .then(|| "True".to_owned())
             }
+            DataSort::DateTimePartial => match dt {
+                Datatype::DateTime => Some("True".to_owned()),
+                Datatype::DateTimeStamp => Some(format!("(({v}).2 = true)")),
+                _ => None,
+            },
             DataSort::Float => (*dt == Datatype::Float).then(|| "True".to_owned()),
             DataSort::Double => (*dt == Datatype::Double).then(|| "True".to_owned()),
             DataSort::Decimal => (*dt == Datatype::Decimal).then(|| "True".to_owned()),
             DataSort::Bool => (*dt == Datatype::Boolean).then(|| "True".to_owned()),
             DataSort::String => (*dt == Datatype::String).then(|| "True".to_owned()),
+            DataSort::HexBinary => (*dt == Datatype::HexBinary).then(|| "True".to_owned()),
+            DataSort::Base64Binary => (*dt == Datatype::Base64Binary).then(|| "True".to_owned()),
         },
         DataRange::Restriction { base, facets } => match sort {
             DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double => {
@@ -725,6 +837,44 @@ fn render_datarange_prop(
                         Facet::MinExclusive => parts.push(format!("({lit_s} < {v})")),
                         Facet::MaxInclusive => parts.push(format!("({v} ≤ {lit_s})")),
                         Facet::MaxExclusive => parts.push(format!("({v} < {lit_s})")),
+                        _ => return None,
+                    }
+                }
+                if parts.is_empty() {
+                    Some("True".to_owned())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("({})", parts.join(" ∧ ")))
+                }
+            }
+            DataSort::DateTimePartial => {
+                if !matches!(base, Datatype::DateTime | Datatype::DateTimeStamp) {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                if *base == Datatype::DateTimeStamp {
+                    parts.push(format!("(({v}).2 = true)"));
+                }
+                for (facet, lit) in facets {
+                    let (b, tz_b) = parse_datetime_partial_literal(lit)?;
+                    let b_s = render_int_lit(b);
+                    let tz_s = render_bool_lit(tz_b);
+                    let b_plus = render_int_lit(b + XSD_TZ_UNCERTAINTY_NANOS);
+                    let b_minus = render_int_lit(b - XSD_TZ_UNCERTAINTY_NANOS);
+                    match facet {
+                        Facet::MinInclusive => parts.push(format!(
+                            "(if ({v}).2 = {tz_s} then {b_s} ≤ ({v}).1 else {b_plus} < ({v}).1)"
+                        )),
+                        Facet::MinExclusive => parts.push(format!(
+                            "(if ({v}).2 = {tz_s} then {b_s} < ({v}).1 else {b_plus} < ({v}).1)"
+                        )),
+                        Facet::MaxInclusive => parts.push(format!(
+                            "(if ({v}).2 = {tz_s} then ({v}).1 ≤ {b_s} else ({v}).1 < {b_minus})"
+                        )),
+                        Facet::MaxExclusive => parts.push(format!(
+                            "(if ({v}).2 = {tz_s} then ({v}).1 < {b_s} else ({v}).1 < {b_minus})"
+                        )),
                         _ => return None,
                     }
                 }
@@ -789,6 +939,36 @@ fn render_datarange_prop(
                         Facet::Pattern => {
                             let id = patterns.get_id(&lit.lexical)?;
                             parts.push(format!("(dfa_{id}_match {v} = true)"));
+                        }
+                        _ => return None,
+                    }
+                }
+                if parts.is_empty() {
+                    Some("True".to_owned())
+                } else if parts.len() == 1 {
+                    Some(parts.remove(0))
+                } else {
+                    Some(format!("({})", parts.join(" ∧ ")))
+                }
+            }
+            DataSort::HexBinary | DataSort::Base64Binary => {
+                if datatype_sort(base) != Some(sort) {
+                    return None;
+                }
+                let mut parts = Vec::new();
+                for (facet, lit) in facets {
+                    match facet {
+                        Facet::MinLength => {
+                            let len = parse_length_facet_literal(lit)?;
+                            parts.push(format!("(({len} : Nat) ≤ ({v}).length)"));
+                        }
+                        Facet::MaxLength => {
+                            let len = parse_length_facet_literal(lit)?;
+                            parts.push(format!("(({v}).length ≤ ({len} : Nat))"));
+                        }
+                        Facet::Length => {
+                            let len = parse_length_facet_literal(lit)?;
+                            parts.push(format!("(({v}).length = ({len} : Nat))"));
                         }
                         _ => return None,
                     }
@@ -868,11 +1048,22 @@ fn eval_datarange(
             (DataSort::DateTime, DataVal::IntLit(_)) => {
                 matches!(dt, Datatype::DateTime | Datatype::DateTimeStamp).then_some(true)
             }
+            (DataSort::DateTimePartial, DataVal::DateTimePartialLit(_, has_tz)) => match dt {
+                Datatype::DateTime => Some(true),
+                Datatype::DateTimeStamp => Some(*has_tz),
+                _ => None,
+            },
             (DataSort::Float, DataVal::IntLit(_)) => (*dt == Datatype::Float).then_some(true),
             (DataSort::Double, DataVal::IntLit(_)) => (*dt == Datatype::Double).then_some(true),
             (DataSort::Decimal, DataVal::RatLit(_)) => (*dt == Datatype::Decimal).then_some(true),
             (DataSort::Bool, DataVal::BoolLit(_)) => (*dt == Datatype::Boolean).then_some(true),
             (DataSort::String, DataVal::StringLit(_)) => (*dt == Datatype::String).then_some(true),
+            (DataSort::HexBinary, DataVal::BytesLit(_)) => {
+                (*dt == Datatype::HexBinary).then_some(true)
+            }
+            (DataSort::Base64Binary, DataVal::BytesLit(_)) => {
+                (*dt == Datatype::Base64Binary).then_some(true)
+            }
             _ => None,
         },
         DataRange::Restriction { base, facets } => match (sort, val) {
@@ -896,6 +1087,40 @@ fn eval_datarange(
                         Facet::MaxInclusive => *n <= b,
                         Facet::MaxExclusive => *n < b,
                         _ => return None,
+                    };
+                    if !ok {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            (DataSort::DateTimePartial, DataVal::DateTimePartialLit(n, has_tz)) => {
+                if !matches!(base, Datatype::DateTime | Datatype::DateTimeStamp) {
+                    return None;
+                }
+                if *base == Datatype::DateTimeStamp && !*has_tz {
+                    return Some(false);
+                }
+                for (facet, lit) in facets {
+                    let (b, tz_b) = parse_datetime_partial_literal(lit)?;
+                    let ok = if *has_tz == tz_b {
+                        match facet {
+                            Facet::MinInclusive => *n >= b,
+                            Facet::MinExclusive => *n > b,
+                            Facet::MaxInclusive => *n <= b,
+                            Facet::MaxExclusive => *n < b,
+                            _ => return None,
+                        }
+                    } else {
+                        match facet {
+                            Facet::MinInclusive | Facet::MinExclusive => {
+                                *n > b + XSD_TZ_UNCERTAINTY_NANOS
+                            }
+                            Facet::MaxInclusive | Facet::MaxExclusive => {
+                                *n < b - XSD_TZ_UNCERTAINTY_NANOS
+                            }
+                            _ => return None,
+                        }
                     };
                     if !ok {
                         return Some(false);
@@ -939,6 +1164,24 @@ fn eval_datarange(
                             let id = patterns.get_id(&lit.lexical)?;
                             patterns.dfa(id)?.is_match(s)
                         }
+                        _ => return None,
+                    };
+                    if !ok {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            (DataSort::HexBinary | DataSort::Base64Binary, DataVal::BytesLit(bs)) => {
+                if datatype_sort(base) != Some(sort) {
+                    return None;
+                }
+                let blen = bs.len();
+                for (facet, lit) in facets {
+                    let ok = match facet {
+                        Facet::MinLength => blen >= parse_length_facet_literal(lit)?,
+                        Facet::MaxLength => blen <= parse_length_facet_literal(lit)?,
+                        Facet::Length => blen == parse_length_facet_literal(lit)?,
                         _ => return None,
                     };
                     if !ok {
@@ -1256,21 +1499,28 @@ fn emit_pattern_dfa_defs(patterns: &PatternRegistry, out: &mut String) {
     }
 }
 
-type StringPatternAndLengthBounds = (Vec<(usize, String)>, Vec<(usize, String)>);
+type StringPatternAndLengthBounds = (
+    Vec<(usize, String)>,
+    Vec<(usize, String)>,
+    Vec<(usize, String)>,
+);
 
-/// Collect `(dfa_id, hyp_expr)` pairs and `(min_length, hyp_expr)` bounds from string `DataRange`s.
+/// Collect `(dfa_id, hyp_expr)`, `(min_length, hyp_expr)`, and `(max_length, hyp_expr)`
+/// bounds from string `DataRange`s.
 fn collect_string_pattern_and_length_bounds(
     bounds: &[(DataRange, String)],
     patterns: &PatternRegistry,
 ) -> StringPatternAndLengthBounds {
     let mut pats = Vec::new();
     let mut min_lens = Vec::new();
+    let mut max_lens = Vec::new();
     fn visit(
         dr: &DataRange,
         expr: &str,
         patterns: &PatternRegistry,
         pats: &mut Vec<(usize, String)>,
         min_lens: &mut Vec<(usize, String)>,
+        max_lens: &mut Vec<(usize, String)>,
     ) {
         match dr {
             DataRange::Restriction { base, facets } if *base == Datatype::String => {
@@ -1283,9 +1533,20 @@ fn collect_string_pattern_and_length_bounds(
                                 pats.push((id, proj));
                             }
                         }
-                        Facet::MinLength | Facet::Length => {
+                        Facet::MinLength => {
                             if let Some(n) = parse_length_facet_literal(lit) {
                                 min_lens.push((n, proj));
+                            }
+                        }
+                        Facet::MaxLength => {
+                            if let Some(n) = parse_length_facet_literal(lit) {
+                                max_lens.push((n, proj));
+                            }
+                        }
+                        Facet::Length => {
+                            if let Some(n) = parse_length_facet_literal(lit) {
+                                min_lens.push((n, proj.clone()));
+                                max_lens.push((n, proj));
                             }
                         }
                         _ => {}
@@ -1295,16 +1556,23 @@ fn collect_string_pattern_and_length_bounds(
             DataRange::Intersection(ds) => {
                 let total = ds.len();
                 for (idx, d) in ds.iter().enumerate() {
-                    visit(d, &conj_proj(expr, idx, total), patterns, pats, min_lens);
+                    visit(
+                        d,
+                        &conj_proj(expr, idx, total),
+                        patterns,
+                        pats,
+                        min_lens,
+                        max_lens,
+                    );
                 }
             }
             _ => {}
         }
     }
     for (dr, h) in bounds {
-        visit(dr, h, patterns, &mut pats, &mut min_lens);
+        visit(dr, h, patterns, &mut pats, &mut min_lens, &mut max_lens);
     }
-    (pats, min_lens)
+    (pats, min_lens, max_lens)
 }
 
 /// If `L(dfa_i) ∩ L(dfa_j) = ∅`, return the reachable product state set (bounded
@@ -1435,7 +1703,7 @@ fn find_string_pattern_clash(
     bounds: &[(DataRange, String)],
     patterns: &PatternRegistry,
 ) -> Option<(String, String)> {
-    let (pats, min_lens) = collect_string_pattern_and_length_bounds(bounds, patterns);
+    let (pats, min_lens, max_lens) = collect_string_pattern_and_length_bounds(bounds, patterns);
 
     // 1. Disjoint regex intersection `P_i ∩ P_j = ∅`.
     for a in 0..pats.len() {
@@ -1573,7 +1841,529 @@ fn find_string_pattern_clash(
             }
         }
     }
+
+    // 3. Cyclic single or multi-pattern regex + bounded `maxLength` / `length`
+    //    (with optional `minLength`) via exact step-by-step DP induction.
+    if let Some(&(max_len, ref h_max)) = max_lens.iter().min_by_key(|(n, _)| *n)
+        && max_len <= MAX_PATTERN_LEN_DP
+    {
+        let (min_len, h_min_opt) = min_lens
+            .iter()
+            .max_by_key(|(n, _)| *n)
+            .map(|(n, h)| (*n, Some(h.as_str())))
+            .unwrap_or((0, None));
+        if min_len <= max_len {
+            // 3a. Single cyclic pattern + `[min_len, max_len]`.
+            for &(i, ref hi) in &pats {
+                let dfa_i = patterns.dfa(i)?;
+                if let Some((helper, closer)) = build_single_cyclic_len_dp_proof(
+                    var, i, hi, dfa_i, min_len, max_len, h_min_opt, h_max,
+                ) {
+                    return Some((helper, closer));
+                }
+            }
+            // 3b. Paired cyclic patterns `P_i ∩ P_j` + `[min_len, max_len]`.
+            for a in 0..pats.len() {
+                for b in (a + 1)..pats.len() {
+                    let (i, ref hi) = pats[a];
+                    let (j, ref hj) = pats[b];
+                    if i == j {
+                        continue;
+                    }
+                    let dfa_i = patterns.dfa(i)?;
+                    let dfa_j = patterns.dfa(j)?;
+                    if let Some((helper, closer)) = build_pair_cyclic_len_dp_proof(
+                        var, i, hi, dfa_i, j, hj, dfa_j, min_len, max_len, h_min_opt, h_max,
+                    ) {
+                        return Some((helper, closer));
+                    }
+                }
+            }
+        }
+    }
     None
+}
+
+/// Exact DP over a single (possibly cyclic) DFA for lengths `0..=max_len`.
+/// Emits a zero-`sorry`, zero-axiom Lean 4 proof whenever no length in `[min_len, max_len]`
+/// reaches an accepting state from `dfa.start`.
+#[allow(clippy::too_many_arguments)]
+fn build_single_cyclic_len_dp_proof(
+    var: &str,
+    i: usize,
+    hi: &str,
+    dfa: &CompiledPatternDfa,
+    min_len: usize,
+    max_len: usize,
+    h_min_opt: Option<&str>,
+    h_max: &str,
+) -> Option<(String, String)> {
+    let n = dfa.num_states;
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (q, edges) in dfa.transitions.iter().enumerate() {
+        for &(_, _, nxt) in edges {
+            adj[q].insert(nxt);
+        }
+        // Sink transition for uncovered characters.
+        adj[q].insert(dfa.sink);
+    }
+    let mut dp = vec![vec![false; n]; max_len + 1];
+    dp[0][..n].copy_from_slice(&dfa.accept[..n]);
+    for r in 1..=max_len {
+        for (q, nexts) in adj.iter().enumerate() {
+            dp[r][q] = nexts.iter().any(|&nxt| dp[r - 1][nxt]);
+        }
+    }
+    if (min_len..=max_len).any(|l| dp[l][dfa.start]) {
+        return None;
+    }
+
+    // Forward-reachability table `fwd[d][q]` = state `q` is reachable from `start` in `d` steps.
+    let mut fwd = vec![vec![false; n]; max_len + 1];
+    fwd[0][dfa.start] = true;
+    for d in 0..max_len {
+        for (q, nexts) in adj.iter().enumerate() {
+            if fwd[d][q] {
+                for &nxt in nexts {
+                    fwd[d + 1][nxt] = true;
+                }
+            }
+        }
+    }
+    let mut helper = String::new();
+    let tag = format!("s{i}_{min_len}_{max_len}");
+    let _ = writeln!(helper, "  private def dp_{tag} (q r : Nat) : Bool :=");
+    let _ = writeln!(helper, "    match q, r with");
+    for (r, row) in dp.iter().enumerate() {
+        for (q, &ok) in row.iter().enumerate() {
+            if ok {
+                let _ = writeln!(helper, "    | {q}, {r} => true");
+            }
+        }
+    }
+    let _ = writeln!(helper, "    | _, _ => false");
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_step (q r : Nat) (c : Char) (hr : r < {max_len}) (h : dp_{tag} (dfa_{i}_step q c) r = true) : dp_{tag} q (r + 1) = true := by"
+    );
+    let _ = writeln!(helper, "    match q with");
+    for q in 0..n {
+        let mut live_rs: Vec<usize> = (0..max_len).filter(|&r| !dp[r + 1][q]).collect();
+        if live_rs.is_empty() {
+            // Every r < max_len has dp[r+1][q] == true!
+            let _ = writeln!(
+                helper,
+                "    | {q} => have hfin : ∀ k : Fin {max_len}, dp_{tag} {q} (k.val + 1) = true := by decide"
+            );
+            let _ = writeln!(helper, "      exact hfin ⟨r, hr⟩");
+        } else {
+            let _ = writeln!(helper, "    | {q} =>");
+            let _ = writeln!(helper, "      match r, hr, h with");
+            for r in 0..max_len {
+                if dp[r + 1][q] {
+                    let _ = writeln!(helper, "      | {r}, _, _ => rfl");
+                } else if dfa.transitions[q].is_empty() {
+                    let _ = writeln!(
+                        helper,
+                        "      | {r}, _, h => simp only [dfa_{i}_step] at h; exact absurd h (by decide)"
+                    );
+                } else {
+                    let _ = writeln!(
+                        helper,
+                        "      | {r}, _, h => simp only [dfa_{i}_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))"
+                    );
+                }
+            }
+            live_rs.clear();
+            let _ = writeln!(helper, "      | _ + {max_len}, hr, _ => omega");
+        }
+    }
+    // Only emit if sink state 0 is non-accepting (guaranteed by compiler: dfa.sink == 0 and !dp[r][0]).
+    if dp.iter().any(|row| row[0]) {
+        return None;
+    }
+    let _ = writeln!(
+        helper,
+        "    | _ + {n} => simp only [dfa_{i}_step] at h; match r, hr, h with"
+    );
+    for r in 0..max_len {
+        let _ = writeln!(helper, "      | {r}, _, h => exact absurd h (by decide)");
+    }
+    let _ = writeln!(helper, "      | _ + {max_len}, hr, _ => omega");
+
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_run : ∀ (cs : List Char) (q : Nat), cs.length ≤ {max_len} → dfa_{i}_accept (dfa_{i}_run q cs) = true → dp_{tag} q cs.length = true"
+    );
+    let _ = writeln!(helper, "    | [], q, _, ha => by");
+    let _ = writeln!(helper, "      unfold dfa_{i}_run dfa_{i}_accept at ha");
+    let _ = writeln!(helper, "      split at ha");
+    for &acc in &dfa.accept {
+        if acc {
+            let _ = writeln!(helper, "      · rfl");
+        }
+    }
+    let _ = writeln!(helper, "      · cases ha");
+    let _ = writeln!(helper, "    | c :: cs, q, hle, ha => by");
+    let _ = writeln!(
+        helper,
+        "      have ih := dp_{tag}_run cs (dfa_{i}_step q c) (by simp only [List.length_cons] at hle; omega) ha"
+    );
+    let _ = writeln!(
+        helper,
+        "      exact dp_{tag}_step q cs.length c (by simp only [List.length_cons] at hle; omega) ih"
+    );
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_unsat : ∀ k : Fin {}, ({min_len} : Nat) ≤ k.val → dp_{tag} {} k.val = false := by decide",
+        max_len + 1,
+        dfa.start
+    );
+
+    let min_use = h_min_opt
+        .map(|hm| format!("have h_min_len := {hm}; "))
+        .unwrap_or_default();
+    let closer = format!(
+        "have h_eq : ({var}).toList.length = ({var}).length := String.length_toList; have h_max_len := {h_max}; {min_use}have h_can := dp_{tag}_run ({var}).toList {} (by omega) ({hi}); have h_no := dp_{tag}_unsat ⟨({var}).toList.length, by omega⟩ (by dsimp; omega); exact absurd h_can (by rw [h_no]; decide)",
+        dfa.start
+    );
+    Some((helper, closer))
+}
+
+/// Exact DP over a pair of (possibly cyclic) DFAs `P_i ∩ P_j` for lengths `0..=max_len`.
+/// Emits a zero-`sorry`, zero-axiom Lean 4 proof whenever no length in `[min_len, max_len]`
+/// reaches a jointly accepting product state from `(dfa_i.start, dfa_j.start)`.
+#[allow(clippy::too_many_arguments)]
+fn build_pair_cyclic_len_dp_proof(
+    var: &str,
+    i: usize,
+    hi: &str,
+    dfa_i: &CompiledPatternDfa,
+    j: usize,
+    hj: &str,
+    dfa_j: &CompiledPatternDfa,
+    min_len: usize,
+    max_len: usize,
+    h_min_opt: Option<&str>,
+    h_max: &str,
+) -> Option<(String, String)> {
+    // 1. Enumerate reachable product states (up to `MAX_PATTERN_PRODUCT_STATES`).
+    let mut states: Vec<(usize, usize)> = Vec::new();
+    let mut state_id: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut adj: Vec<BTreeSet<usize>> = Vec::new();
+    let init = (dfa_i.start, dfa_j.start);
+    state_id.insert(init, 0);
+    states.push(init);
+    adj.push(BTreeSet::new());
+
+    let mut cursor = 0usize;
+    while cursor < states.len() {
+        let (q1, q2) = states[cursor];
+        let mut bounds = vec![0u32, 0x11_0000];
+        for &(lo, hi_c, _) in &dfa_i.transitions[q1] {
+            bounds.push(lo);
+            bounds.push(hi_c.saturating_add(1));
+        }
+        for &(lo, hi_c, _) in &dfa_j.transitions[q2] {
+            bounds.push(lo);
+            bounds.push(hi_c.saturating_add(1));
+        }
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut nexts = BTreeSet::new();
+        for win in bounds.windows(2) {
+            if win[0] >= win[1] {
+                continue;
+            }
+            let nxt = (dfa_i.step(q1, win[0]), dfa_j.step(q2, win[0]));
+            let nid = if let Some(&id) = state_id.get(&nxt) {
+                id
+            } else {
+                if states.len() >= MAX_PATTERN_PRODUCT_STATES {
+                    return None;
+                }
+                let id = states.len();
+                state_id.insert(nxt, id);
+                states.push(nxt);
+                adj.push(BTreeSet::new());
+                id
+            };
+            nexts.insert(nid);
+        }
+        adj[cursor] = nexts;
+        cursor += 1;
+    }
+
+    // 2. DP over reachable product states: `dp[r][idx]` = can reach joint accept in `r` steps.
+    let n = states.len();
+    let mut dp = vec![vec![false; n]; max_len + 1];
+    for (idx, &(q1, q2)) in states.iter().enumerate() {
+        dp[0][idx] = dfa_i.accept[q1] && dfa_j.accept[q2];
+    }
+    for r in 1..=max_len {
+        for (idx, nexts) in adj.iter().enumerate() {
+            dp[r][idx] = nexts.iter().any(|&nid| dp[r - 1][nid]);
+        }
+    }
+    if (min_len..=max_len).any(|l| dp[l][0]) {
+        return None;
+    }
+
+    // 3. Emit pure Lean 4 reachable-product invariant + length DP induction!
+    let tag = format!("p{i}_{j}_{min_len}_{max_len}");
+    let mut helper = String::new();
+    let _ = writeln!(helper, "  private def dp_{tag}_reach (q1 q2 : Nat) : Bool :=");
+    let _ = writeln!(helper, "    match q1, q2 with");
+    for &(q1, q2) in &states {
+        let _ = writeln!(helper, "    | {q1}, {q2} => true");
+    }
+    let _ = writeln!(helper, "    | _, _ => false");
+
+    let _ = writeln!(helper, "  private def dp_{tag}_ok (q1 q2 r : Nat) : Bool :=");
+    let _ = writeln!(helper, "    match q1, q2, r with");
+    for (r, row) in dp.iter().enumerate() {
+        for (idx, &(q1, q2)) in states.iter().enumerate() {
+            if row[idx] {
+                let _ = writeln!(helper, "    | {q1}, {q2}, {r} => true");
+            }
+        }
+    }
+    let _ = writeln!(helper, "    | _, _, _ => false");
+
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_rstep (q1 q2 : Nat) (c : Char) (h : dp_{tag}_reach q1 q2 = true) : dp_{tag}_reach (dfa_{i}_step q1 c) (dfa_{j}_step q2 c) = true := by"
+    );
+    let _ = writeln!(helper, "    unfold dp_{tag}_reach at h");
+    let _ = writeln!(helper, "    split at h");
+    for &(q1, q2) in &states {
+        if dfa_i.transitions[q1].is_empty() && dfa_j.transitions[q2].is_empty() {
+            let _ = writeln!(
+                helper,
+                "    · simp only [dfa_{i}_step, dfa_{j}_step]; decide"
+            );
+        } else {
+            let _ = writeln!(
+                helper,
+                "    · simp only [dfa_{i}_step, dfa_{j}_step]; (repeat (split <;> try (first | decide | rfl | omega))); try (first | decide | rfl | omega)"
+            );
+        }
+    }
+    let _ = writeln!(helper, "    · cases h");
+
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_step (q1 q2 r : Nat) (c : Char) (hreach : dp_{tag}_reach q1 q2 = true) (hr : r < {max_len}) (h : dp_{tag}_ok (dfa_{i}_step q1 c) (dfa_{j}_step q2 c) r = true) : dp_{tag}_ok q1 q2 (r + 1) = true := by"
+    );
+    let _ = writeln!(helper, "    unfold dp_{tag}_reach at hreach");
+    let _ = writeln!(helper, "    split at hreach");
+    for (idx, &(q1, q2)) in states.iter().enumerate() {
+        let _ = writeln!(helper, "    · match r, hr, h with");
+        for r in 0..max_len {
+            if dp[r + 1][idx] {
+                let _ = writeln!(helper, "      | {r}, _, _ => rfl");
+            } else if dfa_i.transitions[q1].is_empty() && dfa_j.transitions[q2].is_empty() {
+                let _ = writeln!(
+                    helper,
+                    "      | {r}, _, h => simp only [dfa_{i}_step, dfa_{j}_step] at h; exact absurd h (by decide)"
+                );
+            } else {
+                let _ = writeln!(
+                    helper,
+                    "      | {r}, _, h => simp only [dfa_{i}_step, dfa_{j}_step] at h; (repeat (split at h <;> try (exact absurd h (by decide)))); try (exact absurd h (by decide))"
+                );
+            }
+        }
+        let _ = writeln!(helper, "      | _ + {max_len}, hr, _ => omega");
+    }
+    let _ = writeln!(helper, "    · cases hreach");
+
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_run : ∀ (cs : List Char) (q1 q2 : Nat), dp_{tag}_reach q1 q2 = true → cs.length ≤ {max_len} → dfa_{i}_accept (dfa_{i}_run q1 cs) = true → dfa_{j}_accept (dfa_{j}_run q2 cs) = true → dp_{tag}_ok q1 q2 cs.length = true"
+    );
+    let _ = writeln!(helper, "    | [], q1, q2, hreach, _, ha1, ha2 => by");
+    let _ = writeln!(helper, "      unfold dp_{tag}_reach at hreach");
+    let _ = writeln!(helper, "      split at hreach");
+    for (idx, _) in states.iter().enumerate() {
+        if dp[0][idx] {
+            let _ = writeln!(helper, "      · rfl");
+        } else {
+            let _ = writeln!(
+                helper,
+                "      · first | exact absurd ha1 (by decide) | exact absurd ha2 (by decide)"
+            );
+        }
+    }
+    let _ = writeln!(helper, "      · cases hreach");
+    let _ = writeln!(helper, "    | c :: cs, q1, q2, hreach, hle, ha1, ha2 => by");
+    let _ = writeln!(
+        helper,
+        "      have ih := dp_{tag}_run cs (dfa_{i}_step q1 c) (dfa_{j}_step q2 c) (dp_{tag}_rstep q1 q2 c hreach) (by simp only [List.length_cons] at hle; omega) ha1 ha2"
+    );
+    let _ = writeln!(
+        helper,
+        "      exact dp_{tag}_step q1 q2 cs.length c hreach (by simp only [List.length_cons] at hle; omega) ih"
+    );
+    let _ = writeln!(
+        helper,
+        "  private theorem dp_{tag}_unsat : ∀ k : Fin {}, ({min_len} : Nat) ≤ k.val → dp_{tag}_ok {} {} k.val = false := by decide",
+        max_len + 1,
+        dfa_i.start,
+        dfa_j.start
+    );
+
+    let min_use = h_min_opt
+        .map(|hm| format!("have h_min_len := {hm}; "))
+        .unwrap_or_default();
+    let closer = format!(
+        "have h_eq : ({var}).toList.length = ({var}).length := String.length_toList; have h_max_len := {h_max}; {min_use}have h_can := dp_{tag}_run ({var}).toList {} {} rfl (by omega) ({hi}) ({hj}); have h_no := dp_{tag}_unsat ⟨({var}).toList.length, by omega⟩ (by dsimp; omega); exact absurd h_can (by rw [h_no]; decide)",
+        dfa_i.start, dfa_j.start
+    );
+    Some((helper, closer))
+}
+
+/// Check if a conjunction of mixed/unzoned `xsd:dateTime` bounds is unsat across
+/// BOTH `has_tz = true` (zoned) and `has_tz = false` (unzoned) interpretations
+/// under W3C XSD 1.1 Part 2 §3.3.7.4 (`±14h` uncertainty).
+fn datetime_partial_ranges_unsat(ranges: &[DataRange]) -> bool {
+    let check_branch = |v_has_tz: bool| -> bool {
+        let mut lo: Option<(i128, bool)> = None; // (val, inclusive)
+        let mut hi: Option<(i128, bool)> = None;
+        let mut impossible = false;
+
+        fn tighten_lo(cur: &mut Option<(i128, bool)>, val: i128, inc: bool) {
+            *cur = match *cur {
+                None => Some((val, inc)),
+                Some((cval, cinc)) => {
+                    if val > cval {
+                        Some((val, inc))
+                    } else if val == cval {
+                        Some((val, cinc && inc))
+                    } else {
+                        Some((cval, cinc))
+                    }
+                }
+            };
+        }
+
+        fn tighten_hi(cur: &mut Option<(i128, bool)>, val: i128, inc: bool) {
+            *cur = match *cur {
+                None => Some((val, inc)),
+                Some((cval, cinc)) => {
+                    if val < cval {
+                        Some((val, inc))
+                    } else if val == cval {
+                        Some((val, cinc && inc))
+                    } else {
+                        Some((cval, cinc))
+                    }
+                }
+            };
+        }
+
+        fn collect(
+            dr: &DataRange,
+            v_has_tz: bool,
+            lo: &mut Option<(i128, bool)>,
+            hi: &mut Option<(i128, bool)>,
+            impossible: &mut bool,
+        ) {
+            match dr {
+                DataRange::Datatype(Datatype::DateTimeStamp) if !v_has_tz => {
+                    *impossible = true;
+                }
+                DataRange::Restriction { base, facets }
+                    if matches!(base, Datatype::DateTime | Datatype::DateTimeStamp) =>
+                {
+                    if *base == Datatype::DateTimeStamp && !v_has_tz {
+                        *impossible = true;
+                    }
+                    for (facet, lit) in facets {
+                        if let Some((b, tz_b)) = parse_datetime_partial_literal(lit) {
+                            if v_has_tz == tz_b {
+                                match facet {
+                                    Facet::MinInclusive => tighten_lo(lo, b, true),
+                                    Facet::MinExclusive => tighten_lo(lo, b, false),
+                                    Facet::MaxInclusive => tighten_hi(hi, b, true),
+                                    Facet::MaxExclusive => tighten_hi(hi, b, false),
+                                    _ => {}
+                                }
+                            } else {
+                                match facet {
+                                    Facet::MinInclusive | Facet::MinExclusive => {
+                                        tighten_lo(lo, b + XSD_TZ_UNCERTAINTY_NANOS, false);
+                                    }
+                                    Facet::MaxInclusive | Facet::MaxExclusive => {
+                                        tighten_hi(hi, b - XSD_TZ_UNCERTAINTY_NANOS, false);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                DataRange::Intersection(ds) => {
+                    for d in ds {
+                        collect(d, v_has_tz, lo, hi, impossible);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for dr in ranges {
+            collect(dr, v_has_tz, &mut lo, &mut hi, &mut impossible);
+        }
+        if impossible {
+            return true;
+        }
+        if let (Some((a, a_inc)), Some((b, b_inc))) = (lo, hi) {
+            let eff_a = if a_inc { a } else { a.saturating_add(1) };
+            let eff_b = if b_inc { b } else { b.saturating_sub(1) };
+            return eff_a > eff_b;
+        }
+        false
+    };
+    check_branch(true) && check_branch(false)
+}
+
+/// Check if a conjunction of `xsd:hexBinary` or `xsd:base64Binary` length facets
+/// is unsat over `Nat` (discharged natively by Lean 4 `omega`).
+fn binary_length_ranges_unsat(ranges: &[DataRange], sort: DataSort) -> bool {
+    let mut lo: usize = 0;
+    let mut hi: Option<usize> = None;
+
+    fn collect(dr: &DataRange, sort: DataSort, lo: &mut usize, hi: &mut Option<usize>) {
+        match dr {
+            DataRange::Restriction { base, facets } if datatype_sort(base) == Some(sort) => {
+                for (facet, lit) in facets {
+                    if let Some(n) = parse_length_facet_literal(lit) {
+                        match facet {
+                            Facet::MinLength => *lo = (*lo).max(n),
+                            Facet::MaxLength => *hi = Some(hi.map_or(n, |cur| cur.min(n))),
+                            Facet::Length => {
+                                *lo = (*lo).max(n);
+                                *hi = Some(hi.map_or(n, |cur| cur.min(n)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            DataRange::Intersection(ds) => {
+                for d in ds {
+                    collect(d, sort, lo, hi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for dr in ranges {
+        collect(dr, sort, &mut lo, &mut hi);
+    }
+    hi.is_some_and(|b| lo > b)
 }
 
 /// Check if a conjunction of `xsd:string` length facets (`minLength`/`maxLength`/`length`)
@@ -2109,9 +2899,11 @@ fn disj_inj(proof_expr: &str, idx: usize, total: usize) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DataVal {
     IntLit(i128),
+    DateTimePartialLit(i128, bool),
     RatLit(RatVal),
     BoolLit(bool),
     StringLit(String),
+    BytesLit(Vec<u8>),
     Var(String),
 }
 
@@ -2123,9 +2915,11 @@ impl DataVal {
     fn render(&self) -> String {
         match self {
             Self::IntLit(n) => render_int_lit(*n),
+            Self::DateTimePartialLit(n, tz) => render_datetime_partial_lit(*n, *tz),
             Self::RatLit(r) => r.render(),
             Self::BoolLit(b) => render_bool_lit(*b),
             Self::StringLit(s) => render_string_lit(s).expect("validated on parse"),
+            Self::BytesLit(bs) => render_bytes_lit(bs),
             Self::Var(v) => v.clone(),
         }
     }
@@ -2832,9 +3626,11 @@ impl<'a> ProofState<'a> {
             if v1.is_lit() && v2.is_lit() && v1 != v2 {
                 return match v1 {
                     DataVal::IntLit(_) => Some("omega".to_owned()),
-                    DataVal::RatLit(_) | DataVal::BoolLit(_) | DataVal::StringLit(_) => {
-                        Some(format!("exact absurd ({heq}) (by decide)"))
-                    }
+                    DataVal::DateTimePartialLit(_, _)
+                    | DataVal::RatLit(_)
+                    | DataVal::BoolLit(_)
+                    | DataVal::StringLit(_)
+                    | DataVal::BytesLit(_) => Some(format!("exact absurd ({heq}) (by decide)")),
                     DataVal::Var(_) => unreachable!(),
                 };
             }
@@ -2850,6 +3646,13 @@ impl<'a> ProofState<'a> {
                 DataSort::Int | DataSort::DateTime | DataSort::Float | DataSort::Double => {
                     if ordered_int_ranges_unsat(&drs, sort, self.patterns) {
                         return Some("omega".to_owned());
+                    }
+                }
+                DataSort::DateTimePartial => {
+                    if datetime_partial_ranges_unsat(&drs) {
+                        return Some(format!(
+                            "cases htz : ({var}).2 <;> simp only [htz, Bool.false_eq_true, Bool.true_eq_false, ↓reduceIte] at * <;> first | omega | (exfalso; decide)"
+                        ));
                     }
                 }
                 DataSort::Decimal => {
@@ -2873,6 +3676,11 @@ impl<'a> ProofState<'a> {
                             .borrow_mut()
                             .insert(helper.clone(), helper);
                         return Some(closer);
+                    }
+                }
+                DataSort::HexBinary | DataSort::Base64Binary => {
+                    if binary_length_ranges_unsat(&drs, sort) {
+                        return Some("omega".to_owned());
                     }
                 }
             }
@@ -4857,4 +5665,1244 @@ pub fn export_verified_proof_lean4(proof: &Proof, theorem_name: &str) -> Option<
         return None;
     }
     export_verified_inconsistency_lean4(&proof.ontology, Some(&used), theorem_name)
+}
+
+// ============================================================================
+// Direct Lean 4 Certificate Export for Finite-Population Cancellation
+// and Functional Fibre Divisibility (Track 12)
+// ============================================================================
+
+/// Render a source `Concept` using uniform `List.Nodup` semantics for all
+/// `AtLeast(n)` / `AtMost(n)` (even `n <= 6`) so algebraic population and fibre
+/// divisibility certificates replay uniformly at any degree `m, n`.
+fn render_concept_nodup(interner: &Interner, concept: &Concept, x: &str, depth: usize) -> Option<String> {
+    let y = format!("y{depth}");
+    match concept {
+        Concept::Top => Some("True".to_owned()),
+        Concept::Bottom => Some("False".to_owned()),
+        Concept::Named(c) => Some(format!("({} {x})", c_ident(interner, *c))),
+        Concept::Nominal(a) => Some(format!("({x} = {})", ind_ident(interner, *a))),
+        Concept::Not(c) => Some(format!("(¬ {})", render_concept_nodup(interner, c, x, depth)?)),
+        Concept::And(parts) => {
+            if parts.is_empty() {
+                return Some("True".to_owned());
+            }
+            let mut out = Vec::with_capacity(parts.len());
+            for p in parts {
+                out.push(render_concept_nodup(interner, p, x, depth)?);
+            }
+            if out.len() == 1 {
+                Some(out.remove(0))
+            } else {
+                Some(format!("({})", out.join(" ∧ ")))
+            }
+        }
+        Concept::Or(parts) => {
+            if parts.is_empty() {
+                return Some("False".to_owned());
+            }
+            let mut out = Vec::with_capacity(parts.len());
+            for p in parts {
+                out.push(render_concept_nodup(interner, p, x, depth)?);
+            }
+            if out.len() == 1 {
+                Some(out.remove(0))
+            } else {
+                Some(format!("({})", out.join(" ∨ ")))
+            }
+        }
+        Concept::Exists(r, c) => {
+            let r_app = render_role_app(interner, *r, x, &y);
+            let f_app = render_concept_nodup(interner, c, &y, depth + 1)?;
+            Some(format!("(∃ {y} : Dom, {r_app} ∧ {f_app})"))
+        }
+        Concept::Forall(r, c) => {
+            let r_app = render_role_app(interner, *r, x, &y);
+            let f_app = render_concept_nodup(interner, c, &y, depth + 1)?;
+            Some(format!("(∀ {y} : Dom, {r_app} → {f_app})"))
+        }
+        Concept::AtLeast(k, r, c) => {
+            let r_app = render_role_app(interner, *r, x, &y);
+            let f_app = render_concept_nodup(interner, c, &y, depth + 1)?;
+            let ls = format!("ws{depth}");
+            Some(format!(
+                "(∃ {ls} : List Dom, {ls}.Nodup ∧ {ls}.length ≥ {k} ∧ ∀ {y} ∈ {ls}, {r_app} ∧ {f_app})"
+            ))
+        }
+        Concept::AtMost(k, r, c) => {
+            let r_app = render_role_app(interner, *r, x, &y);
+            let f_app = render_concept_nodup(interner, c, &y, depth + 1)?;
+            let ls = format!("ws{depth}");
+            Some(format!(
+                "(∀ {ls} : List Dom, {ls}.Nodup → (∀ {y} ∈ {ls}, {r_app} ∧ {f_app}) → {ls}.length ≤ {k})"
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn render_axiom_nodup(interner: &Interner, axiom: &Axiom) -> Option<String> {
+    match axiom {
+        Axiom::SubClassOf(a, b) => {
+            let sa = render_concept_nodup(interner, a, "x", 0)?;
+            let sb = render_concept_nodup(interner, b, "x", 0)?;
+            Some(format!("∀ x : Dom, {sa} → {sb}"))
+        }
+        Axiom::EquivalentClasses(parts) if parts.len() >= 2 => {
+            let mut clauses = Vec::new();
+            for i in 0..parts.len() {
+                for j in (i + 1)..parts.len() {
+                    let si = render_concept_nodup(interner, &parts[i], "x", 0)?;
+                    let sj = render_concept_nodup(interner, &parts[j], "x", 0)?;
+                    clauses.push(format!("(∀ x : Dom, {si} ↔ {sj})"));
+                }
+            }
+            if clauses.len() == 1 {
+                Some(clauses.remove(0))
+            } else {
+                Some(format!("({})", clauses.join(" ∧ ")))
+            }
+        }
+        Axiom::DisjointClasses(parts) if parts.len() >= 2 => {
+            let mut clauses = Vec::new();
+            for i in 0..parts.len() {
+                for j in (i + 1)..parts.len() {
+                    let si = render_concept_nodup(interner, &parts[i], "x", 0)?;
+                    let sj = render_concept_nodup(interner, &parts[j], "x", 0)?;
+                    clauses.push(format!("(∀ x : Dom, {si} → {sj} → False)"));
+                }
+            }
+            if clauses.len() == 1 {
+                Some(clauses.remove(0))
+            } else {
+                Some(format!("({})", clauses.join(" ∧ ")))
+            }
+        }
+        Axiom::InverseObjectProperties(a, b) => {
+            let sa = render_role_app(interner, *a, "x", "y");
+            let sb = render_role_app(interner, *b, "y", "x");
+            Some(format!("∀ x y : Dom, {sa} ↔ {sb}"))
+        }
+        Axiom::FunctionalObjectProperty(r) => {
+            let s1 = render_role_app(interner, *r, "x", "y");
+            let s2 = render_role_app(interner, *r, "x", "z");
+            Some(format!("∀ x y z : Dom, {s1} → {s2} → y = z"))
+        }
+        Axiom::InverseFunctionalObjectProperty(r) => {
+            let s1 = render_role_app(interner, *r, "x", "z");
+            let s2 = render_role_app(interner, *r, "y", "z");
+            Some(format!("∀ x y z : Dom, {s1} → {s2} → x = y"))
+        }
+        Axiom::ClassAssertion(c, a) => {
+            render_concept_nodup(interner, c, &ind_ident(interner, *a), 0)
+        }
+        _ => None,
+    }
+}
+
+/// Render a right-associated Lean 4 conjunction projection for a `conjuncts` path
+/// into `Axiom::SubClassOf` / `Axiom::EquivalentClasses`.
+fn project_conjunct_path(
+    mut expr: String,
+    mut current: &Concept,
+    path: &[usize],
+) -> Option<String> {
+    for &idx in path {
+        let Concept::And(parts) = current else {
+            return None;
+        };
+        if idx >= parts.len() {
+            return None;
+        }
+        if parts.len() > 1 {
+            expr = conj_proj(&expr, idx, parts.len());
+        }
+        current = &parts[idx];
+    }
+    Some(expr)
+}
+
+/// Extract the Lean 4 term proving `rhs(x)` from `hx : lhs(x)` given a verified
+/// `population::certificate::Implication`.
+fn replay_implication_term(
+    source: &Ontology,
+    imp: &crate::population::certificate::Implication,
+    ax_hyp: &str,
+    x: &str,
+    hx: &str,
+) -> Option<String> {
+    let ax = source.axiom(imp.axiom)?;
+    let (base_term, rhs_root) = match (ax, imp.direction) {
+        (Axiom::SubClassOf(_, rhs), crate::population::certificate::Direction::Forward) => {
+            (format!("({ax_hyp} {x} {hx})"), rhs)
+        }
+        (Axiom::EquivalentClasses(parts), crate::population::certificate::Direction::Forward)
+            if parts.len() == 2 =>
+        {
+            (format!("(({ax_hyp} {x}).mp {hx})"), &parts[1])
+        }
+        (Axiom::EquivalentClasses(parts), crate::population::certificate::Direction::Reverse)
+            if parts.len() == 2 =>
+        {
+            (format!("(({ax_hyp} {x}).mpr {hx})"), &parts[0])
+        }
+        _ => return None,
+    };
+    project_conjunct_path(base_term, rhs_root, &imp.conjuncts)
+}
+
+/// Collect distinct nominal individuals from a union/nominal tree (in deterministic order).
+fn collect_nominal_cover(concept: &Concept, out: &mut Vec<IndividualName>) -> Option<()> {
+    match concept {
+        Concept::Nominal(ind) => {
+            if !out.contains(ind) {
+                out.push(*ind);
+            }
+            Some(())
+        }
+        Concept::Or(parts) if !parts.is_empty() => {
+            for p in parts {
+                collect_nominal_cover(p, out)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Emit Lean 4 proof term turning `h : cover(x)` into `∃ i : Fin n, x = noms i`.
+fn emit_nominal_cover_case(
+    concept: &Concept,
+    h: &str,
+    noms: &[IndividualName],
+) -> Option<String> {
+    match concept {
+        Concept::Nominal(ind) => {
+            let pos = noms.iter().position(|n| n == ind)?;
+            Some(format!("⟨⟨{pos}, by omega⟩, by simpa [noms] using {h}⟩"))
+        }
+        Concept::Or(parts) if !parts.is_empty() => {
+            if parts.len() == 1 {
+                return emit_nominal_cover_case(&parts[0], h, noms);
+            }
+            // Right-associated `Or.elim` chain matching `parts.join(" ∨ ")`.
+            let mut acc = emit_nominal_cover_case(parts.last()?, "hr", noms)?;
+            for part in parts[..parts.len() - 1].iter().rev() {
+                let left = emit_nominal_cover_case(part, "hl", noms)?;
+                acc = format!("(Or.elim {h} (fun hl => {left}) (fun hr => {acc}))");
+            }
+            // Wait: for >= 3 parts the inner `Or.elim` must bind the previous `hr`, not `h`.
+            // Build properly from right to left using fresh names `h0`, `h1`, ...
+            let mut cur = format!("({h})");
+            let mut prefix = String::new();
+            let mut close = 0usize;
+            for (idx, part) in parts.iter().enumerate() {
+                if idx + 1 == parts.len() {
+                    let body = emit_nominal_cover_case(part, &cur, noms)?;
+                    prefix.push_str(&body);
+                } else {
+                    let hl = format!("hl_{idx}");
+                    let hr = format!("hr_{idx}");
+                    let left = emit_nominal_cover_case(part, &hl, noms)?;
+                    prefix.push_str(&format!("(Or.elim {cur} (fun {hl} => {left}) (fun {hr} => "));
+                    cur = hr;
+                    close += 1;
+                }
+            }
+            for _ in 0..close {
+                prefix.push_str("))");
+            }
+            Some(prefix)
+        }
+        _ => None,
+    }
+}
+
+/// Export a **zero-`sorry`, zero-custom-`axiom` core-`Init` Lean 4** certificate
+/// replaying a verified finite-population cancellation proof (`population::VerifiedEmpty`)
+/// directly from the source ontology's axioms.
+///
+/// The emitted namespace embeds the finite Pigeonhole Principle and injection
+/// cancellation lemma (`Init`-only, zero imports) and proves `∀ x : Dom, ¬ C_claim x`.
+#[must_use]
+pub fn export_verified_population_cancellation_lean4(
+    verified: &crate::population::certificate::VerifiedEmpty,
+    theorem_name: &str,
+) -> Option<String> {
+    let cert = verified.certificate();
+    let source = &cert.source;
+    let interner = source.interner();
+
+    // Collect unique support axioms in deterministic order.
+    let mut support_ids: Vec<AxiomId> = verified.support().to_vec();
+    support_ids.sort_by_key(|id| id.as_u32());
+    support_ids.dedup();
+    let mut ax_hyp_name: BTreeMap<AxiomId, String> = BTreeMap::new();
+    let mut selected: Vec<(AxiomId, &Axiom)> = Vec::with_capacity(support_ids.len());
+    for (idx, id) in support_ids.iter().enumerate() {
+        let ax = source.axiom(*id)?;
+        ax_hyp_name.insert(*id, format!("ax_{idx}"));
+        selected.push((*id, ax));
+    }
+
+    // Collect vocabulary symbols.
+    let mut vocab = UsedVocab::new();
+    for (_, ax) in &selected {
+        vocab.visit_axiom(ax);
+    }
+    vocab.concepts.insert(cert.claim);
+    if !vocab.data_props.is_empty() {
+        return None;
+    }
+
+    // Resolve disjoint union member S (cancellation target) and E (empty member).
+    let cancel = &cert.cancellation;
+    let union = &cancel.union;
+    let whole = union.whole;
+    let empty_member = cancel.empty_member;
+    let target_s = cancel
+        .cancellation_path
+        .last()
+        .map_or(whole, |inj| inj.requirement.to);
+    let idx_s = union.members.iter().position(|&m| m == target_s)?;
+    let idx_e = union.members.iter().position(|&m| m == empty_member)?;
+    if idx_s == idx_e {
+        return None;
+    }
+
+    // Locate the exact DisjointClasses axiom for (S, E) in `union.disjointness`.
+    let (lo_i, hi_i) = if idx_s < idx_e {
+        (idx_s, idx_e)
+    } else {
+        (idx_e, idx_s)
+    };
+    let mut pair_idx = 0usize;
+    let mut disj_se_id = None;
+    for i in 0..union.members.len() {
+        for j in (i + 1)..union.members.len() {
+            if i == lo_i && j == hi_i {
+                disj_se_id = union.disjointness.get(pair_idx).copied();
+            }
+            pair_idx += 1;
+        }
+    }
+    let disj_se_id = disj_se_id?;
+    let Axiom::DisjointClasses(disj_parts) = source.axiom(disj_se_id)? else {
+        return None;
+    };
+    let pos_s_in_disj = disj_parts
+        .iter()
+        .position(|c| matches!(c, Concept::Named(n) if *n == target_s))?;
+    let pos_e_in_disj = disj_parts
+        .iter()
+        .position(|c| matches!(c, Concept::Named(n) if *n == empty_member))?;
+    let disj_pair_total = disj_parts.len() * (disj_parts.len() - 1) / 2;
+    let (d_lo, d_hi, d_swapped) = if pos_s_in_disj < pos_e_in_disj {
+        (pos_s_in_disj, pos_e_in_disj, false)
+    } else {
+        (pos_e_in_disj, pos_s_in_disj, true)
+    };
+    let mut d_pair_pos = 0usize;
+    'outer: for i in 0..disj_parts.len() {
+        for j in (i + 1)..disj_parts.len() {
+            if i == d_lo && j == d_hi {
+                break 'outer;
+            }
+            d_pair_pos += 1;
+        }
+    }
+
+    // Determine union equivalence orientation (`W ≡ Or(members)` vs `Or(members) ≡ W`).
+    let Axiom::EquivalentClasses(union_eq_parts) = source.axiom(union.axiom)? else {
+        return None;
+    };
+    let union_whole_first = match union_eq_parts.as_slice() {
+        [Concept::Named(w), Concept::Or(_)] if *w == whole => true,
+        [Concept::Or(_), Concept::Named(w)] if *w == whole => false,
+        _ => return None,
+    };
+
+    // Extract nominal cover from `cancel.finite_bound`.
+    let bound_rhs = {
+        let ax = source.axiom(cancel.finite_bound.implication.axiom)?;
+        let mut cur = match (ax, cancel.finite_bound.implication.direction) {
+            (Axiom::SubClassOf(_, rhs), crate::population::certificate::Direction::Forward) => rhs,
+            (Axiom::EquivalentClasses(parts), crate::population::certificate::Direction::Forward)
+                if parts.len() == 2 =>
+            {
+                &parts[1]
+            }
+            (Axiom::EquivalentClasses(parts), crate::population::certificate::Direction::Reverse)
+                if parts.len() == 2 =>
+            {
+                &parts[0]
+            }
+            _ => return None,
+        };
+        for &cidx in &cancel.finite_bound.implication.conjuncts {
+            let Concept::And(ps) = cur else {
+                return None;
+            };
+            cur = ps.get(cidx)?;
+        }
+        cur
+    };
+    let mut cover_noms: Vec<IndividualName> = Vec::new();
+    collect_nominal_cover(bound_rhs, &mut cover_noms)?;
+    if cover_noms.is_empty() {
+        return None;
+    }
+
+    // Build Lean 4 file.
+    let ns = sanitize_ident("SroiqKernel", theorem_name, 0);
+    let ns_clean = ns.strip_suffix("_0").unwrap_or(&ns);
+    let thm_ident = sanitize_ident("", theorem_name, 0);
+    let thm_clean = thm_ident
+        .trim_start_matches('_')
+        .strip_suffix("_0")
+        .unwrap_or(&thm_ident);
+    let thm_name = if thm_clean.is_empty() {
+        "population_empty"
+    } else {
+        thm_clean
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "-- Auto-generated by SROIQ kernel_cert (Track 12: Population Cancellation)"
+    );
+    let _ = writeln!(
+        out,
+        "-- Target: Lean 4 (core Init only, zero Mathlib, zero gaps, zero custom assumptions)"
+    );
+    let _ = writeln!(out, "namespace {ns_clean}");
+    out.push_str(
+        r#"  private theorem fin_pigeonhole :
+      ∀ (n : Nat) (f : Fin (n + 1) → Fin n),
+        ∃ i j : Fin (n + 1), i.val < j.val ∧ f i = f j
+    | 0, f => Fin.elim0 (f ⟨0, by omega⟩)
+    | n + 1, f => by
+        by_cases hlast : ∃ i : Fin (n + 1), f ⟨i.val, by omega⟩ = f ⟨n + 1, by omega⟩
+        · rcases hlast with ⟨i, hi⟩
+          exact ⟨⟨i.val, by omega⟩, ⟨n + 1, by omega⟩, i.isLt, hi⟩
+        · have hne_last : ∀ i : Fin (n + 1), f ⟨i.val, by omega⟩ ≠ f ⟨n + 1, by omega⟩ :=
+            fun i heq => hlast ⟨i, heq⟩
+          let val0 := (f ⟨n + 1, by omega⟩).val
+          let punch : Fin (n + 1) → Fin n := fun i =>
+            let v := (f ⟨i.val, by omega⟩).val
+            if hlt : v < val0 then
+              ⟨v, by have hv0 : val0 ≤ n := Nat.lt_succ_iff.mp (f ⟨n + 1, by omega⟩).isLt; omega⟩
+            else
+              ⟨v - 1, by have hne : v ≠ val0 := fun heq => hne_last i (Fin.ext heq); have hv : v < n + 1 := (f ⟨i.val, by omega⟩).isLt; omega⟩
+          rcases fin_pigeonhole n punch with ⟨i, j, hij, hpunch⟩
+          refine ⟨⟨i.val, by omega⟩, ⟨j.val, by omega⟩, hij, ?_⟩
+          apply Fin.ext
+          have hval := congrArg Fin.val hpunch
+          dsimp only [punch] at hval
+          have hnei : (f ⟨i.val, by omega⟩).val ≠ val0 := fun heq => hne_last i (Fin.ext heq)
+          have hnej : (f ⟨j.val, by omega⟩).val ≠ val0 := fun heq => hne_last j (Fin.ext heq)
+          split at hval <;> split at hval <;> dsimp only at hval <;> omega
+
+  private def iterFn {α : Type} (h : α → α) : Nat → α → α
+    | 0, x => x
+    | k + 1, x => h (iterFn h k x)
+
+  private theorem iterFn_add {α : Type} (h : α → α) (a b : Nat) (x : α) :
+      iterFn h (a + b) x = iterFn h a (iterFn h b x) := by
+    induction a with
+    | zero => simp [iterFn]
+    | succ a ih => simp [iterFn, Nat.succ_add, ih]
+
+  private theorem iterFn_cancel {α : Type} {h : α → α} (hinj : Function.Injective h) :
+      ∀ (k : Nat) {x y : α}, iterFn h k x = iterFn h k y → x = y
+    | 0, _, _, heq => heq
+    | k + 1, _, _, heq => iterFn_cancel hinj k (hinj heq)
+
+  private theorem pop_cancel_empty {Dom : Type} {W S E : Dom → Prop}
+      (hS : ∀ x, S x → W x) (hE : ∀ x, E x → W x) (hDisj : ∀ x, S x → E x → False)
+      {n : Nat} (e : {x // W x} → Fin n) (he : Function.Injective e)
+      (g : {x // W x} → {x // S x}) (hg : Function.Injective g) : ∀ x, ¬ E x := by
+    intro x hxE
+    let h : {y // W y} → {y // W y} := fun y => ⟨(g y).val, hS _ (g y).property⟩
+    have hh : Function.Injective h := fun a b hab =>
+      hg (Subtype.ext (congrArg (Subtype.val : {y // W y} → Dom) hab))
+    rcases fin_pigeonhole n (fun k : Fin (n + 1) => e (iterFn h k.val ⟨x, hE x hxE⟩)) with ⟨i, j, hij, heq⟩
+    have hiter : iterFn h i.val ⟨x, hE x hxE⟩ = iterFn h j.val ⟨x, hE x hxE⟩ := he heq
+    have hsplit : j.val = i.val + (j.val - i.val) := by omega
+    rw [hsplit, iterFn_add] at hiter
+    have hfix := iterFn_cancel hh i.val hiter
+    have hpos : ∃ d, j.val - i.val = d + 1 := ⟨j.val - i.val - 1, by omega⟩
+    rcases hpos with ⟨d, hd⟩
+    rw [hd] at hfix
+    have hval : (g (iterFn h d ⟨x, hE x hxE⟩)).val = x :=
+      (congrArg (Subtype.val : {y // W y} → Dom) hfix).symm
+    exact hDisj x (hval ▸ (g (iterFn h d ⟨x, hE x hxE⟩)).property) hxE
+
+  private theorem inj_of_inc {Dom : Type} {A B : Dom → Prop} (hsub : ∀ x, A x → B x) :
+      ∃ f : {x // A x} → {x // B x}, Function.Injective f :=
+    ⟨fun x => ⟨x.val, hsub x.val x.property⟩, fun _ _ h =>
+      Subtype.ext (congrArg (Subtype.val : {x // B x} → Dom) h)⟩
+
+  private theorem inj_of_rel {Dom : Type} {A B : Dom → Prop} {R : Dom → Dom → Prop}
+      (htot : ∀ x, A x → ∃ y, R x y ∧ B y)
+      (hinvf : ∀ x₁ x₂ y, R x₁ y → R x₂ y → x₁ = x₂) :
+      ∃ f : {x // A x} → {x // B x}, Function.Injective f := by
+    classical
+    refine ⟨fun x => ⟨Classical.choose (htot x.val x.property), (Classical.choose_spec (htot x.val x.property)).2⟩, ?_⟩
+    intro x₁ x₂ heq
+    have hy : Classical.choose (htot x₁.val x₁.property) = Classical.choose (htot x₂.val x₂.property) :=
+      congrArg (Subtype.val : {x // B x} → Dom) heq
+    have hr₁ := (Classical.choose_spec (htot x₁.val x₁.property)).1
+    have hr₂ := (Classical.choose_spec (htot x₂.val x₂.property)).1
+    rw [← hy] at hr₂
+    exact Subtype.ext (hinvf x₁.val x₂.val _ hr₁ hr₂)
+
+  private theorem embed_of_noms {Dom : Type} {B : Dom → Prop} {n : Nat}
+      (noms : Fin n → Dom) (hcov : ∀ x, B x → ∃ i : Fin n, x = noms i) :
+      ∃ e : {x // B x} → Fin n, Function.Injective e := by
+    classical
+    refine ⟨fun x => Classical.choose (hcov x.val x.property), ?_⟩
+    intro x₁ x₂ heq
+    dsimp only at heq
+    have h₁ := Classical.choose_spec (hcov x₁.val x₁.property)
+    have h₂ := Classical.choose_spec (hcov x₂.val x₂.property)
+    exact Subtype.ext (by rw [h₁, h₂, heq])
+"#,
+    );
+
+    let _ = writeln!(out, "  theorem {thm_name}");
+    let _ = writeln!(out, "      (Dom : Type)");
+    for &c in &vocab.concepts {
+        let _ = writeln!(out, "      ({} : Dom → Prop)", c_ident(interner, c));
+    }
+    for &r in &vocab.roles {
+        let _ = writeln!(out, "      ({} : Dom → Dom → Prop)", r_ident(interner, r));
+    }
+    for &ind in &vocab.individuals {
+        let _ = writeln!(out, "      ({} : Dom)", ind_ident(interner, ind));
+    }
+    for (id, ax) in &selected {
+        let hname = &ax_hyp_name[id];
+        let prop = render_axiom_nodup(interner, ax)?;
+        let _ = writeln!(out, "      ({hname} : {prop})");
+    }
+    let _ = writeln!(
+        out,
+        "      : ∀ x : Dom, ¬ {} x := by",
+        c_ident(interner, cert.claim)
+    );
+
+    // 1. Emit `hS : ∀ x, S x → W x`, `hE : ∀ x, E x → W x`, and `hDisj : ∀ x, S x → E x → False`.
+    let ax_union = &ax_hyp_name[&union.axiom];
+    let dir_fn = if union_whole_first { "mpr" } else { "mp" };
+    let inj_s = disj_inj("hx", idx_s, union.members.len());
+    let inj_e = disj_inj("hx", idx_e, union.members.len());
+    let _ = writeln!(
+        out,
+        "    have hS : ∀ x : Dom, {} x → {} x := fun x hx => ({ax_union} x).{dir_fn} ({inj_s})",
+        c_ident(interner, target_s),
+        c_ident(interner, whole)
+    );
+    let _ = writeln!(
+        out,
+        "    have hE : ∀ x : Dom, {} x → {} x := fun x hx => ({ax_union} x).{dir_fn} ({inj_e})",
+        c_ident(interner, empty_member),
+        c_ident(interner, whole)
+    );
+    let ax_disj_proj = conj_proj(&ax_hyp_name[&disj_se_id], d_pair_pos, disj_pair_total);
+    if d_swapped {
+        let _ = writeln!(
+            out,
+            "    have hDisj : ∀ x : Dom, {} x → {} x → False := fun x hs he => ({ax_disj_proj}) x he hs",
+            c_ident(interner, target_s),
+            c_ident(interner, empty_member)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    have hDisj : ∀ x : Dom, {} x → {} x → False := {ax_disj_proj}",
+            c_ident(interner, target_s),
+            c_ident(interner, empty_member)
+        );
+    }
+
+    // Helper to replay a path of `Injection` edges into an injective function `fn_name`.
+    let emit_injection_path =
+        |out: &mut String,
+         tag: &str,
+         start: ConceptName,
+         edges: &[crate::population::certificate::Injection]|
+         -> Option<()> {
+            let mut cur_fn = format!("(id : {{x // {} x}} → {{x // {} x}})", c_ident(interner, start), c_ident(interner, start));
+            let mut cur_inj = "(@Function.injective_id _)".to_owned();
+            for (step_idx, edge) in edges.iter().enumerate() {
+                let req = &edge.requirement;
+                let from_c = c_ident(interner, req.from);
+                let to_c = c_ident(interner, req.to);
+                let ax_imp = &ax_hyp_name[&req.implication.axiom];
+                let step_f = format!("{tag}_f_{step_idx}");
+                let step_hf = format!("{tag}_hf_{step_idx}");
+                match (req.role, &edge.injectivity) {
+                    (None, None) => {
+                        let rhs_term =
+                            replay_implication_term(source, &req.implication, ax_imp, "x", "hx")?;
+                        let _ = writeln!(
+                            out,
+                            "    rcases inj_of_inc (fun x (hx : {from_c} x) => {rhs_term}) with ⟨{step_f}, {step_hf}⟩"
+                        );
+                    }
+                    (Some(role), Some(ev)) => {
+                        let rhs_term =
+                            replay_implication_term(source, &req.implication, ax_imp, "x", "hx")?;
+                        let r_app_xy = render_role_app(interner, role, "x", "y");
+                        // Determine whether RHS is `Exists` or `AtLeast(k >= 1)`.
+                        let rhs_concept = {
+                            let ax = source.axiom(req.implication.axiom)?;
+                            let mut cur = match (ax, req.implication.direction) {
+                                (Axiom::SubClassOf(_, r), _) => r,
+                                (Axiom::EquivalentClasses(ps), crate::population::certificate::Direction::Forward) if ps.len() == 2 => &ps[1],
+                                (Axiom::EquivalentClasses(ps), crate::population::certificate::Direction::Reverse) if ps.len() == 2 => &ps[0],
+                                _ => return None,
+                            };
+                            for &cidx in &req.implication.conjuncts {
+                                let Concept::And(ps) = cur else { return None };
+                                cur = ps.get(cidx)?;
+                            }
+                            cur
+                        };
+                        let tot_proof = match rhs_concept {
+                            Concept::Exists(_, _) => {
+                                format!("fun x (hx : {from_c} x) => {rhs_term}")
+                            }
+                            Concept::AtLeast(k, _, _) if *k >= 1 => {
+                                format!(
+                                    "fun x (hx : {from_c} x) => by rcases ({rhs_term}) with ⟨ws, _, hlen, hmem⟩; cases ws with | nil => simp at hlen | cons y _ => exact ⟨y, hmem y (by simp)⟩"
+                                )
+                            }
+                            _ => return None,
+                        };
+                        let ax_char = &ax_hyp_name[&ev.characteristic];
+                        // Build `hinvf : ∀ x₁ x₂ y, R(x₁, y) → R(x₂, y) → x₁ = x₂` from `ax_char` (+ optional `ev.inverse`).
+                        let (r_norm, inv_conv_1, inv_conv_2) = if let Some(inv_id) = ev.inverse {
+                            let ax_inv = &ax_hyp_name[&inv_id];
+                            let Axiom::InverseObjectProperties(a, b) = source.axiom(inv_id)? else {
+                                return None;
+                            };
+                            if role == *a {
+                                (b.invert(), format!("({ax_inv} x₁ y).mp hr₁"), format!("({ax_inv} x₂ y).mp hr₂"))
+                            } else if role == a.invert() {
+                                (*b, format!("({ax_inv} y x₁).mp hr₁"), format!("({ax_inv} y x₂).mp hr₂"))
+                            } else if role == *b {
+                                (a.invert(), format!("({ax_inv} y x₁).mpr hr₁"), format!("({ax_inv} y x₂).mpr hr₂"))
+                            } else if role == b.invert() {
+                                (*a, format!("({ax_inv} x₁ y).mpr hr₁"), format!("({ax_inv} x₂ y).mpr hr₂"))
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            (role, "hr₁".to_owned(), "hr₂".to_owned())
+                        };
+                        let invf_body = match source.axiom(ev.characteristic)? {
+                            Axiom::InverseFunctionalObjectProperty(actual) if r_norm == *actual => {
+                                format!("{ax_char} x₁ x₂ y ({inv_conv_1}) ({inv_conv_2})")
+                            }
+                            Axiom::FunctionalObjectProperty(actual) if r_norm.invert() == *actual => {
+                                format!("{ax_char} y x₁ x₂ ({inv_conv_1}) ({inv_conv_2})")
+                            }
+                            _ => return None,
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    rcases inj_of_rel (R := fun x y => {r_app_xy}) (B := {to_c}) ({tot_proof}) (fun x₁ x₂ y hr₁ hr₂ => {invf_body}) with ⟨{step_f}, {step_hf}⟩"
+                        );
+                    }
+                    _ => return None,
+                }
+                let next_f = format!("{tag}_comp_{step_idx}");
+                let next_hf = format!("{tag}_hcomp_{step_idx}");
+                let _ = writeln!(out, "    let {next_f} := fun x => {step_f} ({cur_fn} x)");
+                let _ = writeln!(
+                    out,
+                    "    have {next_hf} : Function.Injective {next_f} := fun a b hab => {cur_inj} ({step_hf} hab)"
+                );
+                cur_fn = next_f;
+                cur_inj = next_hf;
+            }
+            let _ = writeln!(out, "    let {tag}_path := {cur_fn}");
+            let _ = writeln!(
+                out,
+                "    have {tag}_hpath : Function.Injective {tag}_path := {cur_inj}"
+            );
+            Some(())
+        };
+
+    // 2. Finite path `W ↪ B` and nominal cover `B ↪ Fin n`.
+    emit_injection_path(&mut out, "fin", whole, &cancel.finite_path)?;
+    let n_noms = cover_noms.len();
+    let _ = writeln!(out, "    let noms : Fin {n_noms} → Dom := fun i => match i.val with");
+    for (idx, &ind) in cover_noms.iter().enumerate() {
+        let _ = writeln!(out, "      | {idx} => {}", ind_ident(interner, ind));
+    }
+    let _ = writeln!(out, "      | _ => {}", ind_ident(interner, cover_noms[0]));
+    let ax_bound = &ax_hyp_name[&cancel.finite_bound.implication.axiom];
+    let bound_term = replay_implication_term(
+        source,
+        &cancel.finite_bound.implication,
+        ax_bound,
+        "x",
+        "hx",
+    )?;
+    let cover_case = emit_nominal_cover_case(bound_rhs, "hcov_raw", &cover_noms)?;
+    let _ = writeln!(
+        out,
+        "    rcases embed_of_noms (B := {}) noms (fun x hx => let hcov_raw := {bound_term}; {cover_case}) with ⟨e_nom, he_nom⟩",
+        c_ident(interner, cancel.finite_bound.class)
+    );
+    let _ = writeln!(out, "    let e_all := fun x => e_nom (fin_path x)");
+    let _ = writeln!(
+        out,
+        "    have he_all : Function.Injective e_all := fun a b hab => fin_hpath (he_nom hab)"
+    );
+
+    // 3. Cancellation path `W ↪ S` and empty conclusion `∀ x, ¬ E x`.
+    emit_injection_path(&mut out, "can", whole, &cancel.cancellation_path)?;
+    let _ = writeln!(
+        out,
+        "    have h_empty_0 : ∀ x : Dom, ¬ {} x := pop_cancel_empty hS hE hDisj e_all he_all can_path can_hpath",
+        c_ident(interner, empty_member)
+    );
+
+    // 4. Backward propagation chain from `empty_member` to `cert.claim`.
+    let mut cur_empty = "h_empty_0".to_owned();
+    for (pidx, req) in cert.propagation.iter().rev().enumerate() {
+        let next_empty = format!("h_empty_{}", pidx + 1);
+        let ax_imp = &ax_hyp_name[&req.implication.axiom];
+        let rhs_term = replay_implication_term(source, &req.implication, ax_imp, "x", "hx")?;
+        let from_c = c_ident(interner, req.from);
+        match req.role {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    have {next_empty} : ∀ x : Dom, ¬ {from_c} x := fun x hx => {cur_empty} x ({rhs_term})"
+                );
+            }
+            Some(_) => {
+                let rhs_concept = {
+                    let ax = source.axiom(req.implication.axiom)?;
+                    let mut cur = match (ax, req.implication.direction) {
+                        (Axiom::SubClassOf(_, r), _) => r,
+                        (
+                            Axiom::EquivalentClasses(ps),
+                            crate::population::certificate::Direction::Forward,
+                        ) if ps.len() == 2 => &ps[1],
+                        (
+                            Axiom::EquivalentClasses(ps),
+                            crate::population::certificate::Direction::Reverse,
+                        ) if ps.len() == 2 => &ps[0],
+                        _ => return None,
+                    };
+                    for &cidx in &req.implication.conjuncts {
+                        let Concept::And(ps) = cur else { return None };
+                        cur = ps.get(cidx)?;
+                    }
+                    cur
+                };
+                match rhs_concept {
+                    Concept::Exists(_, _) => {
+                        let _ = writeln!(
+                            out,
+                            "    have {next_empty} : ∀ x : Dom, ¬ {from_c} x := fun x hx => let ⟨y, _, hy⟩ := {rhs_term}; {cur_empty} y hy"
+                        );
+                    }
+                    Concept::AtLeast(k, _, _) if *k >= 1 => {
+                        let _ = writeln!(
+                            out,
+                            "    have {next_empty} : ∀ x : Dom, ¬ {from_c} x := fun x hx => by rcases ({rhs_term}) with ⟨ws, _, hlen, hmem⟩; cases ws with | nil => simp at hlen | cons y _ => exact {cur_empty} y (hmem y (by simp)).2"
+                        );
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        cur_empty = next_empty;
+    }
+
+    let _ = writeln!(out, "    exact {cur_empty}");
+    let _ = writeln!(out, "end {ns_clean}");
+    Some(out)
+}
+
+/// Emit a Lean 4 proof of `∀ x : Dom, lhs(x) ↔ rhs(x)` from a verified
+/// `fibres::certificate::EqualityPath`.
+fn emit_fibre_eq_path(
+    out: &mut String,
+    source: &Ontology,
+    ax_hyp_name: &BTreeMap<AxiomId, String>,
+    path: &crate::population::fibres::certificate::EqualityPath,
+    name: &str,
+) -> Option<()> {
+    let interner = source.interner();
+    let lhs_s = render_concept_nodup(interner, &path.from, "x", 0)?;
+    let rhs_s = render_concept_nodup(interner, &path.to, "x", 0)?;
+    let _ = writeln!(out, "    have {name} : ∀ x : Dom, {lhs_s} ↔ {rhs_s} := by");
+    let _ = writeln!(out, "      intro x");
+    if path.steps.is_empty() {
+        let _ = writeln!(out, "      exact Iff.rfl");
+        return Some(());
+    }
+    let mut cur_name = String::new();
+    for (sidx, step) in path.steps.iter().enumerate() {
+        let s_lhs = render_concept_nodup(interner, &step.from, "x", 0)?;
+        let s_rhs = render_concept_nodup(interner, &step.to, "x", 0)?;
+        let step_h = format!("hs_{sidx}");
+        match step.reason {
+            crate::population::fibres::certificate::EqualityReason::UnaryBoolean => {
+                let _ = writeln!(
+                    out,
+                    "      have {step_h} : {s_lhs} ↔ {s_rhs} := Iff.rfl"
+                );
+            }
+            crate::population::fibres::certificate::EqualityReason::Source(id) => {
+                let Axiom::EquivalentClasses(parts) = source.axiom(id)? else {
+                    return None;
+                };
+                let p_from = parts.iter().position(|c| c == &step.from)?;
+                let p_to = parts.iter().position(|c| c == &step.to)?;
+                let total = parts.len() * (parts.len() - 1) / 2;
+                let (lo, hi, swapped) = if p_from < p_to {
+                    (p_from, p_to, false)
+                } else {
+                    (p_to, p_from, true)
+                };
+                let mut pair_pos = 0usize;
+                'outer: for i in 0..parts.len() {
+                    for j in (i + 1)..parts.len() {
+                        if i == lo && j == hi {
+                            break 'outer;
+                        }
+                        pair_pos += 1;
+                    }
+                }
+                let proj = conj_proj(&ax_hyp_name[&id], pair_pos, total);
+                if swapped {
+                    let _ = writeln!(
+                        out,
+                        "      have {step_h} : {s_lhs} ↔ {s_rhs} := (({proj}) x).symm"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "      have {step_h} : {s_lhs} ↔ {s_rhs} := ({proj}) x"
+                    );
+                }
+            }
+        }
+        if sidx == 0 {
+            cur_name = step_h;
+        } else {
+            let next_c = format!("hc_{sidx}");
+            let _ = writeln!(out, "      have {next_c} := Iff.trans {cur_name} {step_h}");
+            cur_name = next_c;
+        }
+    }
+    let _ = writeln!(out, "      exact {cur_name}");
+    Some(())
+}
+
+/// Emit a Lean 4 proof of `∀ x y : Dom, from(x, y) ↔ to(x, y)` from a verified
+/// `fibres::certificate::RoleEquality`.
+fn emit_fibre_role_eq(
+    out: &mut String,
+    source: &Ontology,
+    ax_hyp_name: &BTreeMap<AxiomId, String>,
+    req: &crate::population::fibres::certificate::RoleEquality,
+    name: &str,
+) -> Option<()> {
+    let interner = source.interner();
+    let s_from = render_role_app(interner, req.from, "x", "y");
+    let s_to = render_role_app(interner, req.to, "x", "y");
+    if let Some(inv_id) = req.inverse_axiom {
+        let ax_inv = &ax_hyp_name[&inv_id];
+        let Axiom::InverseObjectProperties(a, b) = source.axiom(inv_id)? else {
+            return None;
+        };
+        let proof = if req.from == *a && req.to == b.invert() {
+            format!("fun x y => {ax_inv} x y")
+        } else if req.from == a.invert() && req.to == *b {
+            format!("fun x y => {ax_inv} y x")
+        } else if req.from == *b && req.to == a.invert() {
+            format!("fun x y => ({ax_inv} y x).symm")
+        } else if req.from == b.invert() && req.to == *a {
+            format!("fun x y => ({ax_inv} x y).symm")
+        } else {
+            return None;
+        };
+        let _ = writeln!(
+            out,
+            "    have {name} : ∀ x y : Dom, {s_from} ↔ {s_to} := {proof}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    have {name} : ∀ x y : Dom, {s_from} ↔ {s_to} := fun _ _ => Iff.rfl"
+        );
+    }
+    Some(())
+}
+
+/// Export a **zero-`sorry`, zero-custom-`axiom` core-`Init` Lean 4** inconsistency
+/// certificate (`: False`) replaying a verified functional fibre divisibility proof
+/// (`population::fibres::certificate::Verified`) directly from the source ontology's axioms.
+#[must_use]
+pub fn export_verified_fibre_divisibility_lean4(
+    verified: &crate::population::fibres::certificate::Verified,
+    theorem_name: &str,
+) -> Option<String> {
+    let cert = verified.certificate();
+    let source = &cert.source;
+    let interner = source.interner();
+
+    let Concept::Nominal(point_ind) = cert.point_is_singleton.to else {
+        return None;
+    };
+    let Concept::Exists(fibre_role_on_part, fibre_filler) = &cert.partition.from else {
+        return None;
+    };
+    let Concept::Exists(group_q, group_g) = &cert.partition.to else {
+        return None;
+    };
+    if cert.point_degree.filler != Concept::Top || cert.group_degree.filler != Concept::Top {
+        return None;
+    }
+    if cert.divisor == 0 || cert.dividend % cert.divisor == 0 {
+        return None;
+    }
+    let _ = fibre_filler;
+
+    // Collect unique support axioms.
+    let mut support_ids: Vec<AxiomId> = verified.support().to_vec();
+    support_ids.sort_by_key(|id| id.as_u32());
+    support_ids.dedup();
+    let mut ax_hyp_name: BTreeMap<AxiomId, String> = BTreeMap::new();
+    let mut selected: Vec<(AxiomId, &Axiom)> = Vec::with_capacity(support_ids.len());
+    for (idx, id) in support_ids.iter().enumerate() {
+        let ax = source.axiom(*id)?;
+        ax_hyp_name.insert(*id, format!("ax_{idx}"));
+        selected.push((*id, ax));
+    }
+
+    let mut vocab = UsedVocab::new();
+    for (_, ax) in &selected {
+        vocab.visit_axiom(ax);
+    }
+    vocab.individuals.insert(point_ind);
+    if !vocab.data_props.is_empty() {
+        return None;
+    }
+
+    let ns = sanitize_ident("SroiqKernel", theorem_name, 0);
+    let ns_clean = ns.strip_suffix("_0").unwrap_or(&ns);
+    let thm_ident = sanitize_ident("", theorem_name, 0);
+    let thm_clean = thm_ident
+        .trim_start_matches('_')
+        .strip_suffix("_0")
+        .unwrap_or(&thm_ident);
+    let thm_name = if thm_clean.is_empty() {
+        "fibre_divisibility_inconsistent"
+    } else {
+        thm_clean
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "-- Auto-generated by SROIQ kernel_cert (Track 12: Functional Fibre Divisibility)"
+    );
+    let _ = writeln!(
+        out,
+        "-- Target: Lean 4 (core Init only, zero Mathlib, zero gaps, zero custom assumptions)"
+    );
+    let _ = writeln!(out, "namespace {ns_clean}");
+    out.push_str(
+        r#"  private theorem nodup_le_of_sub {α : Type} [DecidableEq α] :
+      ∀ {xs ys : List α}, xs.Nodup → (∀ x ∈ xs, x ∈ ys) → xs.length ≤ ys.length
+    | [], _, _, _ => Nat.zero_le _
+    | a :: xs, ys, hnd, hsub => by
+        have ha : a ∈ ys := hsub a (by simp)
+        have hnd_xs : xs.Nodup := (List.nodup_cons.mp hnd).2
+        have ha_not_xs : a ∉ xs := (List.nodup_cons.mp hnd).1
+        have hsub_erase : ∀ x ∈ xs, x ∈ ys.erase a := by
+          intro x hx
+          have hne : x ≠ a := fun h => ha_not_xs (h ▸ hx)
+          exact (List.mem_erase_of_ne hne).mpr (hsub x (by simp [hx]))
+        have ih := nodup_le_of_sub hnd_xs hsub_erase
+        have herase_len : (ys.erase a).length + 1 = ys.length := by
+          have hlen := List.length_erase_of_mem ha
+          have hpos : 0 < ys.length := List.length_pos_of_mem ha
+          omega
+        simp only [List.length_cons]
+        omega
+
+  private theorem len_filter_add {α : Type} (p : α → Bool) :
+      ∀ (xs : List α), (xs.filter p).length + (xs.filter (fun x => !p x)).length = xs.length
+    | [] => rfl
+    | a :: xs => by
+        have ih := len_filter_add p xs
+        cases hp : p a <;> simp [List.filter, hp] <;> omega
+
+  private theorem filter_len_exact {Dom : Type} [DecidableEq Dom]
+      {L : List Dom} (hnd : L.Nodup) (P : Dom → Prop) [DecidablePred P] {n : Nat}
+      (hcov : ∀ x, P x → x ∈ L)
+      (hmin : ∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ n ∧ ∀ y ∈ ys, P y)
+      (hmax : ∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, P y) → ys.length ≤ n) :
+      (L.filter (fun x => decide (P x))).length = n := by
+    let F := L.filter (fun x => decide (P x))
+    have hle : F.length ≤ n := hmax F (hnd.filter _) (fun y hy => of_decide_eq_true (List.mem_filter.mp hy).2)
+    rcases hmin with ⟨ys, hys_nd, hys_ge, hys_P⟩
+    have hsub : ∀ y ∈ ys, y ∈ F := fun y hy => List.mem_filter.mpr ⟨hcov y (hys_P y hy), decide_eq_true (hys_P y hy)⟩
+    exact Nat.le_antisymm hle (Nat.le_trans hys_ge (nodup_le_of_sub hys_nd hsub))
+
+  private theorem fibre_dvd_aux {Dom : Type} (n : Nat) (hn : 0 < n) (q : Dom → Dom → Prop)
+      (hfunc : ∀ x g₁ g₂, q x g₁ → q x g₂ → g₁ = g₂) :
+      ∀ (k : Nat) (L : List Dom) (G : Dom → Prop),
+        L.length ≤ k → L.Nodup →
+        (∀ x ∈ L, ∃ g, G g ∧ q x g) →
+        (∀ x g, G g → q x g → x ∈ L) →
+        (∀ g, G g →
+          (∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ n ∧ ∀ y ∈ ys, q y g) ∧
+          (∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, q y g) → ys.length ≤ n)) →
+        n ∣ L.length
+    | 0, L, _, hlen, _, _, _, _ => by rw [Nat.eq_zero_of_le_zero hlen]; exact ⟨0, by simp⟩
+    | k + 1, L, G, hlen, hnd, htot, hcov, hdeg => by
+        classical
+        cases L with
+        | nil => exact ⟨0, by simp⟩
+        | cons a rest =>
+            rcases htot a (by simp) with ⟨g₀, hGg₀, _⟩
+            let p : Dom → Bool := fun x => decide (q x g₀)
+            let F := (a :: rest).filter p
+            let L' := (a :: rest).filter (fun x => !p x)
+            have hsplit : F.length + L'.length = (a :: rest).length := len_filter_add p (a :: rest)
+            have hF_len : F.length = n := by
+              rcases hdeg g₀ hGg₀ with ⟨hmin, hmax⟩
+              exact filter_len_exact hnd (fun x => q x g₀) (fun x hx => hcov x g₀ hGg₀ hx) hmin hmax
+            have hL'_len : L'.length ≤ k := by omega
+            let G' : Dom → Prop := fun g => G g ∧ g ≠ g₀
+            have htot' : ∀ x ∈ L', ∃ g, G' g ∧ q x g := by
+              intro x hx
+              have hx0 := (List.mem_filter.mp hx).1
+              have hnotg₀ : ¬ q x g₀ := by
+                have hbf := (List.mem_filter.mp hx).2
+                simp only [p, Bool.not_eq_true', decide_eq_false_iff_not] at hbf
+                exact hbf
+              rcases htot x hx0 with ⟨g, hGg, hqxg⟩
+              exact ⟨g, ⟨hGg, fun heq => hnotg₀ (heq ▸ hqxg)⟩, hqxg⟩
+            have hcov' : ∀ x g, G' g → q x g → x ∈ L' := by
+              intro x g ⟨hGg, hne⟩ hqxg
+              have hnotg₀ : ¬ q x g₀ := fun hq0 => hne (hfunc x g g₀ hqxg hq0)
+              exact List.mem_filter.mpr ⟨hcov x g hGg hqxg, by simp [p, hnotg₀]⟩
+            rcases fibre_dvd_aux n hn q hfunc k L' G' hL'_len (hnd.filter _) htot' hcov' (fun g ⟨hGg, _⟩ => hdeg g hGg) with ⟨qc, hqc⟩
+            refine ⟨qc + 1, ?_⟩
+            rw [Nat.mul_add, Nat.mul_one]
+            omega
+
+  private theorem fibre_div_contra {Dom : Type} {m n : Nat} (hn : 0 < n) (hrem : m % n ≠ 0)
+      (p₀ : Dom) (G : Dom → Prop) (r q : Dom → Dom → Prop)
+      (hfunc : ∀ x g₁ g₂, q x g₁ → q x g₂ → g₁ = g₂)
+      (hpt_min : ∃ L : List Dom, L.Nodup ∧ L.length ≥ m ∧ ∀ x ∈ L, r x p₀)
+      (hpt_max : ∀ L : List Dom, L.Nodup → (∀ x ∈ L, r x p₀) → L.length ≤ m)
+      (hpart : ∀ x, r x p₀ ↔ ∃ g, G g ∧ q x g)
+      (hgrp_deg : ∀ g, G g →
+        (∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ n ∧ ∀ y ∈ ys, q y g) ∧
+        (∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, q y g) → ys.length ≤ n)) : False := by
+    rcases hpt_min with ⟨L, hnd, hge, hL_r⟩
+    have hlen : L.length = m := Nat.le_antisymm (hpt_max L hnd hL_r) hge
+    have hL_all : ∀ x, r x p₀ → x ∈ L := fun x hrx => Classical.byContradiction fun hnot => by
+      have hsub' : ∀ y ∈ (x :: L), r y p₀ := fun y hy =>
+        (List.mem_cons.mp hy).elim (fun h => h ▸ hrx) (hL_r y)
+      have := hpt_max (x :: L) (List.nodup_cons.mpr ⟨hnot, hnd⟩) hsub'
+      simp only [List.length_cons] at this
+      omega
+    have hdvd := fibre_dvd_aux n hn q hfunc L.length L G (Nat.le_refl _) hnd
+      (fun x hx => (hpart x).mp (hL_r x hx))
+      (fun x g hGg hqxg => hL_all x ((hpart x).mpr ⟨g, hGg, hqxg⟩)) hgrp_deg
+    rw [hlen] at hdvd
+    exact hrem (Nat.mod_eq_zero_of_dvd hdvd)
+"#,
+    );
+
+    let _ = writeln!(out, "  theorem {thm_name}");
+    let _ = writeln!(out, "      (Dom : Type)");
+    for &c in &vocab.concepts {
+        let _ = writeln!(out, "      ({} : Dom → Prop)", c_ident(interner, c));
+    }
+    for &r in &vocab.roles {
+        let _ = writeln!(out, "      ({} : Dom → Dom → Prop)", r_ident(interner, r));
+    }
+    for &ind in &vocab.individuals {
+        let _ = writeln!(out, "      ({} : Dom)", ind_ident(interner, ind));
+    }
+    for (id, ax) in &selected {
+        let hname = &ax_hyp_name[id];
+        let prop = render_axiom_nodup(interner, ax)?;
+        let _ = writeln!(out, "      ({hname} : {prop})");
+    }
+    let _ = writeln!(out, "      : False := by");
+
+    // 1. Replay the four concept equality paths and three role equalities.
+    emit_fibre_eq_path(&mut out, source, &ax_hyp_name, &cert.point_is_singleton, "heq_pt")?;
+    emit_fibre_eq_path(&mut out, source, &ax_hyp_name, &cert.partition, "heq_part")?;
+    emit_fibre_eq_path(
+        &mut out,
+        source,
+        &ax_hyp_name,
+        &cert.fibre_filler_is_singleton,
+        "heq_ff",
+    )?;
+    emit_fibre_eq_path(&mut out, source, &ax_hyp_name, &cert.group_equality, "heq_grp")?;
+    emit_fibre_role_eq(&mut out, source, &ax_hyp_name, &cert.fibre_role, "hreq_fib")?;
+    emit_fibre_role_eq(&mut out, source, &ax_hyp_name, &cert.group_role, "hreq_grp")?;
+    emit_fibre_role_eq(
+        &mut out,
+        source,
+        &ax_hyp_name,
+        &cert.functionality.role_equality,
+        "hreq_func",
+    )?;
+
+    // Helper to extract `(min_term, max_term)` from a `Degree` given a subject witness term `subj_x` and `h_subj`.
+    let extract_degree_terms = |deg: &crate::population::fibres::certificate::Degree,
+                                x_var: &str,
+                                h_subj: &str|
+     -> Option<(String, String)> {
+        let ax_id = deg.axiom;
+        let ax_h = &ax_hyp_name[&ax_id];
+        let ax = source.axiom(ax_id)?;
+        let (base_term, restriction) = match (ax, &deg.source) {
+            (Axiom::SubClassOf(_, r), crate::population::fibres::certificate::DegreeSource::SubClass) => {
+                (format!("({ax_h} {x_var} {h_subj})"), r)
+            }
+            (
+                Axiom::EquivalentClasses(parts),
+                crate::population::fibres::certificate::DegreeSource::Equivalent {
+                    subject,
+                    restriction,
+                },
+            ) => {
+                let total = parts.len() * (parts.len() - 1) / 2;
+                let (lo, hi, swapped) = if subject < restriction {
+                    (*subject, *restriction, false)
+                } else {
+                    (*restriction, *subject, true)
+                };
+                let mut pair_pos = 0usize;
+                'outer: for i in 0..parts.len() {
+                    for j in (i + 1)..parts.len() {
+                        if i == lo && j == hi {
+                            break 'outer;
+                        }
+                        pair_pos += 1;
+                    }
+                }
+                let proj = conj_proj(ax_h, pair_pos, total);
+                let dir = if swapped { "mpr" } else { "mp" };
+                (format!("((({proj}) {x_var}).{dir} {h_subj})"), parts.get(*restriction)?)
+            }
+            (Axiom::ClassAssertion(r, _), crate::population::fibres::certificate::DegreeSource::Assertion) => {
+                (ax_h.clone(), r)
+            }
+            _ => return None,
+        };
+        let min_t = project_conjunct_path(base_term.clone(), restriction, &deg.minimum_path)?;
+        let max_t = project_conjunct_path(base_term, restriction, &deg.maximum_path)?;
+        Some((min_t, max_t))
+    };
+
+    let p0_s = ind_ident(interner, point_ind);
+    let g_prop_g = render_concept_nodup(interner, group_g, "g", 0)?;
+    let r_part_xp0 = render_role_app(interner, *fibre_role_on_part, "x", &p0_s);
+    let r_part_xy = render_role_app(interner, *fibre_role_on_part, "x", "y");
+    let q_xy = render_role_app(interner, *group_q, "x", "y");
+    let m = cert.dividend;
+    let n = cert.divisor;
+
+    // 2. Point degree at `p0_s`: convert `point_degree` (over `point_degree.role` from `p0_s` to `x`)
+    //    into `r x p0_s` where `r := fibre_role_on_part` (linked via `hreq_fib : point_degree.role.invert() ↔ fibre_role_on_part`!).
+    let (pt_min_t, pt_max_t) =
+        extract_degree_terms(&cert.point_degree, &p0_s, &format!("((heq_pt {p0_s}).mpr rfl)"))?;
+    // Check orientation of `cert.fibre_role`: `from` is `point_degree.role.invert()`, `to` is `fibre_role_on_part`.
+    let _ = writeln!(
+        out,
+        "    have hpt_min : ∃ L : List Dom, L.Nodup ∧ L.length ≥ {m} ∧ ∀ x ∈ L, {r_part_xp0} := by"
+    );
+    let _ = writeln!(out, "      rcases ({pt_min_t}) with ⟨L, hnd, hge, hmem⟩");
+    let _ = writeln!(
+        out,
+        "      exact ⟨L, hnd, hge, fun x hx => (hreq_fib x {p0_s}).mp (hmem x hx).1⟩"
+    );
+    let _ = writeln!(
+        out,
+        "    have hpt_max : ∀ L : List Dom, L.Nodup → (∀ x ∈ L, {r_part_xp0}) → L.length ≤ {m} := fun L hnd hmem => ({pt_max_t}) L hnd (fun x hx => ⟨(hreq_fib x {p0_s}).mpr (hmem x hx), trivial⟩)"
+    );
+
+    // 3. Partition: `∀ x, r x p0 ↔ ∃ g, G g ∧ q x g`.
+    let _ = writeln!(
+        out,
+        "    have hpart : ∀ x : Dom, {r_part_xp0} ↔ ∃ g : Dom, ({g_prop_g}) ∧ {} := by",
+        render_role_app(interner, *group_q, "x", "g")
+    );
+    let _ = writeln!(out, "      intro x");
+    let _ = writeln!(out, "      constructor");
+    let _ = writeln!(out, "      · intro hrx");
+    let _ = writeln!(
+        out,
+        "        rcases (heq_part x).mp ⟨{p0_s}, hrx, (heq_ff {p0_s}).mpr rfl⟩ with ⟨g, hq, hg⟩"
+    );
+    let _ = writeln!(out, "        exact ⟨g, hg, hq⟩");
+    let _ = writeln!(out, "      · rintro ⟨g, hg, hq⟩");
+    let _ = writeln!(
+        out,
+        "        rcases (heq_part x).mpr ⟨g, hq, hg⟩ with ⟨y, hry, hy⟩"
+    );
+    let _ = writeln!(out, "        have hyeq : y = {p0_s} := (heq_ff y).mp hy");
+    let _ = writeln!(out, "        exact hyeq ▸ hry");
+
+    // 4. Functionality of `q`: `∀ x g₁ g₂, q x g₁ → q x g₂ → g₁ = g₂`.
+    let ax_func = &ax_hyp_name[&cert.functionality.axiom];
+    let _ = writeln!(
+        out,
+        "    have hfunc : ∀ x g₁ g₂ : Dom, {} → {} → g₁ = g₂ := fun x g₁ g₂ h1 h2 => {ax_func} x g₁ g₂ ((hreq_func x g₁).mp h1) ((hreq_func x g₂).mp h2)",
+        render_role_app(interner, *group_q, "x", "g₁"),
+        render_role_app(interner, *group_q, "x", "g₂")
+    );
+
+    // 5. Group degree on `G`: every `g` with `G g` has exact `n` distinct `q`-predecessors.
+    let (grp_min_t, grp_max_t) =
+        extract_degree_terms(&cert.group_degree, "g", "((heq_grp g).mp hg)")?;
+    let _ = writeln!(
+        out,
+        "    have hgrp_deg : ∀ g : Dom, ({g_prop_g}) → (∃ ys : List Dom, ys.Nodup ∧ ys.length ≥ {n} ∧ ∀ y ∈ ys, {}) ∧ (∀ ys : List Dom, ys.Nodup → (∀ y ∈ ys, {}) → ys.length ≤ {n}) := by",
+        render_role_app(interner, *group_q, "y", "g"),
+        render_role_app(interner, *group_q, "y", "g")
+    );
+    let _ = writeln!(out, "      intro g hg");
+    let _ = writeln!(out, "      constructor");
+    let _ = writeln!(out, "      · rcases ({grp_min_t}) with ⟨ys, hnd, hge, hmem⟩");
+    let _ = writeln!(
+        out,
+        "        exact ⟨ys, hnd, hge, fun y hy => (hreq_grp y g).mp (hmem y hy).1⟩"
+    );
+    let _ = writeln!(
+        out,
+        "      · exact fun ys hnd hmem => ({grp_max_t}) ys hnd (fun y hy => ⟨(hreq_grp y g).mpr (hmem y hy), trivial⟩)"
+    );
+
+    // 6. Close with `fibre_div_contra`!
+    let _ = writeln!(
+        out,
+        "    exact fibre_div_contra (m := {m}) (n := {n}) (by omega) (by omega) {p0_s} (fun g => {g_prop_g}) (fun x y => {r_part_xy}) (fun x y => {q_xy}) hfunc hpt_min hpt_max hpart hgrp_deg"
+    );
+    let _ = writeln!(out, "end {ns_clean}");
+    Some(out)
 }

@@ -35,7 +35,8 @@ use sroiq_syntax::{
 use crate::explanation::Proof;
 use crate::finite_model::Interpretation;
 pub use crate::kernel_cert::{
-    export_verified_class_assertion_lean4, export_verified_inconsistency_lean4,
+    export_verified_class_assertion_lean4, export_verified_fibre_divisibility_lean4,
+    export_verified_inconsistency_lean4, export_verified_population_cancellation_lean4,
     export_verified_proof_lean4, export_verified_subsumption_lean4,
 };
 use crate::proof::{Justification, ProofConclusion};
@@ -1409,5 +1410,265 @@ mod tests {
         assert!(!lean_dt.contains("sorry"));
         assert!(!lean_dt.contains("axiom "));
         assert!(lean_dt.contains("omega"));
+    }
+
+    #[test]
+    fn track12_kernel_cert_unzoned_datetime_binary_cyclic_regex_and_algebraic() {
+        use sroiq_syntax::datatype::{DataRange, Datatype, Facet, Literal};
+        use std::sync::Arc;
+
+        let print_certs = std::env::var("SROIQ_PRINT_TRACK12_CERTS").is_ok();
+
+        // 1. Mixed zoned/unzoned xsd:dateTime (±14h XSD 1.1 §3.3.7.4 partial-order clash).
+        let mut dt_ont = Ontology::new();
+        let a = dt_ont.interner_mut().intern_concept("http://ex.org/A");
+        let ts = dt_ont.interner_mut().intern_data_property("http://ex.org/ts");
+        let x = dt_ont.interner_mut().intern_individual("http://ex.org/x");
+        let ge_zoned = DataRange::Restriction {
+            base: Datatype::DateTime,
+            facets: vec![(
+                Facet::MinInclusive,
+                Literal::typed("2025-01-01T10:00:00Z", Datatype::DateTime),
+            )],
+        };
+        let le_unzoned = DataRange::Restriction {
+            base: Datatype::DateTime,
+            facets: vec![(
+                Facet::MaxInclusive,
+                Literal::typed("2025-01-01T20:00:00", Datatype::DateTime),
+            )],
+        };
+        dt_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(a),
+            Concept::DataSomeValuesFrom(ts, ge_zoned),
+        ));
+        dt_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(a),
+            Concept::DataAllValuesFrom(ts, le_unzoned),
+        ));
+        dt_ont.add_axiom(Axiom::ClassAssertion(Concept::named(a), x));
+        let lean_unzoned =
+            export_verified_inconsistency_lean4(&dt_ont, None, "datetime_unzoned_partial_clash")
+                .expect("mixed zoned/unzoned ±14h clash must export kernel Lean 4 proof");
+        assert!(!lean_unzoned.contains("sorry") && !lean_unzoned.contains("axiom "));
+
+        // Verify satisfiable mixed zoned/unzoned interval fails closed (`None`)!
+        let mut dt_sat = Ontology::new();
+        let a_s = dt_sat.interner_mut().intern_concept("http://ex.org/A");
+        let ts_s = dt_sat.interner_mut().intern_data_property("http://ex.org/ts");
+        let x_s = dt_sat.interner_mut().intern_individual("http://ex.org/x");
+        dt_sat.add_axiom(Axiom::SubClassOf(
+            Concept::named(a_s),
+            Concept::DataSomeValuesFrom(
+                ts_s,
+                DataRange::Restriction {
+                    base: Datatype::DateTime,
+                    facets: vec![(
+                        Facet::MinInclusive,
+                        Literal::typed("2025-01-01T00:00:00Z", Datatype::DateTime),
+                    )],
+                },
+            ),
+        ));
+        dt_sat.add_axiom(Axiom::SubClassOf(
+            Concept::named(a_s),
+            Concept::DataAllValuesFrom(
+                ts_s,
+                DataRange::Restriction {
+                    base: Datatype::DateTime,
+                    facets: vec![(
+                        Facet::MaxInclusive,
+                        Literal::typed("2025-01-01T20:00:00", Datatype::DateTime),
+                    )],
+                },
+            ),
+        ));
+        dt_sat.add_axiom(Axiom::ClassAssertion(Concept::named(a_s), x_s));
+        assert!(
+            export_verified_inconsistency_lean4(&dt_sat, None, "datetime_sat_must_fail").is_none(),
+            "satisfiable mixed zoned/unzoned interval must NOT export an inconsistency proof"
+        );
+
+        // 2. xsd:hexBinary length + OneOf clash (canonical case-insensitive byte decoding).
+        let mut hex_ont = Ontology::new();
+        let h_cls = hex_ont.interner_mut().intern_concept("http://ex.org/HexItem");
+        let h_dp = hex_ont.interner_mut().intern_data_property("http://ex.org/digest");
+        let h_ind = hex_ont.interner_mut().intern_individual("http://ex.org/item1");
+        hex_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(h_cls),
+            Concept::DataSomeValuesFrom(
+                h_dp,
+                DataRange::OneOf(vec![
+                    Literal::typed("0aFF", Datatype::HexBinary),
+                    Literal::typed("deadbeef", Datatype::HexBinary),
+                ]),
+            ),
+        ));
+        hex_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(h_cls),
+            Concept::DataAllValuesFrom(
+                h_dp,
+                DataRange::Restriction {
+                    base: Datatype::HexBinary,
+                    facets: vec![(Facet::MinLength, Literal::int_literal("5"))],
+                },
+            ),
+        ));
+        hex_ont.add_axiom(Axiom::ClassAssertion(Concept::named(h_cls), h_ind));
+        let lean_hex =
+            export_verified_inconsistency_lean4(&hex_ont, None, "hex_binary_oneof_len_clash")
+                .expect("xsd:hexBinary OneOf+minLength clash must export kernel Lean 4 proof");
+        assert!(!lean_hex.contains("sorry") && !lean_hex.contains("axiom "));
+
+        // 3. xsd:base64Binary functional clash (`"AQI="` = [1, 2] vs `"AQM="` = [1, 3]).
+        let mut b64_ont = Ontology::new();
+        let b_dp = b64_ont.interner_mut().intern_data_property("http://ex.org/token");
+        let b_ind = b64_ont.interner_mut().intern_individual("http://ex.org/tok1");
+        b64_ont.add_axiom(Axiom::FunctionalDataProperty(b_dp));
+        b64_ont.add_axiom(Axiom::DataPropertyAssertion(
+            b_dp,
+            b_ind,
+            Literal::typed("AQI=", Datatype::Base64Binary),
+        ));
+        b64_ont.add_axiom(Axiom::DataPropertyAssertion(
+            b_dp,
+            b_ind,
+            Literal::typed("AQM=", Datatype::Base64Binary),
+        ));
+        let lean_b64 =
+            export_verified_inconsistency_lean4(&b64_ont, None, "base64_binary_func_clash")
+                .expect("xsd:base64Binary functional clash must export kernel Lean 4 proof");
+        assert!(!lean_b64.contains("sorry") && !lean_b64.contains("axiom "));
+
+        // 4. Cyclic multi-pattern `(ab)* ∩ (abc)*` with `minLength=1, maxLength=5`!
+        //    Both languages share `""` (len 0) and are cyclic, yet NO length in 1..=5 matches both!
+        let mut cyc_ont = Ontology::new();
+        let c_cls = cyc_ont.interner_mut().intern_concept("http://ex.org/Code");
+        let c_dp = cyc_ont.interner_mut().intern_data_property("http://ex.org/code");
+        let c_ind = cyc_ont.interner_mut().intern_individual("http://ex.org/c1");
+        cyc_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(c_cls),
+            Concept::DataSomeValuesFrom(
+                c_dp,
+                DataRange::Restriction {
+                    base: Datatype::String,
+                    facets: vec![
+                        (Facet::Pattern, Literal::typed("(ab)*", Datatype::String)),
+                        (Facet::MinLength, Literal::int_literal("1")),
+                    ],
+                },
+            ),
+        ));
+        cyc_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(c_cls),
+            Concept::DataAllValuesFrom(
+                c_dp,
+                DataRange::Restriction {
+                    base: Datatype::String,
+                    facets: vec![
+                        (Facet::Pattern, Literal::typed("(abc)*", Datatype::String)),
+                        (Facet::MaxLength, Literal::int_literal("5")),
+                    ],
+                },
+            ),
+        ));
+        cyc_ont.add_axiom(Axiom::ClassAssertion(Concept::named(c_cls), c_ind));
+        let lean_cyc = export_verified_inconsistency_lean4(
+            &cyc_ont,
+            None,
+            "cyclic_multi_pattern_len_clash",
+        )
+        .expect("cyclic multi-pattern + [minLength, maxLength] clash must export kernel Lean 4 proof");
+        assert!(!lean_cyc.contains("sorry") && !lean_cyc.contains("axiom "));
+
+        // 5. Direct Lean 4 export of a verified finite-population cancellation certificate!
+        let mut pop_ont = Ontology::new();
+        let w = pop_ont.interner_mut().intern_concept("http://ex.org/W");
+        let s = pop_ont.interner_mut().intern_concept("http://ex.org/S");
+        let e = pop_ont.interner_mut().intern_concept("http://ex.org/E");
+        let r = pop_ont.interner_mut().intern_role("http://ex.org/r");
+        let o1 = pop_ont.interner_mut().intern_individual("http://ex.org/o1");
+        let o2 = pop_ont.interner_mut().intern_individual("http://ex.org/o2");
+        pop_ont.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::named(w),
+            Concept::or(vec![Concept::named(s), Concept::named(e)]),
+        ]));
+        pop_ont.add_axiom(Axiom::DisjointClasses(vec![
+            Concept::named(s),
+            Concept::named(e),
+        ]));
+        pop_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(w),
+            Concept::or(vec![Concept::Nominal(o1), Concept::Nominal(o2)]),
+        ));
+        pop_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(w),
+            Concept::exists(Role::Atomic(r), Concept::named(s)),
+        ));
+        pop_ont.add_axiom(Axiom::InverseFunctionalObjectProperty(Role::Atomic(r)));
+        let pop_analysis =
+            crate::population::derive(Arc::new(pop_ont), crate::population::Limits::default());
+        let verified_empty = pop_analysis
+            .empty
+            .get(&e)
+            .expect("population cancellation must certify E empty");
+        let lean_pop = export_verified_population_cancellation_lean4(
+            verified_empty,
+            "population_cancellation_empty_e",
+        )
+        .expect("population cancellation must export standalone Lean 4 proof");
+        assert!(!lean_pop.contains("sorry") && !lean_pop.contains("axiom "));
+
+        // 6. Direct Lean 4 export of a verified functional fibre divisibility certificate!
+        let mut fib_ont = Ontology::new();
+        let p = fib_ont.interner_mut().intern_concept("http://ex.org/Point");
+        let g = fib_ont.interner_mut().intern_concept("http://ex.org/Group");
+        let r_f = fib_ont.interner_mut().intern_role("http://ex.org/inPoint");
+        let q_f = fib_ont.interner_mut().intern_role("http://ex.org/inGroup");
+        let p0 = fib_ont.interner_mut().intern_individual("http://ex.org/p0");
+        fib_ont.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::named(p),
+            Concept::Nominal(p0),
+        ]));
+        fib_ont.add_axiom(Axiom::ClassAssertion(
+            Concept::and(vec![
+                Concept::AtLeast(5, Role::Inverse(r_f), Box::new(Concept::Top)),
+                Concept::AtMost(5, Role::Inverse(r_f), Box::new(Concept::Top)),
+            ]),
+            p0,
+        ));
+        fib_ont.add_axiom(Axiom::EquivalentClasses(vec![
+            Concept::exists(Role::Atomic(r_f), Concept::named(p)),
+            Concept::exists(Role::Atomic(q_f), Concept::named(g)),
+        ]));
+        fib_ont.add_axiom(Axiom::FunctionalObjectProperty(Role::Atomic(q_f)));
+        fib_ont.add_axiom(Axiom::SubClassOf(
+            Concept::named(g),
+            Concept::and(vec![
+                Concept::AtLeast(2, Role::Inverse(q_f), Box::new(Concept::Top)),
+                Concept::AtMost(2, Role::Inverse(q_f), Box::new(Concept::Top)),
+            ]),
+        ));
+        let fib_analysis =
+            crate::population::derive(Arc::new(fib_ont), crate::population::Limits::default());
+        let verified_fib = fib_analysis
+            .divisibility
+            .as_ref()
+            .expect("fibre divisibility (5 % 2 != 0) must certify inconsistency");
+        let lean_fib = export_verified_fibre_divisibility_lean4(
+            verified_fib,
+            "fibre_divisibility_5_mod_2",
+        )
+        .expect("fibre divisibility must export standalone Lean 4 proof");
+        assert!(!lean_fib.contains("sorry") && !lean_fib.contains("axiom "));
+
+        if print_certs {
+            println!("=== CERT 1: UNZONED DATETIME ===\n{lean_unzoned}");
+            println!("=== CERT 2: HEX BINARY ===\n{lean_hex}");
+            println!("=== CERT 3: BASE64 BINARY ===\n{lean_b64}");
+            println!("=== CERT 4: CYCLIC MULTI PATTERN ===\n{lean_cyc}");
+            println!("=== CERT 5: POPULATION CANCELLATION ===\n{lean_pop}");
+            println!("=== CERT 6: FIBRE DIVISIBILITY ===\n{lean_fib}");
+        }
     }
 }

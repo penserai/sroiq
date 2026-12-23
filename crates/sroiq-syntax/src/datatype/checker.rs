@@ -1175,7 +1175,8 @@ impl HexBinaryChecker {
 
     /// Bytewise-equal value comparison (case-insensitive on the
     /// hex digits — `"DEADBEEF"` ≡ `"deadbeef"` per XSD 1.1).
-    pub(super) fn value_decode(lexical: &str) -> Option<Vec<u8>> {
+    #[must_use]
+    pub fn value_decode(lexical: &str) -> Option<Vec<u8>> {
         let trimmed = lexical.trim();
         if trimmed.is_empty() {
             return Some(Vec::new());
@@ -1330,7 +1331,8 @@ impl Base64BinaryChecker {
         ((stripped.len() as u64) / 4) * 3 - pad
     }
 
-    pub(super) fn value_decode(lexical: &str) -> Option<Vec<u8>> {
+    #[must_use]
+    pub fn value_decode(lexical: &str) -> Option<Vec<u8>> {
         if !Self::is_valid_lexical_inner(lexical) {
             return None;
         }

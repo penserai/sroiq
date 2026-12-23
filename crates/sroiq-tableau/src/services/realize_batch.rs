@@ -17,6 +17,7 @@ impl ReasonerSession {
         unresolved: Vec<(IndividualName, ConceptName)>,
         probe_order: &[ConceptName],
         told: &crate::told::ToldFacts,
+        finite_batch_unsupported: bool,
         token: &CancellationToken,
     ) -> Result<FxSet<(IndividualName, ConceptName)>, ReasonerError> {
         const SMALL_BATCH_THRESHOLD: usize = 128;
@@ -25,7 +26,8 @@ impl ReasonerSession {
         const MAX_TOTAL_ATTEMPTS: usize = 64;
 
         if unresolved.len() <= SMALL_BATCH_THRESHOLD
-            || (!self.compiled().is_syntactically_horn()
+            || (!finite_batch_unsupported
+                && !self.compiled().is_syntactically_horn()
                 && self.conditioned_models
                 && self.finite_model_selected())
         {
@@ -159,6 +161,14 @@ impl ReasonerSession {
         }
 
         let mut total_attempts = 0usize;
+        let max_total_attempts = if reusable_base.is_none()
+            && !canonical_model_valid
+            && batch_base.individual_count > 256
+        {
+            8
+        } else {
+            MAX_TOTAL_ATTEMPTS
+        };
 
         // Pass 0 (Track 7A): cross-class chunked mega-batch over all unresolved
         // pairs absent from `model_pos_labels`. On ontologies with hundreds or
@@ -179,17 +189,17 @@ impl ReasonerSession {
                     }
                 }
             }
-            const MAX_MEGA_ATTEMPTS: usize = 16;
+            let max_mega_attempts = max_total_attempts.min(16);
             const MAX_MEGA_CHUNK_ATTEMPTS: usize = 4;
             for chunk in mega_pairs.chunks(CHUNK_SIZE) {
-                if total_attempts >= MAX_MEGA_ATTEMPTS {
+                if total_attempts >= max_mega_attempts {
                     break;
                 }
                 let mut pending = vec![(0usize, chunk.len())];
                 let mut chunk_attempts = 0usize;
                 while let Some((start, end)) = pending.pop() {
                     if chunk_attempts >= MAX_MEGA_CHUNK_ATTEMPTS
-                        || total_attempts >= MAX_MEGA_ATTEMPTS
+                        || total_attempts >= max_mega_attempts
                     {
                         break;
                     }
@@ -288,7 +298,7 @@ impl ReasonerSession {
         }
 
         'classes: for &class in probe_order {
-            if total_attempts >= MAX_TOTAL_ATTEMPTS {
+            if total_attempts >= max_total_attempts {
                 break;
             }
             let Some(mut inds) = by_class.swap_remove(&class) else {
@@ -320,13 +330,13 @@ impl ReasonerSession {
             }
 
             for chunk in pairs.chunks(CHUNK_SIZE) {
-                if total_attempts >= MAX_TOTAL_ATTEMPTS {
+                if total_attempts >= max_total_attempts {
                     break 'classes;
                 }
                 let mut pending = vec![(0usize, chunk.len())];
                 let mut chunk_attempts = 0usize;
                 while let Some((start, end)) = pending.pop() {
-                    if chunk_attempts >= MAX_CHUNK_ATTEMPTS || total_attempts >= MAX_TOTAL_ATTEMPTS
+                    if chunk_attempts >= MAX_CHUNK_ATTEMPTS || total_attempts >= max_total_attempts
                     {
                         break;
                     }

@@ -405,6 +405,26 @@ fn bounded_coordinate_parts(
 #[must_use]
 pub fn parse_zoned_datetime_nanos(lexical: &str) -> Option<i128> {
     let val = TemporalValue::parse(lexical, true).ok()?;
+    temporal_value_to_nanos(&val)
+}
+
+/// Parse any `xsd:dateTime` or `xsd:dateTimeStamp` literal (zoned OR unzoned)
+/// into `(timeline_nanos, has_timezone)`:
+/// - If `has_timezone == true`, `timeline_nanos` is the exact UTC instant in nanoseconds.
+/// - If `has_timezone == false`, `timeline_nanos` is the local timeline coordinate in
+///   nanoseconds (whose imputed UTC offset spans `±14h = ±50_400_000_000_000 ns` per
+///   W3C XSD 1.1 Part 2 §3.3.7.4).
+///
+/// Fails closed (`None`) if the lexical form is invalid, has > 9 fractional digits,
+/// or overflows `i128`.
+#[must_use]
+pub fn parse_datetime_nanos_with_tz(lexical: &str) -> Option<(i128, bool)> {
+    let val = TemporalValue::parse(lexical, false).ok()?;
+    let nanos = temporal_value_to_nanos(&val)?;
+    Some((nanos, val.timezone_present()))
+}
+
+fn temporal_value_to_nanos(val: &TemporalValue) -> Option<i128> {
     let coord = val.coordinate().normalized();
     let (coeff, scale) = coord.into_bigint_and_exponent();
     // value = coeff * 10^(-scale), so nanos = coeff * 10^(9 - scale).

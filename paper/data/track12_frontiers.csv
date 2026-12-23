@@ -1,0 +1,10 @@
+benchmark,category,read_time,parse_time,classify_time,wall_s,peak_rss_mib,status
+"ore_ont_3524.owl (291.3 MiB, 1.97M ax)",streaming_bufread_end_to_end,254.79µs,1.40s,171.75ms,3.01,922.3,pass
+"ore_ont_4572.owl (53.2 MiB, 223k ax)",streaming_bufread_end_to_end,246.88µs,253.64ms,469.83ms,0.86,394.4,pass
+"ore_ont_10621.owl (27.4 MiB, 123k ax)",streaming_bufread_end_to_end,201.63µs,132.23ms,14.13s,14.48,2143.7,pass
+xsd:dateTime unzoned/mixed ±14h partial order,lean4_track12_certificate,,,,16 Lean lines,929 bytes,kernel_verified_v4.36.0
+xsd:hexBinary canonical decode + OneOf/length,lean4_track12_certificate,,,,20 Lean lines,877 bytes,kernel_verified_v4.36.0
+xsd:base64Binary canonical decode + functional clash,lean4_track12_certificate,,,,12 Lean lines,594 bytes,kernel_verified_v4.36.0
+Cyclic multi-pattern product DFA + bounded-length DP,lean4_track12_certificate,,,,159 Lean lines,12633 bytes,kernel_verified_v4.36.0
+Finite-population cardinality cancellation,lean4_track12_certificate,,,,125 Lean lines,6913 bytes,kernel_verified_v4.36.0
+Functional-fibre divisibility modulo clash,lean4_track12_certificate,,,,158 Lean lines,9325 bytes,kernel_verified_v4.36.0

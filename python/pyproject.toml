@@ -1,0 +1,51 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "sroiq"
+version = "0.1.1"
+description = "Byte-deterministic, source-certified hybrid OWL 2 DL (SROIQ(D)) ontology reasoner in pure Rust with SPARQL 1.1 and Lean 4 proof export."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Renzo Sanchez-Silva", email = "renzo@tesserai.io" }]
+requires-python = ">=3.9"
+keywords = [
+    "owl",
+    "owl2",
+    "ontology",
+    "reasoner",
+    "sroiq",
+    "sparql",
+    "knowledge-graph",
+    "semantic-web",
+    "lean4",
+    "formal-verification",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/penserai/sroiq"
+Repository = "https://github.com/penserai/sroiq"
+Playground = "https://tesserai.io/playground"
+Documentation = "https://github.com/penserai/sroiq/blob/main/paper/sroiq-paper.pdf"
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "py"
+module-name = "sroiq._sroiq"
+features = ["extension-module"]
+compatibility = "manylinux2014"

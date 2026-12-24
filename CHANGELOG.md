@@ -4,6 +4,22 @@ All notable changes to **SROIQ** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-24
+
+Distribution and ecosystem release adding standalone cross-platform CLI binaries, Python ABI3 wheels, and a Protégé 5.6+ OSGi reasoner plugin (all pure Apache-2.0, zero LGPL dependencies).
+
+### Added
+- **Standalone Native CLI (`sroiq-cli` / `sroiq`)**:
+  - Cross-platform release binaries (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) and `cargo install sroiq-cli`.
+  - Subcommands: `classify`, `consistent`, `realize`, `subclass`, `instances`, `query` (SPARQL 1.1), `justify` (minimal justifications), `prove` (zero-`sorry` Lean 4 proof export for inconsistency, subsumption, realization, finite-population cancellation, and functional fibre divisibility), and `protege-snapshot` (structured JSON snapshot for Protégé).
+- **Standalone Python Bindings (`python/`, `pip install sroiq`)**:
+  - Pure Apache-2.0 PyO3 ABI3 package (`cp39-abi3`, Python 3.9–3.13+, `py.typed` + `.pyi` stubs) with GIL released (`py.detach`) during all reasoning, querying, and Lean 4 proof export calls.
+  - Exposes `Reasoner`, `ClassificationResult`, `RealizationResult`, and one-shot `classify`, `is_consistent`, `realize`, `query`, and Lean 4 proof exporters.
+- **Protégé 5.6+ Desktop Reasoner Plugin (`protege/`, `sroiq-protege-0.1.1.jar`)**:
+  - Apache-2.0 OSGi bundle implementing `ProtegeOWLReasonerInfo`, `OWLReasonerFactory`, and `OWLReasoner` (OWL API 4.5 / Protégé 5.6+), delegating full $\mathcal{SROIQ}(\mathcal{D})$ reasoning to the native `sroiq` CLI binary.
+- **Automated Cross-Platform Release Pipeline (`.github/workflows/release.yml`)**:
+  - Builds and attaches 5-target `sroiq` CLI archives, 5-target `sroiq` Python ABI3 wheels + sdist, `sroiq-protege-0.1.1.jar`, `sroiq-paper.pdf`, and `RELEASE_SHA256SUMS.txt` on every `v*` tag, with automated PyPI publishing.
+
 ## [0.1.0] - 2026-12-23
 
 First official tagged release of **SROIQ**, a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust (`edition = "2024"`, MSRV `1.88`).

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<plugin>
+    <extension id="SroiqReasoner"
+               point="org.protege.editor.owl.inference_reasonerfactory">
+        <name value="SROIQ"/>
+        <class value="org.penserai.sroiq.protege.SroiqProtegeReasonerInfo"/>
+    </extension>
+</plugin>

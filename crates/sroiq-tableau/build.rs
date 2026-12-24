@@ -13,6 +13,7 @@ fn main() {
         .define("NDEBUG", None)
         .define("NGETRUSAGE", None)
         .flag_if_supported("-std=c11")
+        .flag_if_supported("/std:c11")
         .warnings(false)
         .compile("sroiq_candidate_sat");
 }

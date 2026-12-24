@@ -5,13 +5,18 @@
  */
 #include "picosat.h"
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 typedef union Block Block;
 union Block {
     struct { Block *prev, *next; size_t size; } link;
+#if defined(_MSC_VER)
+    struct { size_t a, b, c, d; } alignment;
+#else
     max_align_t alignment;
+#endif
 };
 typedef struct {
     jmp_buf escape;

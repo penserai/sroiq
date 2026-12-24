@@ -1,8 +1,14 @@
 # SROIQ
 
+[![crates.io](https://img.shields.io/crates/v/sroiq-tableau.svg)](https://crates.io/crates/sroiq-tableau)
+[![docs.rs](https://docs.rs/sroiq-tableau/badge.svg)](https://docs.rs/sroiq-tableau)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![Protégé 5.6+](https://img.shields.io/badge/Prot%C3%A9g%C3%A9-5.6%2B%20plugin-purple.svg)](./protege/README.md)
+
 **SROIQ**[^1] is a byte-deterministic, source-certified hybrid OWL 2 DL ($\mathcal{SROIQ}(\mathcal{D})$) reasoner written in pure Rust.
 
-**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 151 Lean 4 Proofs](./paper/README.md)** · **[Reproducible Corpus Suite](./benchmarks/reproducible/README.md)** · **[Changelog (`v0.1.0`)](./CHANGELOG.md)**
+**[Try the Live Browser Playground](https://tesserai.io/playground)** · **[Read the Research Paper (PDF)](./paper/sroiq-paper.pdf)** · **[Verify 151 Lean 4 Proofs](./paper/README.md)** · **[Reproducible Corpus Suite](./benchmarks/reproducible/README.md)** · **[Changelog](./CHANGELOG.md)**
 
 ## Highlights
 
@@ -16,42 +22,74 @@
 
 ## Quick Start
 
-```rust
-use sroiq_io::ofn;
-use sroiq_tableau::ReasonerSession;
-
-let text = std::fs::read_to_string("ontology.ofn")?;
-let ontology = ofn::parse(&text).map_err(|errs| errs[0].clone())?;
-
-let session = ReasonerSession::from_ontology(ontology)?;
-let hierarchy = session.classify()?;
-
-for (sub, supers) in hierarchy.direct_supers_iter() {
-    println!("{sub:?} ⊑ {supers:?}");
-}
-```
-
-`Cargo.toml`:
+### Rust (`crates.io`)
 
 ```toml
 [dependencies]
-sroiq-io      = { git = "https://github.com/penserai/sroiq", tag = "v0.1.0" }
-sroiq-tableau = { git = "https://github.com/penserai/sroiq", tag = "v0.1.0" }
-sroiq-syntax  = { git = "https://github.com/penserai/sroiq", tag = "v0.1.0" }
+sroiq-io      = "0.1"
+sroiq-tableau = "0.1"
+sroiq-syntax  = "0.1"
 ```
+
+```rust
+use sroiq_io::load_path_streaming;
+use sroiq_tableau::ReasonerSession;
+
+let ontology = load_path_streaming(std::path::Path::new("ontology.ofn"))?;
+let session = ReasonerSession::from_ontology(ontology)?;
+let hierarchy = session.classify()?;
+
+for (sub, sup) in &hierarchy.direct_subsumptions {
+    println!("{sub:?} ⊑ {sup:?}");
+}
+```
+
+### Python (`pip install sroiq`)
+
+Prebuilt ABI3 wheels (Python 3.9–3.13+, GIL released during reasoning, zero JVM, pure Apache-2.0 — see [`python/README.md`](./python/README.md)):
+
+```python
+import sroiq
+
+reasoner = sroiq.Reasoner.from_file("ontology.ofn")
+assert reasoner.is_consistent()
+hierarchy = reasoner.classify()
+print(hierarchy.is_subclass("http://ex/Dog", "http://ex/Animal"))
+lean_proof = reasoner.export_lean4_subsumption("http://ex/Dog", "http://ex/Animal")
+```
+
+### CLI (Prebuilt Binaries & `cargo install sroiq-cli`)
+
+Download prebuilt binaries for Linux, macOS, and Windows from [GitHub Releases](https://github.com/penserai/sroiq/releases/latest), or install via `cargo install sroiq-cli`:
+
+```bash
+sroiq classify ontology.ofn --json
+sroiq consistent ontology.ofn
+sroiq realize ontology.ofn --json
+sroiq query ontology.ofn "PREFIX : <http://ex/> SELECT ?x WHERE { ?x a :Animal }"
+sroiq justify ontology.ofn --sub http://ex/Dog --sup http://ex/Animal
+sroiq prove ontology.ofn --sub http://ex/Dog --sup http://ex/Animal --theorem dog_animal
+```
+
+### Protégé 5.6+ Desktop Plugin
+
+Drop `sroiq-protege-<version>.jar` from [GitHub Releases](https://github.com/penserai/sroiq/releases/latest) into your Protégé `plugins/` directory, ensure the `sroiq` CLI binary is on your `PATH`, and select **Reasoner → SROIQ**. Full setup & build instructions live in [`protege/README.md`](./protege/README.md).
 
 ## Workspace Layout
 
-| Crate               | Role |
+| Crate / Package     | Role |
 |---------------------|------|
 | `sroiq-syntax`      | AST: classes, properties, individuals, axioms, datatypes, IRI interner. |
 | `sroiq-normalize`   | NNF, structural transformation, clausifier (DL-clauses), absorption recogniser. |
 | `sroiq-rbox`        | Role hierarchy, simple-role analysis, role NFAs (Brzozowski-determinised). |
 | `sroiq-tableau`     | Hypertableau core, EL/RL/QL/Horn-SHIF fast paths, localized incremental ABox, RoleQueryIndex & WCOJ, proof certificates, services API. |
 | `sroiq-io`          | Bounded-memory `BufRead` streaming OWL/XML, wave-parallel & serial OWL 2 Functional Syntax (OFN), RDF/XML, and Turtle parsers and emitters. |
+| `sroiq-cli`         | Native `sroiq` CLI binary (`classify`, `consistent`, `realize`, `query`, `justify`, `prove`, and `protege-snapshot`). |
 | `sroiq-conformance` | Differential conformance harness (HermiT & Openllet oracles), OWL 2 corpus runner, canonical-fact diff. |
 | `sroiq-bench`       | Criterion microbenchmarks, scale stress tests, incremental churn benches, and head-to-head runners vs. Konclude, HermiT, and ELK. |
 | `sroiq-planning`    | PDDL ↔ SROIQ atom mapping and `OracleSession` for inferred-fact preconditions. |
+| `python/`           | Standalone PyO3 ABI3 Python package (`pip install sroiq`) with type stubs and GIL-free execution. |
+| `protege/`          | Protégé 5.6+ OSGi reasoner plugin (`sroiq-protege-*.jar`, Apache-2.0). |
 
 The `sroiq-fuzz` crate lives outside the workspace in [`fuzz/`](./fuzz) for nightly `cargo-fuzz` targets.
 

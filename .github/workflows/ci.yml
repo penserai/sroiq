@@ -73,10 +73,10 @@ jobs:
         with:
           shared-key: rust-conformance-debug
 
-      - name: Run I/O, conformance, planning, and bench tests
+      - name: Run I/O, conformance, planning, CLI, and bench tests
         run: |
           cargo test --locked \
-            -p sroiq-io -p sroiq-conformance -p sroiq-planning -p sroiq-bench --tests
+            -p sroiq-io -p sroiq-conformance -p sroiq-planning -p sroiq-cli -p sroiq-bench --tests
 
       - name: Determinism enforcer (100x cold check)
         run: |
@@ -140,3 +140,48 @@ jobs:
         run: |
           cd paper
           sha256sum -c SHA256SUMS.txt
+
+  python-bindings:
+    name: Python PyO3 wheel & pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+          shared-key: python-bindings
+
+      - name: Build wheel and run pytest
+        run: |
+          python -m pip install --upgrade pip maturin pytest
+          cd python
+          maturin build --compatibility off --out dist
+          python -m pip install dist/*.whl
+          python -m pytest -v
+
+  protege-plugin:
+    name: Protégé 5.6+ OSGi plugin build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build OSGi plugin JAR
+        working-directory: protege
+        run: mvn -B clean package

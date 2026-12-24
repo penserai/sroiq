@@ -1,0 +1,25 @@
+[package]
+name = "sroiq-python"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/penserai/sroiq"
+homepage = "https://github.com/penserai/sroiq"
+authors = ["Renzo Sanchez-Silva <renzo@tesserai.io>"]
+description = "CPython (PyO3/ABI3) native extension exposing the SROIQ OWL 2 DL reasoner to Python."
+publish = false
+
+[lib]
+name = "_sroiq"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py39"] }
+sroiq-io = { path = "../crates/sroiq-io" }
+sroiq-syntax = { path = "../crates/sroiq-syntax" }
+sroiq-tableau = { path = "../crates/sroiq-tableau" }

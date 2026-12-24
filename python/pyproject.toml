@@ -48,4 +48,3 @@ manifest-path = "Cargo.toml"
 python-source = "py"
 module-name = "sroiq._sroiq"
 features = ["extension-module"]
-compatibility = "manylinux2014"

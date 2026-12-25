@@ -73,10 +73,10 @@ jobs:
         with:
           shared-key: rust-conformance-debug
 
-      - name: Run I/O, conformance, planning, CLI, and bench tests
+      - name: Run I/O, conformance, planning, CLI, JNI, and bench tests
         run: |
           cargo test --locked \
-            -p sroiq-io -p sroiq-conformance -p sroiq-planning -p sroiq-cli -p sroiq-bench --tests
+            -p sroiq-io -p sroiq-conformance -p sroiq-planning -p sroiq-cli -p sroiq-jni -p sroiq-bench --tests
 
       - name: Determinism enforcer (100x cold check)
         run: |
@@ -185,3 +185,35 @@ jobs:
       - name: Build OSGi plugin JAR
         working-directory: protege
         run: mvn -B clean package
+
+  jvm-jni:
+    name: JVM JNI adapter & example
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: jvm-jni
+
+      - name: Build native sroiq-jni shared library
+        run: cargo build --locked --release -p sroiq-jni
+
+      - name: Run Java JNI JUnit 5 test suite and install adapter
+        working-directory: java
+        run: mvn -B test install -Dsroiq.jni.path=../target/release
+
+      - name: Run examples/jvm FamilyExample over live JNI
+        working-directory: examples/jvm
+        run: mvn -B compile exec:java -Dsroiq.jni.path=../../target/release

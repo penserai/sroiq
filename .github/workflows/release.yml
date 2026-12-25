@@ -182,11 +182,96 @@ jobs:
           path: protege/target/sroiq-protege-*.jar
 
   # ---------------------------------------------------------------------------
+  # 3b. JVM JNI native libraries + Java JAR
+  # ---------------------------------------------------------------------------
+  jni-native:
+    name: JNI native library (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            lib: libsroiq_jni.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            lib: libsroiq_jni.so
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            lib: libsroiq_jni.dylib
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            lib: libsroiq_jni.dylib
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            lib: sroiq_jni.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release sroiq-jni cdylib
+        run: cargo build --locked --release -p sroiq-jni --target ${{ matrix.target }}
+
+      - name: Package native archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" dist/stage/
+          cp LICENSE java/README.md dist/stage/
+          tar -C dist/stage -czf "dist/sroiq-jni-${{ matrix.target }}.tar.gz" .
+
+      - name: Package native archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.lib }}" dist/stage/
+          Copy-Item LICENSE, java/README.md dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/sroiq-jni-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jni-${{ matrix.target }}
+          path: dist/sroiq-jni-${{ matrix.target }}.${{ matrix.archive }}
+
+  jni-jar:
+    name: JVM JNI Java JAR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Package sroiq-jni JAR
+        working-directory: java
+        run: mvn -B clean package -DskipTests
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jni-jar
+          path: java/target/sroiq-jni-*.jar
+
+  # ---------------------------------------------------------------------------
   # 4. Publish GitHub Release + PyPI
   # ---------------------------------------------------------------------------
   publish-github-release:
     name: Publish GitHub Release
-    needs: [cli-binaries, python-wheels, python-sdist, protege-plugin]
+    needs: [cli-binaries, python-wheels, python-sdist, protege-plugin, jni-native, jni-jar]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

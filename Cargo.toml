@@ -10,8 +10,9 @@ members = [
     "crates/sroiq-planning",
     "crates/sroiq-bench",
     "crates/sroiq-cli",
+    "crates/sroiq-jni",
 ]
-exclude = ["fuzz", "python"]
+exclude = ["fuzz", "python", "examples/rust"]
 
 [workspace.package]
 version = "0.1.0"

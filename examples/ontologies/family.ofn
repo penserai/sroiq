@@ -1,0 +1,31 @@
+Prefix(:=<http://example.org/family#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+
+Ontology(<http://example.org/family>
+  Declaration(Class(:Animal))
+  Declaration(Class(:Mammal))
+  Declaration(Class(:Dog))
+  Declaration(Class(:Cat))
+  Declaration(Class(:Person))
+  Declaration(Class(:PetOwner))
+  Declaration(ObjectProperty(:ownsPet))
+  Declaration(NamedIndividual(:alice))
+  Declaration(NamedIndividual(:fido))
+
+  SubClassOf(:Mammal :Animal)
+  SubClassOf(:Dog :Mammal)
+  SubClassOf(:Cat :Mammal)
+  DisjointClasses(:Dog :Cat)
+
+  EquivalentClasses(
+    :PetOwner
+    ObjectIntersectionOf(:Person ObjectSomeValuesFrom(:ownsPet :Animal))
+  )
+
+  ClassAssertion(:Person :alice)
+  ClassAssertion(:Dog :fido)
+  ObjectPropertyAssertion(:ownsPet :alice :fido)
+)

@@ -4,6 +4,15 @@ All notable changes to **SROIQ** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **In-Process JVM JNI Adapter (`crates/sroiq-jni` + `java/`)**:
+  - Pure Apache-2.0, zero-subprocess Rust `cdylib` (`libsroiq_jni.{so,dylib,dll}`) and Java 11+ library (`org.penserai.sroiq:sroiq-jni`, `SroiqReasoner implements AutoCloseable`) supporting streaming file/string load, consistency, classification, realization, SPARQL 1.1 SELECT/ASK, minimal justifications, and zero-`sorry` Lean 4 proof export.
+  - Wired live JNI JUnit 5 + example execution into CI and 5-target native library + JAR packaging into `.github/workflows/release.yml`.
+- **Multi-Language Examples (`examples/`)**:
+  - Added side-by-side runnable examples in `examples/rust/` (public `crates.io`), `examples/python/` (public `PyPI`), and `examples/jvm/` (in-process JNI) over a shared OWL 2 DL ontology (`examples/ontologies/family.ofn`).
+
 ## [0.1.1] - 2026-12-24
 
 Distribution and ecosystem release adding standalone cross-platform CLI binaries, Python ABI3 wheels, and a Protégé 5.6+ OSGi reasoner plugin (all pure Apache-2.0, zero LGPL dependencies).

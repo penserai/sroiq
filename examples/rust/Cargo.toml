@@ -1,0 +1,10 @@
+[package]
+name = "sroiq-rust-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sroiq-io = "0.1"
+sroiq-syntax = "0.1"
+sroiq-tableau = "0.1"

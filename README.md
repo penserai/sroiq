@@ -71,9 +71,27 @@ sroiq justify ontology.ofn --sub http://ex/Dog --sup http://ex/Animal
 sroiq prove ontology.ofn --sub http://ex/Dog --sup http://ex/Animal --theorem dog_animal
 ```
 
+### Java / JVM (In-Process JNI)
+
+Pure Apache-2.0, zero-subprocess JNI adapter for Java 11+, Kotlin, and Scala (see [`java/README.md`](./java/README.md) and [`examples/jvm/`](./examples/jvm/README.md)):
+
+```java
+try (SroiqReasoner reasoner = SroiqReasoner.fromFile(Path.of("examples/ontologies/family.ofn"))) {
+    ClassificationResult hierarchy = reasoner.classify();
+    System.out.println(hierarchy.isSubclass("http://example.org/family#Dog", "http://example.org/family#Animal"));
+    String proof = reasoner.exportLean4Subsumption(
+        "http://example.org/family#Dog", "http://example.org/family#Animal", "dog_is_animal"
+    ).orElseThrow();
+}
+```
+
 ### Protégé 5.6+ Desktop Plugin
 
 Drop `sroiq-protege-<version>.jar` from [GitHub Releases](https://github.com/penserai/sroiq/releases/latest) into your Protégé `plugins/` directory, ensure the `sroiq` CLI binary is on your `PATH`, and select **Reasoner → SROIQ**. Full setup & build instructions live in [`protege/README.md`](./protege/README.md).
+
+### Runnable Examples
+
+See [`examples/`](./examples/README.md) for side-by-side end-to-end projects in **Rust** (`examples/rust/`), **Python** (`examples/python/`), and **Java / JVM JNI** (`examples/jvm/`).
 
 ## Workspace Layout
 
@@ -85,11 +103,14 @@ Drop `sroiq-protege-<version>.jar` from [GitHub Releases](https://github.com/pen
 | `sroiq-tableau`     | Hypertableau core, EL/RL/QL/Horn-SHIF fast paths, localized incremental ABox, RoleQueryIndex & WCOJ, proof certificates, services API. |
 | `sroiq-io`          | Bounded-memory `BufRead` streaming OWL/XML, wave-parallel & serial OWL 2 Functional Syntax (OFN), RDF/XML, and Turtle parsers and emitters. |
 | `sroiq-cli`         | Native `sroiq` CLI binary (`classify`, `consistent`, `realize`, `query`, `justify`, `prove`, and `protege-snapshot`). |
+| `sroiq-jni`         | Native Rust JNI shared library (`libsroiq_jni.{so,dylib,dll}`) for in-process JVM reasoning. |
 | `sroiq-conformance` | Differential conformance harness (HermiT & Openllet oracles), OWL 2 corpus runner, canonical-fact diff. |
 | `sroiq-bench`       | Criterion microbenchmarks, scale stress tests, incremental churn benches, and head-to-head runners vs. Konclude, HermiT, and ELK. |
 | `sroiq-planning`    | PDDL ↔ SROIQ atom mapping and `OracleSession` for inferred-fact preconditions. |
 | `python/`           | Standalone PyO3 ABI3 Python package (`pip install sroiq`) with type stubs and GIL-free execution. |
+| `java/`             | Standalone JVM JNI Java library (`org.penserai.sroiq:sroiq-jni`, JDK 11+, Apache-2.0). |
 | `protege/`          | Protégé 5.6+ OSGi reasoner plugin (`sroiq-protege-*.jar`, Apache-2.0). |
+| `examples/`         | Side-by-side runnable examples in pure Rust (`examples/rust/`), Python (`examples/python/`), and JVM JNI (`examples/jvm/`). |
 
 The `sroiq-fuzz` crate lives outside the workspace in [`fuzz/`](./fuzz) for nightly `cargo-fuzz` targets.
 
